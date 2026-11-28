@@ -220,3 +220,24 @@ func TestRunExportData(t *testing.T) {
 		})
 	}
 }
+
+func TestGetRunWithoutWorkflowName(t *testing.T) {
+	reg := &httpmock.Registry{}
+	defer reg.Verify(t)
+
+	expectedRun := TestRun(9876, Completed, Failure)
+	expectedRun.WorkflowID = 159038
+	reg.Register(
+		httpmock.REST("GET", "repos/OWNER/REPO/actions/runs/9876"),
+		httpmock.JSONResponse(expectedRun),
+	)
+
+	client := api.NewClientFromHTTP(&http.Client{Transport: reg})
+	repo, err := ghrepo.FromFullName("OWNER/REPO")
+	require.NoError(t, err)
+
+	run, err := GetRunWithoutWorkflowName(client, repo, "9876", 0)
+	require.NoError(t, err)
+	assert.Equal(t, int64(9876), run.ID)
+	assert.Empty(t, run.workflowName)
+}

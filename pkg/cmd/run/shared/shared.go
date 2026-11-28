@@ -556,7 +556,19 @@ func SelectRun(p Prompter, cs *iostreams.ColorScheme, runs []Run) (string, error
 	return fmt.Sprintf("%d", runs[selected].ID), nil
 }
 
+// GetRun fetches a workflow run and resolves its workflow name.
 func GetRun(client *api.Client, repo ghrepo.Interface, runID string, attempt uint64) (*Run, error) {
+	return getRun(client, repo, runID, attempt, true)
+}
+
+// GetRunWithoutWorkflowName fetches a workflow run without looking up the
+// consumer repository's workflow metadata endpoint, which returns 404 for runs
+// triggered by organization-required workflows defined in another repository.
+func GetRunWithoutWorkflowName(client *api.Client, repo ghrepo.Interface, runID string, attempt uint64) (*Run, error) {
+	return getRun(client, repo, runID, attempt, false)
+}
+
+func getRun(client *api.Client, repo ghrepo.Interface, runID string, attempt uint64, resolveWorkflowName bool) (*Run, error) {
 	var result Run
 
 	u, err := safeurl.JoinPath("repos", repo.RepoOwner(), repo.RepoName(), "actions", "runs", runID)
@@ -584,11 +596,12 @@ func GetRun(client *api.Client, repo ghrepo.Interface, runID string, attempt uin
 		}
 	}
 
-	// Set name to workflow name
-	workflow, err := workflowShared.GetWorkflow(client, repo, result.WorkflowID)
-	if err != nil {
-		return nil, err
-	} else {
+	if resolveWorkflowName {
+		// Set name to workflow name
+		workflow, err := workflowShared.GetWorkflow(client, repo, result.WorkflowID)
+		if err != nil {
+			return nil, err
+		}
 		result.workflowName = workflow.Name
 	}
 
