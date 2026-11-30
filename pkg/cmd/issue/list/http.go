@@ -19,7 +19,6 @@ func hasPullRequestSearchQualifier(search string) bool {
 	tokenStart := -1
 
 	checkToken := func(tok string) bool {
-		tok = strings.Trim(tok, "()")
 		if tok == "" || strings.HasPrefix(tok, "-") {
 			return false
 		}
@@ -32,23 +31,22 @@ func hasPullRequestSearchQualifier(search string) bool {
 		}
 	}
 
-	for i := 0; i < len(search); i++ {
-		c := search[i]
+	for i, r := range search {
 		if inQuotes {
 			if escaped {
 				escaped = false
 				continue
 			}
-			if c == '\\' {
+			if r == '\\' {
 				escaped = true
 				continue
 			}
-			if c == '"' {
+			if r == '"' {
 				inQuotes = false
 			}
 			continue
 		}
-		if c == '"' {
+		if r == '"' {
 			if tokenStart >= 0 {
 				if checkToken(search[tokenStart:i]) {
 					return true
@@ -58,7 +56,7 @@ func hasPullRequestSearchQualifier(search string) bool {
 			inQuotes = true
 			continue
 		}
-		if unicode.IsSpace(rune(c)) {
+		if unicode.IsSpace(r) || r == '(' || r == ')' {
 			if tokenStart >= 0 {
 				if checkToken(search[tokenStart:i]) {
 					return true
