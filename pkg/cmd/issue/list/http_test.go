@@ -244,6 +244,26 @@ func TestSearchIssues_rejectsPullRequestQualifiers(t *testing.T) {
 			name:   "case-insensitive TYPE:Pull-Request",
 			search: "TYPE:Pull-Request",
 		},
+		{
+			name:   "wrapped in parentheses",
+			search: "(is:pr OR is:issue)",
+		},
+		{
+			name:   "grouped without surrounding whitespace",
+			search: "label:bug AND(is:pr)",
+		},
+		{
+			name:   "adjacent parenthesized groups",
+			search: "(label:bug)(is:pr)",
+		},
+		{
+			name:   "preceded by unicode whitespace",
+			search: "label:bug\u2003is:pr",
+		},
+		{
+			name:   "quoted phrase followed by active qualifier",
+			search: `"is:pr" is:pr`,
+		},
 	}
 
 	for _, tt := range tests {
@@ -264,6 +284,68 @@ func TestSearchIssues_rejectsPullRequestQualifiers(t *testing.T) {
 
 			assert.EqualError(t, err, "cannot use pull request search qualifiers with `gh issue list`; use `gh pr list` instead")
 			assert.Len(t, reg.Requests, 0)
+		})
+	}
+}
+
+func TestSearchIssues_allowsQuotedAndNegatedPullRequestQualifiers(t *testing.T) {
+	tests := []struct {
+		name   string
+		search string
+	}{
+		{
+			name:   "quoted is:pr",
+			search: `in:title "is:pr"`,
+		},
+		{
+			name:   "quoted type:pull-request",
+			search: `"type:pull-request"`,
+		},
+		{
+			name:   "quoted with escaped quote",
+			search: `"foo \" is:pr"`,
+		},
+		{
+			name:   "unterminated quote",
+			search: `in:title "is:pr`,
+		},
+		{
+			name:   "negated is:pr",
+			search: "-is:pr",
+		},
+		{
+			name:   "negated type:pr",
+			search: "-type:pr",
+		},
+		{
+			name:   "negated type:pull-request in query",
+			search: "label:bug -type:pull-request",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reg := &httpmock.Registry{}
+			defer reg.Verify(t)
+
+			reg.Register(
+				httpmock.GraphQL(`query IssueSearch\b`),
+				httpmock.StringResponse(`{"data":{"repository":{"hasIssuesEnabled":true},"search":{"issueCount":0,"nodes":[]}}}`),
+			)
+
+			httpClient := &http.Client{Transport: reg}
+			client := api.NewClientFromHTTP(httpClient)
+
+			_, err := searchIssues(
+				client,
+				fd.AdvancedIssueSearchSupportedAsOnlyBackend(),
+				ghrepo.New("OWNER", "REPO"),
+				prShared.FilterOptions{Search: tt.search},
+				30,
+			)
+
+			assert.NoError(t, err)
+			assert.Len(t, reg.Requests, 1)
 		})
 	}
 }
