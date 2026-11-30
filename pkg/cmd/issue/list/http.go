@@ -2,7 +2,8 @@ package list
 
 import (
 	"fmt"
-	"regexp"
+	"strings"
+	"unicode"
 
 	"github.com/cli/cli/v2/api"
 	fd "github.com/cli/cli/v2/internal/featuredetection"
@@ -10,7 +11,71 @@ import (
 	prShared "github.com/cli/cli/v2/pkg/cmd/pr/shared"
 )
 
-var pullRequestSearchQualifierRE = regexp.MustCompile(`(?i)\b(?:is|type):(?:pr|pull-?request)\b`)
+// hasPullRequestSearchQualifier reports whether search contains an unquoted,
+// non-negated pull request qualifier (`is:pr`, `is:pull-request`, `type:pr`, etc.).
+func hasPullRequestSearchQualifier(search string) bool {
+	inQuotes := false
+	escaped := false
+	tokenStart := -1
+
+	checkToken := func(tok string) bool {
+		tok = strings.Trim(tok, "()")
+		if tok == "" || strings.HasPrefix(tok, "-") {
+			return false
+		}
+		switch strings.ToLower(tok) {
+		case "is:pr", "is:pull-request", "is:pullrequest",
+			"type:pr", "type:pull-request", "type:pullrequest":
+			return true
+		default:
+			return false
+		}
+	}
+
+	for i := 0; i < len(search); i++ {
+		c := search[i]
+		if inQuotes {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inQuotes = false
+			}
+			continue
+		}
+		if c == '"' {
+			if tokenStart >= 0 {
+				if checkToken(search[tokenStart:i]) {
+					return true
+				}
+				tokenStart = -1
+			}
+			inQuotes = true
+			continue
+		}
+		if unicode.IsSpace(rune(c)) {
+			if tokenStart >= 0 {
+				if checkToken(search[tokenStart:i]) {
+					return true
+				}
+				tokenStart = -1
+			}
+			continue
+		}
+		if tokenStart < 0 {
+			tokenStart = i
+		}
+	}
+	if tokenStart >= 0 {
+		return checkToken(search[tokenStart:])
+	}
+	return false
+}
 
 func listIssues(client *api.Client, repo ghrepo.Interface, filters prShared.FilterOptions, limit int) (*api.IssuesAndTotalCount, error) {
 	var states []string
@@ -117,7 +182,7 @@ loop:
 }
 
 func searchIssues(client *api.Client, detector fd.Detector, repo ghrepo.Interface, filters prShared.FilterOptions, limit int) (*api.IssuesAndTotalCount, error) {
-	if pullRequestSearchQualifierRE.MatchString(filters.Search) {
+	if hasPullRequestSearchQualifier(filters.Search) {
 		return nil, fmt.Errorf("cannot use pull request search qualifiers with `gh issue list`; use `gh pr list` instead")
 	}
 
