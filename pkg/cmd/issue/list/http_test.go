@@ -12,6 +12,7 @@ import (
 	prShared "github.com/cli/cli/v2/pkg/cmd/pr/shared"
 	"github.com/cli/cli/v2/pkg/httpmock"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestIssueList(t *testing.T) {
@@ -344,7 +345,7 @@ func TestSearchIssues_allowsQuotedAndNegatedPullRequestQualifiers(t *testing.T) 
 				30,
 			)
 
-			assert.NoError(t, err)
+			require.NoError(t, err)
 			assert.Len(t, reg.Requests, 1)
 		})
 	}
