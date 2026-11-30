@@ -3,6 +3,7 @@ package root
 import (
 	"bytes"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/cli/cli/v2/internal/browser"
@@ -123,6 +124,39 @@ func assertPipesAreInCodeBlocks(t *testing.T, cmd *cobra.Command) {
 	}
 
 	checkNode(doc)
+}
+
+func TestRootUsageFunc_terseEndsWithNewline(t *testing.T) {
+	// Regression test for https://github.com/cli/cli/issues/15179:
+	// a command with no available subcommands and no local flags (e.g.
+	// `gh actions`) must still emit usage output terminated by a newline so
+	// that an interactive shell prompt is not placed on the same line.
+	t.Run("no subcommands and no flags ends with exactly one newline", func(t *testing.T) {
+		cmd := &cobra.Command{Use: "actions"}
+		var buf bytes.Buffer
+		require.NoError(t, rootUsageFunc(&buf, cmd))
+		out := buf.String()
+		require.Equal(t, "Usage:  actions\n", out)
+	})
+
+	t.Run("no subcommands but with flags ends with a newline", func(t *testing.T) {
+		cmd := &cobra.Command{Use: "spend"}
+		cmd.Flags().Int("amount", 0, "How much to spend")
+		var buf bytes.Buffer
+		require.NoError(t, rootUsageFunc(&buf, cmd))
+		out := buf.String()
+		require.True(t, strings.HasSuffix(out, "\n"), "usage output must end with a newline, got %q", out)
+	})
+
+	t.Run("with available subcommands ends with a newline", func(t *testing.T) {
+		root := &cobra.Command{Use: "gh"}
+		sub := &cobra.Command{Use: "list", Short: "List things", Run: func(*cobra.Command, []string) {}}
+		root.AddCommand(sub)
+		var buf bytes.Buffer
+		require.NoError(t, rootUsageFunc(&buf, root))
+		out := buf.String()
+		require.True(t, strings.HasSuffix(out, "\n"), "usage output must end with a newline, got %q", out)
+	})
 }
 
 func TestWriteHelp_aliasResolution(t *testing.T) {

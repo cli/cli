@@ -18,7 +18,8 @@ import (
 )
 
 func rootUsageFunc(w io.Writer, command *cobra.Command) error {
-	fmt.Fprintf(w, "Usage:  %s", command.UseLine())
+	var b strings.Builder
+	fmt.Fprintf(&b, "Usage:  %s", command.UseLine())
 
 	var subcommands []*cobra.Command
 	for _, c := range command.Commands() {
@@ -29,19 +30,27 @@ func rootUsageFunc(w io.Writer, command *cobra.Command) error {
 	}
 
 	if len(subcommands) > 0 {
-		fmt.Fprint(w, "\n\nAvailable commands:\n")
+		b.WriteString("\n\nAvailable commands:\n")
 		for _, c := range subcommands {
-			fmt.Fprintf(w, "  %s\n", c.Name())
+			fmt.Fprintf(&b, "  %s\n", c.Name())
 		}
-		return nil
+		_, err := io.WriteString(w, b.String())
+		return err
 	}
 
 	flagUsages := command.LocalFlags().FlagUsages()
 	if flagUsages != "" {
-		fmt.Fprintln(w, "\n\nFlags:")
-		fmt.Fprint(w, text.Indent(dedent(flagUsages), "  "))
+		b.WriteString("\n\nFlags:")
+		b.WriteString("\n")
+		b.WriteString(text.Indent(dedent(flagUsages), "  "))
 	}
-	return nil
+	// Always terminate the terse usage output with a newline so that an
+	// interactive shell prompt is not placed on the same line as the usage
+	// text. Without this, commands that have neither available subcommands nor
+	// local flags (e.g. `gh actions`) emit output with no trailing newline.
+	b.WriteString("\n")
+	_, err := io.WriteString(w, b.String())
+	return err
 }
 
 func rootFlagErrorFunc(cmd *cobra.Command, err error) error {
