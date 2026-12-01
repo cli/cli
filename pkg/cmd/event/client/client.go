@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 
 	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/internal/safeurl"
@@ -33,9 +34,19 @@ var (
 	ErrSubscriptionLimit = errors.New("request rejected, or the subscription limit may have been reached")
 )
 
-// previewNotEnabledMessage is the message of the 403 response the API returns on every route to accounts that are
-// not enrolled in the preview.
-const previewNotEnabledMessage = "Event subscriptions are not enabled for this account"
+// previewNotEnabledResource and previewNotEnabledCode identify the error item of the 403 response the API returns on
+// every route to accounts that are not enrolled in the preview.
+const (
+	previewNotEnabledResource = "EventSubscription"
+	previewNotEnabledCode     = "not_enabled"
+)
+
+// previewNotEnabledMessage is the message of the same 403 response. It is matched case-insensitively as a substring,
+// as a fallback for responses without the error item.
+const previewNotEnabledMessage = "event subscriptions are not enabled for this account"
+
+// previewDocsURL is a short link to the Event Streams documentation
+const previewDocsURL = "https://gh.io/event-streams-docs"
 
 //go:generate moq -rm -out client_mock.go . EventClient
 
@@ -245,10 +256,23 @@ func (c *eventClient) OpenStream(ctx context.Context, id string) (io.ReadCloser,
 // HTTP error wrapped, so callers treat it as final rather than retrying it.
 func forbiddenError(httpErr api.HTTPError, err error) error {
 	// This check is temporary and can be removed once event subscriptions are enabled for all users.
-	if httpErr.HTTPError != nil && httpErr.Message == previewNotEnabledMessage {
-		return fmt.Errorf("%w: %w", ErrPreviewNotEnabled, err)
+	if isPreviewNotEnabled(httpErr) {
+		return fmt.Errorf("%w: %w\nTo join the preview waitlist, see: %s",
+			ErrPreviewNotEnabled, err, previewDocsURL)
 	}
 	return fmt.Errorf("access forbidden: %w", err)
+}
+
+func isPreviewNotEnabled(httpErr api.HTTPError) bool {
+	if httpErr.HTTPError == nil {
+		return false
+	}
+	for _, item := range httpErr.Errors {
+		if item.Resource == previewNotEnabledResource && item.Code == previewNotEnabledCode {
+			return true
+		}
+	}
+	return strings.Contains(strings.ToLower(httpErr.Message), previewNotEnabledMessage)
 }
 
 // SupportedHost reports whether event subscriptions are available on host. They are only available on github.com,
