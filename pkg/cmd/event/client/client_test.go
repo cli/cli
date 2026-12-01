@@ -302,6 +302,38 @@ func TestClientErrors(t *testing.T) {
 			wantHint:    "event subscriptions are in preview and not enabled for this account",
 		},
 		{
+			name:        "reworded preview access message",
+			call:        list,
+			matcher:     httpmock.REST("GET", "event-subscriptions"),
+			responder:   errorResponse(http.StatusForbidden, "Forbidden: EVENT SUBSCRIPTIONS ARE NOT ENABLED FOR THIS ACCOUNT."),
+			wantErr:     ErrPreviewNotEnabled,
+			wantMessage: "Forbidden: EVENT SUBSCRIPTIONS ARE NOT ENABLED FOR THIS ACCOUNT.",
+			wantHint:    "event subscriptions are in preview and not enabled for this account",
+		},
+		{
+			name:    "preview access error code",
+			call:    list,
+			matcher: httpmock.REST("GET", "event-subscriptions"),
+			responder: httpmock.StatusJSONResponse(http.StatusForbidden, map[string]any{
+				"message": "Forbidden",
+				"errors":  []map[string]string{{"resource": "EventSubscription", "code": "not_enabled"}},
+			}),
+			wantErr:     ErrPreviewNotEnabled,
+			wantMessage: "Forbidden\nEventSubscription. not_enabled",
+			wantHint:    "event subscriptions are in preview and not enabled for this account",
+		},
+		{
+			name:    "other forbidden error code",
+			call:    list,
+			matcher: httpmock.REST("GET", "event-subscriptions"),
+			responder: httpmock.StatusJSONResponse(http.StatusForbidden, map[string]any{
+				"message": "Forbidden",
+				"errors":  []map[string]string{{"resource": "EventSubscription", "code": "suspended"}},
+			}),
+			wantMessage: "Forbidden\nEventSubscription. suspended",
+			wantHint:    "access forbidden",
+		},
+		{
 			name:        "get a missing subscription",
 			call:        get,
 			matcher:     httpmock.REST("GET", "event-subscriptions/sub_1"),
@@ -341,6 +373,10 @@ func TestClientErrors(t *testing.T) {
 			assert.Equal(t, tt.wantMessage, httpErr.Message)
 			if tt.wantHint != "" {
 				require.ErrorContains(t, err, tt.wantHint+": HTTP ")
+			}
+			if tt.wantErr == ErrPreviewNotEnabled {
+				assert.True(t, strings.HasSuffix(err.Error(),
+					"\nTo join the preview waitlist, see: https://gh.io/event-streams-docs"))
 			}
 			for _, sentinel := range sentinels {
 				if sentinel == tt.wantErr {
