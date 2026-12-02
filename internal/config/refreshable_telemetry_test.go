@@ -253,6 +253,7 @@ func TestRefreshTelemetry(t *testing.T) {
 			wantOutcome: "exchange_failed",
 			wantLock:    "held",
 			wantStorage: "plaintext",
+			wantWarning: "Could not refresh the token of account test-user on github.com: token endpoint unreachable",
 		},
 		{
 			name:        "skipped because the lock file is inaccessible",

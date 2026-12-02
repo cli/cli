@@ -488,6 +488,13 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 			// transient failure to let callers advise re-authentication instead of a pointless retry.
 			if !errors.Is(err, gh.ErrRefreshTokenInvalid) {
 				attempt.outcome = refreshOutcomeExchangeFailed
+				// Callers drop the returned error, and the stale token they then present only earns a generic HTTP 401,
+				// so surface the cause as a warning. Some causes need action from the user, such as an unverified
+				// primary email address, which the server reports in the error message.
+				c.addWarning(fmt.Sprintf(
+					"Could not refresh the token of account %s on %s: %v. "+
+						"The token has expired or is about to expire, so requests may fail until a refresh succeeds.",
+					username, hostname, err))
 				return err
 			}
 
