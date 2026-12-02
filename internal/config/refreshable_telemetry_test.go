@@ -256,6 +256,29 @@ func TestRefreshTelemetry(t *testing.T) {
 			wantWarning: "Could not refresh the token of account test-user on github.com: token endpoint unreachable",
 		},
 		{
+			name:   "reading the credential under the lock failed",
+			secure: true,
+			whileLock: func(t *testing.T) {
+				require.NoError(t, keyring.Set(refreshableServiceName(host), user, "not json"))
+			},
+			refresher:   func(*testing.T) gh.TokenRefresher { return renewingRefresher() },
+			wantOutcome: "read_failed",
+			wantLock:    "held",
+			wantStorage: "unknown",
+			wantWarning: "Could not read the stored token of account test-user on github.com to refresh it: invalid refreshable keyring credentials",
+		},
+		{
+			name:   "credential removed while waiting for the lock",
+			secure: true,
+			whileLock: func(*testing.T) {
+				keyring.MockInit()
+			},
+			refresher:   func(*testing.T) gh.TokenRefresher { return renewingRefresher() },
+			wantOutcome: "read_failed",
+			wantLock:    "held",
+			wantStorage: "unknown",
+		},
+		{
 			name:        "skipped because the lock file is inaccessible",
 			lockErr:     &fs.PathError{Op: "open", Path: refreshLockFile, Err: syscall.EROFS},
 			refresher:   func(*testing.T) gh.TokenRefresher { return renewingRefresher() },

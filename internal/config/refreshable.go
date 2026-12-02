@@ -443,6 +443,16 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 		current, secure, err := c.refreshableForUser(hostname, username)
 		if err != nil {
 			attempt.outcome = refreshOutcomeReadFailed
+			// A missing credential means it was removed in the meantime, for example after a rejected refresh token,
+			// and whatever removed it is responsible for telling the user. An unavailable keyring also reads as
+			// missing, but it would have hidden the credential from the caller too, so it rarely gets this far.
+			if !errors.Is(err, errRefreshableNotFound) {
+				c.addWarning(fmt.Sprintf(
+					"Could not read the stored token of account %s on %s to refresh it: %v. "+
+						"The token has expired or is about to expire, so requests may fail. "+
+						"If this persists, run `gh auth login -h %s` to sign in again.",
+					username, hostname, err, hostname))
+			}
 			return err
 		}
 		attempt.storage = refreshStorageType(secure)
