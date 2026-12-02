@@ -557,6 +557,8 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 		if err := validateRefreshableCredential(newCredential); err != nil {
 			attempt.outcome = refreshOutcomeInvalidResponse
 			result = current
+			err = fmt.Errorf("the server returned an invalid credential: %w", err)
+			c.warnRefreshFailed(hostname, username, err)
 			return err
 		}
 		if err := c.persistRefreshedCredential(hostname, username, newCredential, secure); err != nil {

@@ -257,6 +257,21 @@ func TestRefreshTelemetry(t *testing.T) {
 			wantWarning: "Could not refresh the token of account test-user on github.com: token endpoint unreachable",
 		},
 		{
+			name: "server returned an invalid credential",
+			refresher: func(*testing.T) gh.TokenRefresher {
+				return &ghmock.TokenRefresherMock{
+					RefreshFunc: func(string, string) (gh.RefreshableCredential, error) {
+						return gh.RefreshableCredential{RefreshToken: "new-refresh"}, nil
+					},
+				}
+			},
+			wantOutcome: "invalid_response",
+			wantLock:    "held",
+			wantStorage: "plaintext",
+			wantWarning: "Could not refresh the token of account test-user on github.com: " +
+				"the server returned an invalid credential: access token is empty",
+		},
+		{
 			name:   "reading the credential under the lock failed",
 			secure: true,
 			whileLock: func(t *testing.T) {
