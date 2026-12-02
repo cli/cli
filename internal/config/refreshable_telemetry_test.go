@@ -414,6 +414,9 @@ func TestRefreshTelemetryRecordsUnfinishedAttempts(t *testing.T) {
 		require.Error(t, err)
 		require.Len(t, spy.events, 1)
 		require.Equal(t, "reload_failed", spy.events[0].Dimensions["refresh_outcome"])
+		require.Len(t, authCfg.Warnings(), 1)
+		require.Contains(t, authCfg.Warnings()[0],
+			"Could not refresh the token of account test-user on github.com: could not reload configuration: reload failed")
 	})
 
 	t.Run("when the refresh panics", func(t *testing.T) {
