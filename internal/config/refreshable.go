@@ -486,6 +486,8 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 			attempt.outcome = refreshOutcomeRejectedKept
 			if lockHeld {
 				c.removeRejectedCredential(hostname, username, secure, &attempt)
+			} else {
+				c.warnRejectedKept(hostname, username)
 			}
 			return gh.ErrRefreshTokenInvalid
 		}
@@ -550,6 +552,8 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 			attempt.outcome = refreshOutcomeRejectedKept
 			if lockHeld {
 				c.removeRejectedCredential(hostname, username, secure, &attempt)
+			} else {
+				c.warnRejectedKept(hostname, username)
 			}
 			return err
 		}
@@ -615,6 +619,17 @@ func (c *AuthConfig) credentialRotatedByPeer(hostname, username, rejectedRefresh
 		}
 	}
 	return gh.Credential{}, false
+}
+
+// warnRejectedKept warns that the server rejected the refresh token while gh did not hold the refresh lock, so the
+// stored credential was kept and the caller receives no token. Without the lock the rejection may only mean that a peer
+// spent the same refresh token first, so the advice to sign in again is conditional.
+func (c *AuthConfig) warnRejectedKept(hostname, username string) {
+	c.addWarning(fmt.Sprintf(
+		"The refresh token of account %s on %s was rejected, so gh could not authenticate as that account. gh kept the "+
+			"stored credential because another gh process may have renewed it at the same time. "+
+			"If this persists, run `gh auth login -h %s` to sign in again.",
+		username, hostname, hostname))
 }
 
 // removeRejectedCredential removes the user's stored credential after the server rejected its refresh token, and

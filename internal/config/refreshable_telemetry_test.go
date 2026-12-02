@@ -224,6 +224,7 @@ func TestRefreshTelemetry(t *testing.T) {
 			wantOutcome: "rejected_kept",
 			wantLock:    "unavailable",
 			wantStorage: "plaintext",
+			wantWarning: "The refresh token of account test-user on github.com was rejected, so gh could not authenticate",
 		},
 		{
 			name: "persist failed",
