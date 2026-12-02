@@ -114,6 +114,7 @@ func TestRefreshTelemetry(t *testing.T) {
 			wantOutcome: "rejected_removed",
 			wantLock:    "held",
 			wantStorage: "plaintext",
+			wantWarning: "The refresh token of account test-user on github.com was rejected, so gh removed the stored credential",
 		},
 		{
 			name: "rejected but removal failed",
@@ -151,6 +152,7 @@ func TestRefreshTelemetry(t *testing.T) {
 			wantOutcome: "rejected_removed",
 			wantLock:    "held",
 			wantStorage: "keyring",
+			wantWarning: "The refresh token of account test-user on github.com was rejected, so gh removed the stored credential",
 		},
 		{
 			name:   "rejected but the keyring silently kept the credential",
@@ -213,6 +215,7 @@ func TestRefreshTelemetry(t *testing.T) {
 			wantOutcome: "rejected_removed",
 			wantLock:    "held",
 			wantStorage: "plaintext",
+			wantWarning: "The refresh token of account test-user on github.com was rejected, so gh removed the stored credential",
 		},
 		{
 			name:        "rejected and kept without the lock",

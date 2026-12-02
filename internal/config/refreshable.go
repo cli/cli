@@ -606,12 +606,18 @@ func (c *AuthConfig) credentialRotatedByPeer(hostname, username, rejectedRefresh
 // It deliberately returns no error. The removal is cleanup on a path that has already failed: the refresh reports the
 // rejection either way, and the user has to sign in again whether or not the removal succeeds, so a removal error must
 // not replace the rejection the caller acts on. Callers of the refreshing token methods also drop returned errors, so
-// the error would never reach the user anyway. Instead, a failed removal is recorded in telemetry and surfaced as a
-// warning, because the rejected credential would otherwise keep being presented without the user knowing why.
+// the error would never reach the user anyway. Instead, the outcome is recorded in telemetry and surfaced as a warning
+// either way. After a successful removal, the next request goes out unauthenticated and may fail in a way that does not
+// point at the lost credential. After a failed removal, the rejected credential keeps being presented without the user
+// knowing why.
 func (c *AuthConfig) removeRejectedCredential(hostname, username string, secure bool, attempt *refreshAttempt) {
 	err := c.removeCredentialForUser(hostname, username, secure)
 	if err == nil {
 		attempt.outcome = refreshOutcomeRejectedRemoved
+		c.addWarning(fmt.Sprintf(
+			"The refresh token of account %s on %s was rejected, so gh removed the stored credential. "+
+				"Run `gh auth login -h %s` to sign in again.",
+			username, hostname, hostname))
 		return
 	}
 	attempt.outcome = refreshOutcomeRejectedRemoveFailed
