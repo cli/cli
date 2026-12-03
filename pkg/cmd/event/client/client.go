@@ -29,6 +29,10 @@ var (
 	// ErrSubscriptionLimit is returned when the API rejects a new subscription without naming an invalid field, which
 	// most likely means the caller holds as many subscriptions as it may.
 	ErrSubscriptionLimit = errors.New("request rejected, or the subscription limit may have been reached")
+	// TODO eventSubscriptionsHostSupportCleanup
+	// ErrUnsupportedHost is returned when the host rejects the event stream media type, which means it does not serve
+	// the Event Subscriptions API.
+	ErrUnsupportedHost = errors.New("the host does not support event subscriptions")
 )
 
 // previewNotEnabledResource and previewNotEnabledCode identify the error item of the 403 response the API returns on
@@ -217,6 +221,11 @@ func (c *eventClient) OpenStream(ctx context.Context, id string) (io.ReadCloser,
 				return nil, fmt.Errorf("%w: %w", ErrSubscriptionNotFound, err)
 			case httpErr.StatusCode == http.StatusForbidden:
 				return nil, forbiddenError(httpErr, err)
+			// TODO eventSubscriptionsHostSupportCleanup
+			case httpErr.StatusCode == http.StatusUnsupportedMediaType:
+				// A host without the API, such as GitHub Enterprise Server, rejects the text/event-stream Accept header
+				// before it finds that the route does not exist, so it never answers 404 here.
+				return nil, fmt.Errorf("%w: %w", ErrUnsupportedHost, err)
 			}
 		}
 		return nil, err

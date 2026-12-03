@@ -357,9 +357,18 @@ func TestClientErrors(t *testing.T) {
 			wantErr:     ErrSubscriptionNotFound,
 			wantMessage: "Not Found",
 		},
+		{
+			name:        "stream on a host that rejects the event stream media type",
+			call:        stream,
+			matcher:     httpmock.REST("GET", "event-subscriptions/sub_1/events"),
+			responder:   errorResponse(http.StatusUnsupportedMediaType, "Unsupported 'Accept' header"),
+			wantErr:     ErrUnsupportedHost,
+			wantMessage: "Unsupported 'Accept' header",
+			wantHint:    "the host does not support event subscriptions",
+		},
 	}
 
-	sentinels := []error{ErrResourceNotFound, ErrSubscriptionNotFound, ErrPreviewNotEnabled}
+	sentinels := []error{ErrResourceNotFound, ErrSubscriptionNotFound, ErrPreviewNotEnabled, ErrUnsupportedHost}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
