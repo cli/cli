@@ -17,12 +17,9 @@ import (
 
 	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/internal/safeurl"
-	ghauth "github.com/cli/go-gh/v2/pkg/auth"
 )
 
 var (
-	// ErrUnsupportedHost is returned when the host is not github.com, the only host serving event subscriptions.
-	ErrUnsupportedHost = errors.New("event subscriptions are only available on github.com")
 	// ErrResourceNotFound is returned when the resource to subscribe to does not exist or is not accessible.
 	ErrResourceNotFound = errors.New("resource not found")
 	// ErrSubscriptionNotFound is returned when the subscription does not exist, for example because it expired.
@@ -79,10 +76,6 @@ func NewEventClient(httpClient *http.Client, host string) EventClient {
 }
 
 func (c *eventClient) CreateSubscription(ctx context.Context, resourceURL string, eventTypes []string) (*Subscription, bool, error) {
-	if !SupportedHost(c.host) {
-		return nil, false, ErrUnsupportedHost
-	}
-
 	body, err := json.Marshal(struct {
 		ResourceURL string   `json:"resource_url"`
 		EventTypes  []string `json:"event_types"`
@@ -124,10 +117,6 @@ func (c *eventClient) CreateSubscription(ctx context.Context, resourceURL string
 }
 
 func (c *eventClient) GetSubscription(ctx context.Context, id string) (*Subscription, error) {
-	if !SupportedHost(c.host) {
-		return nil, ErrUnsupportedHost
-	}
-
 	path, err := safeurl.JoinPath("event-subscriptions", id)
 	if err != nil {
 		return nil, err
@@ -152,10 +141,6 @@ func (c *eventClient) GetSubscription(ctx context.Context, id string) (*Subscrip
 const maxPerPage = 100
 
 func (c *eventClient) ListSubscriptions(ctx context.Context, limit int) ([]Subscription, error) {
-	if !SupportedHost(c.host) {
-		return nil, ErrUnsupportedHost
-	}
-
 	path, err := safeurl.JoinPath("event-subscriptions")
 	if err != nil {
 		return nil, err
@@ -199,10 +184,6 @@ func decodeJSON(resp *http.Response, v any) error {
 }
 
 func (c *eventClient) DeleteSubscription(ctx context.Context, id string) error {
-	if !SupportedHost(c.host) {
-		return ErrUnsupportedHost
-	}
-
 	path, err := safeurl.JoinPath("event-subscriptions", id)
 	if err != nil {
 		return err
@@ -223,10 +204,6 @@ func (c *eventClient) DeleteSubscription(ctx context.Context, id string) error {
 }
 
 func (c *eventClient) OpenStream(ctx context.Context, id string) (io.ReadCloser, error) {
-	if !SupportedHost(c.host) {
-		return nil, ErrUnsupportedHost
-	}
-
 	path, err := safeurl.JoinPath("event-subscriptions", id, "events")
 	if err != nil {
 		return nil, err
@@ -273,10 +250,4 @@ func isPreviewNotEnabled(httpErr api.HTTPError) bool {
 		}
 	}
 	return strings.Contains(strings.ToLower(httpErr.Message), previewNotEnabledMessage)
-}
-
-// SupportedHost reports whether event subscriptions are available on host. They are only available on github.com,
-// not on GitHub Enterprise Server or GHE.com.
-func SupportedHost(host string) bool {
-	return !ghauth.IsEnterprise(host) && !ghauth.IsTenancy(host)
 }

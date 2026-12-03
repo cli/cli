@@ -359,7 +359,7 @@ func TestClientErrors(t *testing.T) {
 		},
 	}
 
-	sentinels := []error{ErrUnsupportedHost, ErrResourceNotFound, ErrSubscriptionNotFound, ErrPreviewNotEnabled}
+	sentinels := []error{ErrResourceNotFound, ErrSubscriptionNotFound, ErrPreviewNotEnabled}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -460,16 +460,4 @@ func TestOpenStream(t *testing.T) {
 
 		require.ErrorContains(t, err, `unexpected event stream content type "application/json"`)
 	})
-}
-
-func TestClientUnsupportedHost(t *testing.T) {
-	for _, host := range []string{"ghe.example.com", "example.ghe.com"} {
-		t.Run(host, func(t *testing.T) {
-			client, _ := newTestClient(t, host)
-
-			_, err := client.GetSubscription(context.Background(), "sub_1")
-
-			require.ErrorIs(t, err, ErrUnsupportedHost)
-		})
-	}
 }
