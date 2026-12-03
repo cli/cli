@@ -141,9 +141,10 @@ func TestViewRun(t *testing.T) {
 			wantOut:    `{"expiresAt":"2026-01-03T01:00:00Z","id":"sub_1"}` + "\n",
 		},
 		{
-			name:    "missing subscription",
-			getErr:  client.ErrSubscriptionNotFound,
-			wantErr: "subscription sub_1 was not found; it may have expired or been deleted, or you cannot access it",
+			name:   "missing subscription",
+			getErr: client.ErrSubscriptionNotFound,
+			wantErr: "subscription sub_1 was not found; it may have expired or been deleted, you cannot access it" +
+				", or the host does not support event subscriptions",
 		},
 		{
 			name:    "other error",

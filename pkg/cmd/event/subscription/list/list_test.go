@@ -4,16 +4,19 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
 	"testing"
 	"time"
 
 	"github.com/MakeNowJust/heredoc"
+	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/internal/config"
 	"github.com/cli/cli/v2/internal/gh"
 	"github.com/cli/cli/v2/pkg/cmd/event/client"
 	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/cli/cli/v2/pkg/iostreams"
 	"github.com/cli/cli/v2/pkg/jsonfieldstest"
+	ghAPI "github.com/cli/go-gh/v2/pkg/api"
 	"github.com/google/shlex"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -166,6 +169,11 @@ func TestListRun(t *testing.T) {
 			name:    "api error",
 			listErr: client.ErrPreviewNotEnabled,
 			wantErr: "failed to list subscriptions: event subscriptions are in preview",
+		},
+		{
+			name:    "not found",
+			listErr: api.HTTPError{HTTPError: &ghAPI.HTTPError{StatusCode: http.StatusNotFound, Message: "Not Found"}},
+			wantErr: "failed to list subscriptions; the host may not support event subscriptions: HTTP 404: Not Found",
 		},
 	}
 

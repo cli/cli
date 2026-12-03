@@ -125,7 +125,7 @@ func TestCreateRun(t *testing.T) {
 		{
 			name:      "missing resource",
 			createErr: client.ErrResourceNotFound,
-			wantErr:   "could not subscribe to " + resource + "; the resource was not found, or you cannot access it",
+			wantErr:   "could not subscribe to " + resource + "; the resource was not found, you cannot access it, or the host does not support event subscriptions",
 		},
 		{
 			name:      "subscription limit",

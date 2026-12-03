@@ -307,7 +307,8 @@ func (l *listener) listen(ctx context.Context) error {
 			}
 			if errors.Is(err, client.ErrSubscriptionNotFound) {
 				if l.opts.Subscription != "" {
-					return fmt.Errorf("subscription %s was not found; it may have expired: %w\n%s",
+					// TODO eventSubscriptionsHostSupportCleanup
+					return fmt.Errorf("subscription %s was not found; it may have expired, or the host does not support event subscriptions: %w\n%s",
 						l.opts.Subscription, err, resubscribeAdvice)
 				}
 				if !resubscribed {
@@ -410,7 +411,8 @@ func (l *listener) subscribe(ctx context.Context) error {
 		case ctx.Err() != nil:
 			return ctx.Err()
 		case errors.Is(err, client.ErrResourceNotFound):
-			return fmt.Errorf("could not subscribe to %s; the pull request was not found, or you cannot access it: %w",
+			// TODO eventSubscriptionsHostSupportCleanup
+			return fmt.Errorf("could not subscribe to %s; the pull request was not found, you cannot access it, or the host does not support event subscriptions: %w",
 				l.opts.Resource, err)
 		case !isRetryable(err):
 			return shared.SubscriptionLimitError(err)

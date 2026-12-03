@@ -3,11 +3,14 @@ package list
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
 	"github.com/MakeNowJust/heredoc"
+	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/internal/gh"
 	"github.com/cli/cli/v2/internal/tableprinter"
 	"github.com/cli/cli/v2/internal/text"
@@ -81,6 +84,10 @@ func listRun(ctx context.Context, opts *ListOptions) error {
 	subs, err := c.ListSubscriptions(ctx, opts.Limit)
 	opts.IO.StopProgressIndicator()
 	if err != nil {
+		// TODO eventSubscriptionsHostSupportCleanup
+		if httpErr, ok := errors.AsType[api.HTTPError](err); ok && httpErr.StatusCode == http.StatusNotFound {
+			return fmt.Errorf("failed to list subscriptions; the host may not support event subscriptions: %w", err)
+		}
 		return fmt.Errorf("failed to list subscriptions: %w", err)
 	}
 
