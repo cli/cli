@@ -115,8 +115,6 @@ func NewCmdListen(f *cmdutil.Factory, runF func(*ListenOptions) error) *cobra.Co
 			of them at a time. To listen to an existing subscription, pass its ID with %[1]s--subscription%[1]s.
 
 			If the event stream breaks, the command reconnects. Events that happen while it is disconnected are not delivered.
-
-			Events are only available for pull requests on %[1]sgithub.com%[1]s, not on GitHub Enterprise Server or GHE.com.
 		`, "`", shared.EventTypesHelp()),
 		Example: heredoc.Doc(`
 			# Wait for the next review on a pull request, for up to 30 minutes

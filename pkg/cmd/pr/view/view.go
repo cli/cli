@@ -65,8 +65,8 @@ func NewCmdView(f *cmdutil.Factory, runF func(*ViewOptions) error) *cobra.Comman
 
 			With %[1]s--web%[1]s flag, open the pull request in a web browser instead.
 
-			This command shows a snapshot. To wait for a pull request on %[1]sgithub.com%[1]s to be reviewed, merged, or closed,
-			use %[1]sgh event listen%[1]s instead of polling.
+			This command shows a snapshot. To wait for a pull request to be reviewed, merged, or closed, use
+			%[1]sgh event listen%[1]s instead of polling.
 			Changes made before the listener starts are not reported, so read the pull request once it is listening.
 		`, "`"),
 		Args: cobra.MaximumNArgs(1),

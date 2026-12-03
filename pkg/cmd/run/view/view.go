@@ -133,8 +133,7 @@ func NewCmdView(f *cmdutil.Factory, runF func(*ViewOptions) error) *cobra.Comman
 			associated with a specific step within a job. In these cases, the step name will
 			appear as %[1]sUNKNOWN STEP%[1]s in the log output.
 
-			This command shows a snapshot. To wait for the workflow runs of a pull request on %[1]sgithub.com%[1]s to
-			finish, use %[1]sgh event listen%[1]s with the
+			This command shows a snapshot. To wait for the workflow runs of a pull request to finish, use %[1]sgh event listen%[1]s with the
 			%[1]scom.github.pull_request.check_suite.status.changed.v1%[1]s event instead of polling this command. Each
 			check suite, such as a workflow run, sends its own event when it completes. Changes made before the listener
 			starts are not reported, so read the checks once it is listening.
