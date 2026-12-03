@@ -1,6 +1,8 @@
 package featuredetection
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"time"
 
@@ -23,6 +25,7 @@ type Detector interface {
 	ReleaseFeatures() (ReleaseFeatures, error)
 	ActionsFeatures() (ActionsFeatures, error)
 	AuthFeatures() (AuthFeatures, error)
+	EventsFeatures() (EventsFeatures, error)
 }
 
 type IssueFeatures struct {
@@ -181,6 +184,14 @@ type AuthFeatures struct {
 	// TODO expiringTokensCleanup - remove once GHES 3.22 support ends.
 	// ExpiringTokens indicates support for offline_access, available on GHES 3.23+.
 	ExpiringTokens bool
+}
+
+// EventsFeatures describes the access of the authenticated account to the Event Streams API.
+type EventsFeatures struct {
+	// TODO eventSubscriptionsPreviewCleanup - revisit once event subscriptions are generally available.
+	// Subscriptions indicates whether event subscriptions are enabled for the account. While in preview, they are only
+	// available on github.com, and only to accounts they are enabled for.
+	Subscriptions bool
 }
 
 type detector struct {
@@ -609,6 +620,37 @@ func (d *detector) AuthFeatures() (AuthFeatures, error) {
 	return AuthFeatures{
 		ExpiringTokens: hostVersion.GreaterThanOrEqual(version.Must(version.NewVersion("3.23.0"))),
 	}, nil
+}
+
+const eventsFeatureDetectionTimeout = 3 * time.Second
+
+// EventsFeatures checks whether event subscriptions are enabled for the authenticated account. A 403 response means they
+// are not enabled for the account, and a 404 response means the host does not have the endpoint at all. Both are cached
+// like a successful response when the detector caches results.
+func (d *detector) EventsFeatures() (EventsFeatures, error) {
+	u, err := safeurl.JoinPath("event-subscriptions")
+	if err != nil {
+		return EventsFeatures{}, err
+	}
+	u.SetQuery("per_page", "1")
+
+	ctx, cancel := context.WithTimeout(context.Background(), eventsFeatureDetectionTimeout)
+	defer cancel()
+	client := api.NewClientFromHTTP(d.client(http.StatusForbidden, http.StatusNotFound))
+	// Unlike other detections, which inspect the schema, this one calls a real endpoint, so the header marks the request
+	// as feature detection rather than data retrieval.
+	resp, err := client.RequestWithContext(ctx, d.host, http.MethodGet, u.String(), nil,
+		api.WithHeader("gh-feature-detection", "true"))
+	if err != nil {
+		if httpErr, ok := errors.AsType[api.HTTPError](err); ok &&
+			(httpErr.StatusCode == http.StatusForbidden || httpErr.StatusCode == http.StatusNotFound) {
+			return EventsFeatures{}, nil
+		}
+		return EventsFeatures{}, err
+	}
+	resp.Body.Close()
+
+	return EventsFeatures{Subscriptions: true}, nil
 }
 
 func resolveEnterpriseVersion(httpClient *http.Client, host string) (*version.Version, error) {

@@ -2,6 +2,7 @@ package featuredetection
 
 import (
 	"net/http"
+	"net/url"
 	"testing"
 	"time"
 
@@ -950,6 +951,57 @@ func TestActionsFeatures(t *testing.T) {
 			features, err := detector.ActionsFeatures()
 			require.NoError(t, err)
 			require.Equal(t, tt.wantFeatures, features)
+		})
+	}
+}
+
+func TestEventsFeatures(t *testing.T) {
+	tests := []struct {
+		name         string
+		status       int
+		wantFeatures EventsFeatures
+		wantErr      bool
+	}{
+		{
+			name:         "subscriptions enabled",
+			status:       http.StatusOK,
+			wantFeatures: EventsFeatures{Subscriptions: true},
+		},
+		{
+			name:         "subscriptions not enabled",
+			status:       http.StatusForbidden,
+			wantFeatures: EventsFeatures{Subscriptions: false},
+		},
+		{
+			name:         "endpoint does not exist",
+			status:       http.StatusNotFound,
+			wantFeatures: EventsFeatures{Subscriptions: false},
+		},
+		{
+			name:    "server error",
+			status:  http.StatusInternalServerError,
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reg := &httpmock.Registry{}
+			defer reg.Verify(t)
+			reg.Register(
+				httpmock.QueryMatcher("GET", "event-subscriptions", url.Values{"per_page": {"1"}}),
+				func(req *http.Request) (*http.Response, error) {
+					assert.Equal(t, "true", req.Header.Get("gh-feature-detection"))
+					return httpmock.StatusStringResponse(tt.status, `{}`)(req)
+				})
+
+			features, err := NewDetector(&http.Client{Transport: reg}, "github.com").EventsFeatures()
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantFeatures, features)
 		})
 	}
 }
