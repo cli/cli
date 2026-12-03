@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	fd "github.com/cli/cli/v2/internal/featuredetection"
 	"github.com/cli/cli/v2/internal/ghrepo"
 	"github.com/cli/cli/v2/internal/prompter"
 	"github.com/cli/cli/v2/pkg/cmd/run/shared"
@@ -511,6 +512,7 @@ func TestWatchRun_eventListenHint(t *testing.T) {
 				},
 				RunID:         "2",
 				InvokingAgent: tt.invokingAgent,
+				Detector:      &fd.EnabledDetectorMock{},
 			}
 
 			require.NoError(t, watchRun(opts))

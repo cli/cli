@@ -294,8 +294,7 @@ func editRun(opts *EditOptions) error {
 			return err
 		}
 
-		cachedClient := api.NewCachedHTTPClient(httpClient, time.Hour*24)
-		opts.Detector = fd.NewDetector(cachedClient, baseRepo.RepoHost())
+		opts.Detector = fd.NewCachedDetector(httpClient, baseRepo.RepoHost(), time.Hour*24)
 	}
 
 	findOptions := shared.FindOptions{

@@ -144,8 +144,7 @@ func statusRun(opts *StatusOptions) error {
 	}
 
 	if opts.Detector == nil {
-		cachedClient := api.NewCachedHTTPClient(httpClient, time.Hour*24)
-		opts.Detector = fd.NewDetector(cachedClient, baseRefRepo.RepoHost())
+		opts.Detector = fd.NewCachedDetector(httpClient, baseRefRepo.RepoHost(), time.Hour*24)
 	}
 	prFeatures, err := opts.Detector.PullRequestFeatures()
 	if err != nil {

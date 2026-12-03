@@ -238,8 +238,7 @@ func editRun(ctx context.Context, opts *EditOptions) error {
 	if opts.InteractiveMode {
 		detector := opts.Detector
 		if detector == nil {
-			cachedClient := api.NewCachedHTTPClient(opts.HTTPClient, time.Hour*24)
-			detector = fd.NewDetector(cachedClient, repo.RepoHost())
+			detector = fd.NewCachedDetector(opts.HTTPClient, repo.RepoHost(), time.Hour*24)
 		}
 		repoFeatures, err := detector.RepositoryFeatures()
 		if err != nil {

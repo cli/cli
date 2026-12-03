@@ -268,8 +268,7 @@ func runRun(opts *RunOptions) error {
 	}
 
 	if opts.Detector == nil {
-		cachedClient := api.NewCachedHTTPClient(c, time.Hour*24)
-		opts.Detector = fd.NewDetector(cachedClient, repo.RepoHost())
+		opts.Detector = fd.NewCachedDetector(c, repo.RepoHost(), time.Hour*24)
 	}
 
 	ref := opts.Ref

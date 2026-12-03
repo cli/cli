@@ -310,8 +310,7 @@ func editRun(opts *EditOptions) error {
 	}
 
 	if opts.Detector == nil {
-		cachedClient := api.NewCachedHTTPClient(httpClient, time.Hour*24)
-		opts.Detector = fd.NewDetector(cachedClient, baseRepo.RepoHost())
+		opts.Detector = fd.NewCachedDetector(httpClient, baseRepo.RepoHost(), time.Hour*24)
 	}
 
 	issueFeatures, err := opts.Detector.IssueFeatures()

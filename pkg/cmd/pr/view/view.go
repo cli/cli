@@ -2,6 +2,7 @@ package view
 
 import (
 	"fmt"
+	"net/http"
 	"slices"
 	"sort"
 	"strconv"
@@ -22,10 +23,11 @@ import (
 )
 
 type ViewOptions struct {
-	IO      *iostreams.IOStreams
-	Browser browser.Browser
+	IO         *iostreams.IOStreams
+	HttpClient func() (*http.Client, error)
+	Browser    browser.Browser
 	// TODO projectsV1Deprecation
-	// Remove this detector since it is only used for test validation.
+	// Besides the event listen hint, this detector is only used for test validation.
 	Detector fd.Detector
 
 	Finder   shared.PRFinder
@@ -43,6 +45,7 @@ type ViewOptions struct {
 func NewCmdView(f *cmdutil.Factory, runF func(*ViewOptions) error) *cobra.Command {
 	opts := &ViewOptions{
 		IO:            f.IOStreams,
+		HttpClient:    f.HttpClient,
 		Browser:       f.Browser,
 		Now:           time.Now,
 		InvokingAgent: f.InvokingAgent,

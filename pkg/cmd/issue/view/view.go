@@ -128,8 +128,7 @@ func viewRun(opts *ViewOptions) error {
 		// TODO projectsV1Deprecation
 		// Remove this section as we should no longer add projectCards
 		if opts.Detector == nil {
-			cachedClient := api.NewCachedHTTPClient(httpClient, time.Hour*24)
-			opts.Detector = fd.NewDetector(cachedClient, baseRepo.RepoHost())
+			opts.Detector = fd.NewCachedDetector(httpClient, baseRepo.RepoHost(), time.Hour*24)
 		}
 
 		lookupFields.Add("projectItems")

@@ -18,6 +18,7 @@ import (
 	"github.com/MakeNowJust/heredoc"
 	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/internal/browser"
+	fd "github.com/cli/cli/v2/internal/featuredetection"
 	"github.com/cli/cli/v2/internal/ghrepo"
 	"github.com/cli/cli/v2/internal/safeurl"
 	"github.com/cli/cli/v2/internal/text"
@@ -97,6 +98,7 @@ type ViewOptions struct {
 
 	Prompt   bool
 	Exporter cmdutil.Exporter
+	Detector fd.Detector
 
 	InvokingAgent string
 
@@ -296,7 +298,7 @@ func runView(opts *ViewOptions) error {
 	if opts.Exporter != nil {
 		if opts.InvokingAgent != "" && run.Status != shared.Completed {
 			if number, err := shared.PullRequestForRun(client, repo, *run); err == nil {
-				printEventListenHint(opts, repo, run, number)
+				printEventListenHint(opts, httpClient, repo, run, number)
 			}
 		}
 		return opts.Exporter.Write(opts.IO, run)
@@ -366,7 +368,7 @@ func runView(opts *ViewOptions) error {
 	number, err := shared.PullRequestForRun(client, repo, *run)
 	if err == nil {
 		prNumber = fmt.Sprintf(" %s#%d", ghrepo.FullName(repo), number)
-		printEventListenHint(opts, repo, run, number)
+		printEventListenHint(opts, httpClient, repo, run, number)
 	}
 
 	var artifacts []shared.Artifact

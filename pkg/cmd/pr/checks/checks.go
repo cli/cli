@@ -172,8 +172,7 @@ func checksRun(opts *ChecksOptions) error {
 	var includeEvent bool
 
 	if opts.Detector == nil {
-		cachedClient := api.NewCachedHTTPClient(client, time.Hour*24)
-		opts.Detector = fd.NewDetector(cachedClient, repo.RepoHost())
+		opts.Detector = fd.NewCachedDetector(client, repo.RepoHost(), time.Hour*24)
 	}
 	if features, featuresErr := opts.Detector.PullRequestFeatures(); featuresErr != nil {
 		return featuresErr

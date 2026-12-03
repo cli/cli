@@ -1,7 +1,10 @@
 package featuredetection
 
 import (
+	"context"
+	"errors"
 	"net/http"
+	"time"
 
 	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/internal/gh"
@@ -22,6 +25,7 @@ type Detector interface {
 	ReleaseFeatures() (ReleaseFeatures, error)
 	ActionsFeatures() (ActionsFeatures, error)
 	AuthFeatures() (AuthFeatures, error)
+	EventsFeatures() (EventsFeatures, error)
 }
 
 type IssueFeatures struct {
@@ -182,9 +186,18 @@ type AuthFeatures struct {
 	ExpiringTokens bool
 }
 
+// EventsFeatures describes the access of the authenticated account to the Event Streams API.
+type EventsFeatures struct {
+	// TODO eventSubscriptionsPreviewCleanup - revisit once event subscriptions are generally available.
+	// Subscriptions indicates whether event subscriptions are enabled for the account. While in preview, they are only
+	// available on github.com, and only to accounts they are enabled for.
+	Subscriptions bool
+}
+
 type detector struct {
 	host       string
 	httpClient *http.Client
+	cacheTTL   time.Duration
 }
 
 func NewDetector(httpClient *http.Client, host string) Detector {
@@ -192,6 +205,24 @@ func NewDetector(httpClient *http.Client, host string) Detector {
 		httpClient: httpClient,
 		host:       host,
 	}
+}
+
+// NewCachedDetector returns a Detector that probes the given host and caches detection results for the given TTL.
+func NewCachedDetector(httpClient *http.Client, host string, ttl time.Duration) Detector {
+	return &detector{
+		httpClient: httpClient,
+		host:       host,
+		cacheTTL:   ttl,
+	}
+}
+
+// client returns the HTTP client for detection requests. If the detector caches results, the client also caches
+// responses with the given extra status codes, which are not cached by default.
+func (d *detector) client(extraStatuses ...int) *http.Client {
+	if d.cacheTTL <= 0 {
+		return d.httpClient
+	}
+	return api.NewCachedHTTPClientWithStatuses(d.httpClient, d.cacheTTL, extraStatuses...)
 }
 
 func (d *detector) IssueFeatures() (IssueFeatures, error) {
@@ -214,7 +245,7 @@ func (d *detector) IssueFeatures() (IssueFeatures, error) {
 		} `graphql:"Issue: __type(name: \"Issue\")"`
 	}
 
-	gql := api.NewClientFromHTTP(d.httpClient)
+	gql := api.NewClientFromHTTP(d.client())
 	err := gql.Query(d.host, "Issue_fields", &featureDetection, nil)
 	if err != nil {
 		return IssueFeatures{}, err
@@ -261,7 +292,7 @@ func (d *detector) PullRequestFeatures() (PullRequestFeatures, error) {
 		} `graphql:"WorkflowRun: __type(name: \"WorkflowRun\")"`
 	}
 
-	gql := api.NewClientFromHTTP(d.httpClient)
+	gql := api.NewClientFromHTTP(d.client())
 
 	var wg errgroup.Group
 	wg.Go(func() error {
@@ -314,7 +345,7 @@ func (d *detector) RepositoryFeatures() (RepositoryFeatures, error) {
 		} `graphql:"Repository: __type(name: \"Repository\")"`
 	}
 
-	gql := api.NewClientFromHTTP(d.httpClient)
+	gql := api.NewClientFromHTTP(d.client())
 
 	err := gql.Query(d.host, "Repository_fields", &featureDetection, nil)
 	if err != nil {
@@ -345,7 +376,7 @@ func (d *detector) ProjectsV1() gh.ProjectsV1Support {
 		return gh.ProjectsV1Unsupported
 	}
 
-	hostVersion, hostVersionErr := resolveEnterpriseVersion(d.httpClient, d.host)
+	hostVersion, hostVersionErr := resolveEnterpriseVersion(d.client(), d.host)
 	v1ProjectCutoffVersion, v1ProjectCutoffVersionErr := version.NewVersion(enterpriseProjectsV1Removed)
 
 	if hostVersionErr == nil && v1ProjectCutoffVersionErr == nil && hostVersion.LessThan(v1ProjectCutoffVersion) {
@@ -373,7 +404,7 @@ func (d *detector) ProjectFeatures() (ProjectFeatures, error) {
 		} `graphql:"ProjectV2: __type(name: \"ProjectV2\")"`
 	}
 
-	gql := api.NewClientFromHTTP(d.httpClient)
+	gql := api.NewClientFromHTTP(d.client())
 	err := gql.Query(d.host, "ProjectV2_fields", &featureDetection, nil)
 	if err != nil {
 		return features, err
@@ -434,7 +465,7 @@ func (d *detector) SearchFeatures() (SearchFeatures, error) {
 			return SearchFeatures{}, err
 		}
 
-		hostVersion, err := resolveEnterpriseVersion(d.httpClient, d.host)
+		hostVersion, err := resolveEnterpriseVersion(d.client(), d.host)
 		if err != nil {
 			return SearchFeatures{}, err
 		}
@@ -472,7 +503,7 @@ func (d *detector) SearchFeatures() (SearchFeatures, error) {
 		} `graphql:"SearchType: __type(name: \"SearchType\")"`
 	}
 
-	gql := api.NewClientFromHTTP(d.httpClient)
+	gql := api.NewClientFromHTTP(d.client())
 	if err := gql.Query(d.host, "SearchType_enumValues", &searchTypeFeatureDetection, nil); err != nil {
 		return SearchFeatures{}, err
 	}
@@ -511,7 +542,7 @@ func (d *detector) ReleaseFeatures() (ReleaseFeatures, error) {
 		} `graphql:"Release: __type(name: \"Release\")"`
 	}
 
-	gql := api.NewClientFromHTTP(d.httpClient)
+	gql := api.NewClientFromHTTP(d.client())
 	if err := gql.Query(d.host, "Release_fields", &releaseFeatureDetection, nil); err != nil {
 		return ReleaseFeatures{}, err
 	}
@@ -559,7 +590,7 @@ func (d *detector) ActionsFeatures() (ActionsFeatures, error) {
 		return ActionsFeatures{}, err
 	}
 
-	hostVersion, err := resolveEnterpriseVersion(d.httpClient, d.host)
+	hostVersion, err := resolveEnterpriseVersion(d.client(), d.host)
 	if err != nil {
 		return ActionsFeatures{}, err
 	}
@@ -581,7 +612,7 @@ func (d *detector) AuthFeatures() (AuthFeatures, error) {
 		return AuthFeatures{ExpiringTokens: true}, nil
 	}
 
-	hostVersion, err := resolveEnterpriseVersion(d.httpClient, d.host)
+	hostVersion, err := resolveEnterpriseVersion(d.client(), d.host)
 	if err != nil {
 		return AuthFeatures{}, err
 	}
@@ -589,6 +620,42 @@ func (d *detector) AuthFeatures() (AuthFeatures, error) {
 	return AuthFeatures{
 		ExpiringTokens: hostVersion.GreaterThanOrEqual(version.Must(version.NewVersion("3.23.0"))),
 	}, nil
+}
+
+const eventsFeatureDetectionTimeout = 3 * time.Second
+
+// EventsFeatures checks whether event subscriptions are enabled for the authenticated account. Only github.com is
+// supported, so GitHub Enterprise Server and GHE.com hosts report unavailable without making a request. A 403 response
+// means they are not enabled for the account, and a 404 response means the host does not have the endpoint at all. Both
+// are cached like a successful response when the detector caches results.
+func (d *detector) EventsFeatures() (EventsFeatures, error) {
+	if ghauth.IsEnterprise(d.host) || ghauth.IsTenancy(d.host) {
+		return EventsFeatures{}, nil
+	}
+
+	u, err := safeurl.JoinPath("event-subscriptions")
+	if err != nil {
+		return EventsFeatures{}, err
+	}
+	u.SetQuery("per_page", "1")
+
+	ctx, cancel := context.WithTimeout(context.Background(), eventsFeatureDetectionTimeout)
+	defer cancel()
+	client := api.NewClientFromHTTP(d.client(http.StatusForbidden, http.StatusNotFound))
+	// Unlike other detections, which inspect the schema, this one calls a real endpoint, so the header marks the request
+	// as feature detection.
+	resp, err := client.RequestWithContext(ctx, d.host, http.MethodGet, u.String(), nil,
+		api.WithHeader("gh-feature-detection", "true"))
+	if err != nil {
+		if httpErr, ok := errors.AsType[api.HTTPError](err); ok &&
+			(httpErr.StatusCode == http.StatusForbidden || httpErr.StatusCode == http.StatusNotFound) {
+			return EventsFeatures{}, nil
+		}
+		return EventsFeatures{}, err
+	}
+	resp.Body.Close()
+
+	return EventsFeatures{Subscriptions: true}, nil
 }
 
 func resolveEnterpriseVersion(httpClient *http.Client, host string) (*version.Version, error) {

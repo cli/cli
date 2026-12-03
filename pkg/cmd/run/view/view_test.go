@@ -16,6 +16,7 @@ import (
 	"github.com/MakeNowJust/heredoc"
 	"github.com/cli/cli/v2/internal/browser"
 	"github.com/cli/cli/v2/internal/config"
+	fd "github.com/cli/cli/v2/internal/featuredetection"
 	"github.com/cli/cli/v2/internal/gh"
 	"github.com/cli/cli/v2/internal/ghrepo"
 	"github.com/cli/cli/v2/internal/prompter"
@@ -2966,7 +2967,6 @@ func TestViewRun_eventListenHint(t *testing.T) {
 		  - Each check suite, such as a workflow run, sends its own event with its conclusion when it completes; after each event, read the checks with ` + "`gh pr checks https://github.com/OWNER/REPO/pull/2898`" + `, and if any are still pending, run the listener again.
 		  - It misses changes made before it starts, so read the checks once it is running.
 		  - See ` + "`gh event listen --help`" + ` for other event types.
-		  - Event subscriptions are in preview and may not be enabled for your account.
 	`)
 
 	tests := []struct {
@@ -3063,6 +3063,7 @@ func TestViewRun_eventListenHint(t *testing.T) {
 				RunID:         "2",
 				Exporter:      tt.exporter,
 				InvokingAgent: tt.invokingAgent,
+				Detector:      &fd.EnabledDetectorMock{},
 			}
 
 			require.NoError(t, runView(opts))

@@ -20,6 +20,7 @@ const (
 	apiVersionValue = "2022-11-28"
 	authorization   = "Authorization"
 	cacheTTL        = "X-GH-CACHE-TTL"
+	cacheStatuses   = "X-GH-CACHE-STATUSES"
 	graphqlFeatures = "GraphQL-Features"
 	features        = "merge_queue"
 	userAgent       = "User-Agent"

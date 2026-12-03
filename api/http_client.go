@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -187,6 +188,32 @@ func NewCachedHTTPClient(httpClient *http.Client, ttl time.Duration) *http.Clien
 	newClient := *httpClient
 	newClient.Transport = AddCacheTTLHeader(httpClient.Transport, ttl)
 	return &newClient
+}
+
+// NewCachedHTTPClientWithStatuses is like NewCachedHTTPClient, but it also caches responses with the given status
+// codes, such as 403, which are not cached by default.
+func NewCachedHTTPClientWithStatuses(httpClient *http.Client, ttl time.Duration, statuses ...int) *http.Client {
+	newClient := NewCachedHTTPClient(httpClient, ttl)
+	newClient.Transport = addCacheStatusesHeader(newClient.Transport, statuses...)
+	return newClient
+}
+
+func addCacheStatusesHeader(rt http.RoundTripper, statuses ...int) http.RoundTripper {
+	if len(statuses) == 0 {
+		return rt
+	}
+	values := make([]string, len(statuses))
+	for i, status := range statuses {
+		values[i] = strconv.Itoa(status)
+	}
+	value := strings.Join(values, ",")
+	return &funcTripper{roundTrip: func(req *http.Request) (*http.Response, error) {
+		// If the header is already set in the request, don't overwrite it.
+		if req.Header.Get(cacheStatuses) == "" {
+			req.Header.Set(cacheStatuses, value)
+		}
+		return rt.RoundTrip(req)
+	}}
 }
 
 // AddCacheTTLHeader adds a header to the request telling the cache that the request

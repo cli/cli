@@ -2,7 +2,9 @@ package featuredetection
 
 import (
 	"net/http"
+	"net/url"
 	"testing"
+	"time"
 
 	"github.com/MakeNowJust/heredoc"
 	"github.com/cli/cli/v2/internal/gh"
@@ -818,6 +820,73 @@ func TestAuthFeatures(t *testing.T) {
 	}
 }
 
+func TestNewCachedDetector(t *testing.T) {
+	reg := &httpmock.Registry{}
+	defer reg.Verify(t)
+	var gotHeader string
+	reg.Register(
+		httpmock.WithHost(httpmock.REST("GET", "api/v3/meta"), "git.my.org"),
+		func(req *http.Request) (*http.Response, error) {
+			gotHeader = req.Header.Get("X-GH-CACHE-TTL")
+			return httpmock.JSONResponse(map[string]string{"installed_version": "3.23.0"})(req)
+		},
+	)
+
+	_, err := NewCachedDetector(&http.Client{Transport: reg}, "git.my.org", 24*time.Hour).AuthFeatures()
+	require.NoError(t, err)
+	assert.Equal(t, "24h0m0s", gotHeader)
+}
+
+func TestDetectorClient(t *testing.T) {
+	tests := []struct {
+		name          string
+		cacheTTL      time.Duration
+		extraStatuses []int
+		wantTTL       []string
+		wantStatuses  []string
+	}{
+		{
+			name: "uncached detector",
+		},
+		{
+			name:          "uncached detector ignores extra statuses",
+			extraStatuses: []int{http.StatusForbidden, http.StatusNotFound},
+		},
+		{
+			name:     "cached detector",
+			cacheTTL: 24 * time.Hour,
+			wantTTL:  []string{"24h0m0s"},
+		},
+		{
+			name:          "cached detector with extra statuses",
+			cacheTTL:      24 * time.Hour,
+			extraStatuses: []int{http.StatusForbidden, http.StatusNotFound},
+			wantTTL:       []string{"24h0m0s"},
+			wantStatuses:  []string{"403,404"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reg := &httpmock.Registry{}
+			defer reg.Verify(t)
+			var gotHeader http.Header
+			reg.Register(httpmock.REST("GET", "probe"), func(req *http.Request) (*http.Response, error) {
+				gotHeader = req.Header
+				return httpmock.StringResponse("{}")(req)
+			})
+
+			d := &detector{host: "github.com", httpClient: &http.Client{Transport: reg}, cacheTTL: tt.cacheTTL}
+			res, err := d.client(tt.extraStatuses...).Get("https://api.github.com/probe")
+			require.NoError(t, err)
+			res.Body.Close()
+
+			assert.Equal(t, tt.wantTTL, gotHeader.Values("X-GH-CACHE-TTL"))
+			assert.Equal(t, tt.wantStatuses, gotHeader.Values("X-GH-CACHE-STATUSES"))
+		})
+	}
+}
+
 func TestActionsFeatures(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -882,6 +951,77 @@ func TestActionsFeatures(t *testing.T) {
 			features, err := detector.ActionsFeatures()
 			require.NoError(t, err)
 			require.Equal(t, tt.wantFeatures, features)
+		})
+	}
+}
+
+func TestEventsFeatures(t *testing.T) {
+	tests := []struct {
+		name         string
+		hostname     string
+		status       int
+		wantFeatures EventsFeatures
+		wantErr      bool
+	}{
+		{
+			name:         "subscriptions enabled",
+			hostname:     "github.com",
+			status:       http.StatusOK,
+			wantFeatures: EventsFeatures{Subscriptions: true},
+		},
+		{
+			name:         "subscriptions not enabled",
+			hostname:     "github.com",
+			status:       http.StatusForbidden,
+			wantFeatures: EventsFeatures{Subscriptions: false},
+		},
+		{
+			name:         "endpoint does not exist",
+			hostname:     "github.com",
+			status:       http.StatusNotFound,
+			wantFeatures: EventsFeatures{Subscriptions: false},
+		},
+		{
+			name:     "server error",
+			hostname: "github.com",
+			status:   http.StatusInternalServerError,
+			wantErr:  true,
+		},
+		{
+			name:         "GHES host",
+			hostname:     "ghe.example.com",
+			wantFeatures: EventsFeatures{Subscriptions: false},
+		},
+		{
+			name:         "GHE.com host",
+			hostname:     "example.ghe.com",
+			wantFeatures: EventsFeatures{Subscriptions: false},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reg := &httpmock.Registry{}
+			defer reg.Verify(t)
+			if tt.status != 0 {
+				reg.Register(
+					httpmock.QueryMatcher("GET", "event-subscriptions", url.Values{"per_page": {"1"}}),
+					func(req *http.Request) (*http.Response, error) {
+						assert.Equal(t, "true", req.Header.Get("gh-feature-detection"))
+						return httpmock.StatusStringResponse(tt.status, `{}`)(req)
+					})
+			}
+
+			features, err := NewDetector(&http.Client{Transport: reg}, tt.hostname).EventsFeatures()
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantFeatures, features)
+			if tt.status == 0 {
+				assert.Empty(t, reg.Requests)
+			}
 		})
 	}
 }
