@@ -52,6 +52,7 @@ func printListenHint(w io.Writer, detector fd.Detector, pullRequestURL string, h
 	if pullRequestURL == "" {
 		return
 	}
+	// TODO eventSubscriptionsPreviewCleanup
 	if features, err := detector.EventsFeatures(); err != nil || !features.Subscriptions {
 		return
 	}
