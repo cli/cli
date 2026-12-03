@@ -147,6 +147,21 @@ func TestNewCmdPrs(t *testing.T) {
 			},
 		},
 		{
+			name:  "unlocked qualifier flag",
+			input: "--locked=false",
+			output: shared.IssuesOptions{
+				Query: search.Query{
+					Keywords: []string{},
+					Kind:     "issues",
+					Limit:    30,
+					Qualifiers: search.Qualifiers{
+						Type: "pr",
+						Is:   []string{"unlocked"},
+					},
+				},
+			},
+		},
+		{
 			name:  "review requested flag with user",
 			input: "--review-requested user",
 			output: shared.IssuesOptions{
