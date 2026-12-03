@@ -18,6 +18,7 @@ import (
 	rootapi "github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/git"
 	"github.com/cli/cli/v2/internal/config"
+	fd "github.com/cli/cli/v2/internal/featuredetection"
 	"github.com/cli/cli/v2/internal/gh"
 	"github.com/cli/cli/v2/internal/gh/ghtelemetry"
 	ghmock "github.com/cli/cli/v2/internal/gh/mock"
@@ -809,8 +810,7 @@ func Test_apiRun_eventListenHint(t *testing.T) {
 		"  - Add `--timeout` to stop waiting after a while, for example `--timeout 30m`; it then exits with status 8.\n" +
 		"  - Events carry no details; read the pull request to see what changed.\n" +
 		"  - It misses changes made before it starts, so read the pull request once it is running.\n" +
-		"  - See `gh event listen --help` for other event types.\n" +
-		"  - Event subscriptions are in preview and may not be enabled for your account.\n"
+		"  - See `gh event listen --help` for other event types.\n"
 	tests := []struct {
 		name     string
 		agent    string
@@ -839,6 +839,7 @@ func Test_apiRun_eventListenHint(t *testing.T) {
 			opts := &ApiOptions{
 				IO:                  ios,
 				InvokingAgent:       tt.agent,
+				Detector:            &fd.EnabledDetectorMock{},
 				RequestMethod:       cmp.Or(tt.method, "GET"),
 				RequestMethodPassed: tt.method != "",
 				RequestPath:         tt.path,

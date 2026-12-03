@@ -4,7 +4,9 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
 
+	fd "github.com/cli/cli/v2/internal/featuredetection"
 	"github.com/cli/cli/v2/internal/ghrepo"
 	eventShared "github.com/cli/cli/v2/pkg/cmd/event/shared"
 )
@@ -30,6 +32,13 @@ func printEventListenHint(opts *ApiOptions, host, method, requestPath string) {
 	if m == nil {
 		return
 	}
+	if opts.Detector == nil {
+		client, err := opts.FactoryHttpClient()
+		if err != nil {
+			return
+		}
+		opts.Detector = fd.NewCachedDetector(client, host, time.Hour*24)
+	}
 	repo := ghrepo.NewWithHost(m[1], m[2], host)
-	eventShared.PrintListenHint(opts.IO.ErrOut, ghrepo.GenerateRepoURL(repo, "pull/%s", m[3]))
+	eventShared.PrintListenHint(opts.IO.ErrOut, opts.Detector, ghrepo.GenerateRepoURL(repo, "pull/%s", m[3]))
 }

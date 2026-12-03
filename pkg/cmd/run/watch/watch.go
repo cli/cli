@@ -9,6 +9,7 @@ import (
 
 	"github.com/MakeNowJust/heredoc"
 	"github.com/cli/cli/v2/api"
+	fd "github.com/cli/cli/v2/internal/featuredetection"
 	"github.com/cli/cli/v2/internal/ghrepo"
 	"github.com/cli/cli/v2/internal/safeurl"
 	"github.com/cli/cli/v2/internal/text"
@@ -35,6 +36,7 @@ type WatchOptions struct {
 	Prompt bool
 
 	InvokingAgent string
+	Detector      fd.Detector
 
 	Now func() time.Time
 }
@@ -162,7 +164,10 @@ func watchRun(opts *WatchOptions) error {
 		// Agents tend to watch runs when asked to wait for the checks of a pull request to finish. The hint is printed
 		// before watching starts, so it is not lost when a long watch is stopped.
 		if opts.InvokingAgent != "" {
-			eventShared.PrintChecksListenHint(opts.IO.ErrOut, ghrepo.GenerateRepoURL(repo, "pull/%d", number))
+			if opts.Detector == nil {
+				opts.Detector = fd.NewCachedDetector(c, repo.RepoHost(), time.Hour*24)
+			}
+			eventShared.PrintChecksListenHint(opts.IO.ErrOut, opts.Detector, ghrepo.GenerateRepoURL(repo, "pull/%d", number))
 		}
 	}
 

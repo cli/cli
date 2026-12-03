@@ -17,6 +17,7 @@ import (
 
 	"github.com/MakeNowJust/heredoc"
 	"github.com/cli/cli/v2/api"
+	fd "github.com/cli/cli/v2/internal/featuredetection"
 	"github.com/cli/cli/v2/internal/gh"
 	"github.com/cli/cli/v2/internal/gh/ghtelemetry"
 	"github.com/cli/cli/v2/internal/ghinstance"
@@ -37,10 +38,12 @@ const (
 type ApiOptions struct {
 	AppVersion        string
 	InvokingAgent     string
+	Detector          fd.Detector
 	BaseRepo          func() (ghrepo.Interface, error)
 	Branch            func() (string, error)
 	Config            func() (gh.Config, error)
 	HttpClient        func(api.HTTPClientOptions) (*http.Client, error)
+	FactoryHttpClient func() (*http.Client, error)
 	IO                *iostreams.IOStreams
 	TelemetryDisabler ghtelemetry.Disabler
 
@@ -73,6 +76,7 @@ func NewCmdApi(f *cmdutil.Factory, runF func(*ApiOptions) error) *cobra.Command 
 		Branch:            f.Branch,
 		Config:            f.Config,
 		HttpClient:        api.NewHTTPClient,
+		FactoryHttpClient: f.HttpClient,
 		IO:                f.IOStreams,
 		TelemetryDisabler: f.TelemetryDisabler,
 	}

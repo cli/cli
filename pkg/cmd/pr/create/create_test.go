@@ -502,8 +502,7 @@ func Test_createRun(t *testing.T) {
 				"  - Add `--timeout` to stop waiting after a while, for example `--timeout 30m`; it then exits with status 8.\n" +
 				"  - Events carry no details; read the pull request to see what changed.\n" +
 				"  - It misses changes made before it starts, so read the pull request once it is running.\n" +
-				"  - See `gh event listen --help` for other event types.\n" +
-				"  - Event subscriptions are in preview and may not be enabled for your account.\n",
+				"  - See `gh event listen --help` for other event types.\n",
 		},
 		{
 			name: "same head and base branch should error",

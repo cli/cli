@@ -1154,7 +1154,7 @@ func submitPR(opts CreateOptions, ctx CreateContext, state shared.IssueMetadataS
 		return errors.Join(uploadErr, err)
 	}
 	if opts.InvokingAgent != "" {
-		eventShared.PrintListenHint(opts.IO.ErrOut, pr.URL)
+		eventShared.PrintListenHint(opts.IO.ErrOut, opts.Detector, pr.URL)
 	}
 	return uploadErr
 }
