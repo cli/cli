@@ -836,6 +836,56 @@ func TestNewCachedDetector(t *testing.T) {
 	assert.Equal(t, "24h0m0s", gotHeader)
 }
 
+func TestDetectorClient(t *testing.T) {
+	tests := []struct {
+		name          string
+		cacheTTL      time.Duration
+		extraStatuses []int
+		wantTTL       []string
+		wantStatuses  []string
+	}{
+		{
+			name: "uncached detector",
+		},
+		{
+			name:          "uncached detector ignores extra statuses",
+			extraStatuses: []int{http.StatusForbidden, http.StatusNotFound},
+		},
+		{
+			name:     "cached detector",
+			cacheTTL: 24 * time.Hour,
+			wantTTL:  []string{"24h0m0s"},
+		},
+		{
+			name:          "cached detector with extra statuses",
+			cacheTTL:      24 * time.Hour,
+			extraStatuses: []int{http.StatusForbidden, http.StatusNotFound},
+			wantTTL:       []string{"24h0m0s"},
+			wantStatuses:  []string{"403,404"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reg := &httpmock.Registry{}
+			defer reg.Verify(t)
+			var gotHeader http.Header
+			reg.Register(httpmock.REST("GET", "probe"), func(req *http.Request) (*http.Response, error) {
+				gotHeader = req.Header
+				return httpmock.StringResponse("{}")(req)
+			})
+
+			d := &detector{host: "github.com", httpClient: &http.Client{Transport: reg}, cacheTTL: tt.cacheTTL}
+			res, err := d.client(tt.extraStatuses...).Get("https://api.github.com/probe")
+			require.NoError(t, err)
+			res.Body.Close()
+
+			assert.Equal(t, tt.wantTTL, gotHeader.Values("X-GH-CACHE-TTL"))
+			assert.Equal(t, tt.wantStatuses, gotHeader.Values("X-GH-CACHE-STATUSES"))
+		})
+	}
+}
+
 func TestActionsFeatures(t *testing.T) {
 	tests := []struct {
 		name         string

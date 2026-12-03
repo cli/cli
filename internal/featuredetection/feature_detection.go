@@ -186,6 +186,7 @@ type AuthFeatures struct {
 type detector struct {
 	host       string
 	httpClient *http.Client
+	cacheTTL   time.Duration
 }
 
 func NewDetector(httpClient *http.Client, host string) Detector {
@@ -197,7 +198,20 @@ func NewDetector(httpClient *http.Client, host string) Detector {
 
 // NewCachedDetector returns a Detector that probes the given host and caches detection results for the given TTL.
 func NewCachedDetector(httpClient *http.Client, host string, ttl time.Duration) Detector {
-	return NewDetector(api.NewCachedHTTPClient(httpClient, ttl), host)
+	return &detector{
+		httpClient: httpClient,
+		host:       host,
+		cacheTTL:   ttl,
+	}
+}
+
+// client returns the HTTP client for detection requests. If the detector caches results, the client also caches
+// responses with the given extra status codes, which are not cached by default.
+func (d *detector) client(extraStatuses ...int) *http.Client {
+	if d.cacheTTL <= 0 {
+		return d.httpClient
+	}
+	return api.NewCachedHTTPClientWithStatuses(d.httpClient, d.cacheTTL, extraStatuses...)
 }
 
 func (d *detector) IssueFeatures() (IssueFeatures, error) {
@@ -220,7 +234,7 @@ func (d *detector) IssueFeatures() (IssueFeatures, error) {
 		} `graphql:"Issue: __type(name: \"Issue\")"`
 	}
 
-	gql := api.NewClientFromHTTP(d.httpClient)
+	gql := api.NewClientFromHTTP(d.client())
 	err := gql.Query(d.host, "Issue_fields", &featureDetection, nil)
 	if err != nil {
 		return IssueFeatures{}, err
@@ -267,7 +281,7 @@ func (d *detector) PullRequestFeatures() (PullRequestFeatures, error) {
 		} `graphql:"WorkflowRun: __type(name: \"WorkflowRun\")"`
 	}
 
-	gql := api.NewClientFromHTTP(d.httpClient)
+	gql := api.NewClientFromHTTP(d.client())
 
 	var wg errgroup.Group
 	wg.Go(func() error {
@@ -320,7 +334,7 @@ func (d *detector) RepositoryFeatures() (RepositoryFeatures, error) {
 		} `graphql:"Repository: __type(name: \"Repository\")"`
 	}
 
-	gql := api.NewClientFromHTTP(d.httpClient)
+	gql := api.NewClientFromHTTP(d.client())
 
 	err := gql.Query(d.host, "Repository_fields", &featureDetection, nil)
 	if err != nil {
@@ -351,7 +365,7 @@ func (d *detector) ProjectsV1() gh.ProjectsV1Support {
 		return gh.ProjectsV1Unsupported
 	}
 
-	hostVersion, hostVersionErr := resolveEnterpriseVersion(d.httpClient, d.host)
+	hostVersion, hostVersionErr := resolveEnterpriseVersion(d.client(), d.host)
 	v1ProjectCutoffVersion, v1ProjectCutoffVersionErr := version.NewVersion(enterpriseProjectsV1Removed)
 
 	if hostVersionErr == nil && v1ProjectCutoffVersionErr == nil && hostVersion.LessThan(v1ProjectCutoffVersion) {
@@ -379,7 +393,7 @@ func (d *detector) ProjectFeatures() (ProjectFeatures, error) {
 		} `graphql:"ProjectV2: __type(name: \"ProjectV2\")"`
 	}
 
-	gql := api.NewClientFromHTTP(d.httpClient)
+	gql := api.NewClientFromHTTP(d.client())
 	err := gql.Query(d.host, "ProjectV2_fields", &featureDetection, nil)
 	if err != nil {
 		return features, err
@@ -440,7 +454,7 @@ func (d *detector) SearchFeatures() (SearchFeatures, error) {
 			return SearchFeatures{}, err
 		}
 
-		hostVersion, err := resolveEnterpriseVersion(d.httpClient, d.host)
+		hostVersion, err := resolveEnterpriseVersion(d.client(), d.host)
 		if err != nil {
 			return SearchFeatures{}, err
 		}
@@ -478,7 +492,7 @@ func (d *detector) SearchFeatures() (SearchFeatures, error) {
 		} `graphql:"SearchType: __type(name: \"SearchType\")"`
 	}
 
-	gql := api.NewClientFromHTTP(d.httpClient)
+	gql := api.NewClientFromHTTP(d.client())
 	if err := gql.Query(d.host, "SearchType_enumValues", &searchTypeFeatureDetection, nil); err != nil {
 		return SearchFeatures{}, err
 	}
@@ -517,7 +531,7 @@ func (d *detector) ReleaseFeatures() (ReleaseFeatures, error) {
 		} `graphql:"Release: __type(name: \"Release\")"`
 	}
 
-	gql := api.NewClientFromHTTP(d.httpClient)
+	gql := api.NewClientFromHTTP(d.client())
 	if err := gql.Query(d.host, "Release_fields", &releaseFeatureDetection, nil); err != nil {
 		return ReleaseFeatures{}, err
 	}
@@ -565,7 +579,7 @@ func (d *detector) ActionsFeatures() (ActionsFeatures, error) {
 		return ActionsFeatures{}, err
 	}
 
-	hostVersion, err := resolveEnterpriseVersion(d.httpClient, d.host)
+	hostVersion, err := resolveEnterpriseVersion(d.client(), d.host)
 	if err != nil {
 		return ActionsFeatures{}, err
 	}
@@ -587,7 +601,7 @@ func (d *detector) AuthFeatures() (AuthFeatures, error) {
 		return AuthFeatures{ExpiringTokens: true}, nil
 	}
 
-	hostVersion, err := resolveEnterpriseVersion(d.httpClient, d.host)
+	hostVersion, err := resolveEnterpriseVersion(d.client(), d.host)
 	if err != nil {
 		return AuthFeatures{}, err
 	}
