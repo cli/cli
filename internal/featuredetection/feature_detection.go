@@ -2,6 +2,7 @@ package featuredetection
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/internal/gh"
@@ -192,6 +193,11 @@ func NewDetector(httpClient *http.Client, host string) Detector {
 		httpClient: httpClient,
 		host:       host,
 	}
+}
+
+// NewCachedDetector returns a Detector that probes the given host and caches detection results for the given TTL.
+func NewCachedDetector(httpClient *http.Client, host string, ttl time.Duration) Detector {
+	return NewDetector(api.NewCachedHTTPClient(httpClient, ttl), host)
 }
 
 func (d *detector) IssueFeatures() (IssueFeatures, error) {

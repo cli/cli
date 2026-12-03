@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/cli/cli/v2/api"
 	fd "github.com/cli/cli/v2/internal/featuredetection"
 	"github.com/cli/cli/v2/internal/ghrepo"
 	"github.com/cli/cli/v2/internal/tableprinter"
@@ -79,8 +78,7 @@ func listRun(opts *ListOptions) error {
 	// The detector is not needed when covered GHES versions fully support
 	// immutable releases (probably when 3.18 goes EOL).
 	if opts.Detector == nil {
-		cachedClient := api.NewCachedHTTPClient(httpClient, time.Hour*24)
-		opts.Detector = fd.NewDetector(cachedClient, baseRepo.RepoHost())
+		opts.Detector = fd.NewCachedDetector(httpClient, baseRepo.RepoHost(), time.Hour*24)
 	}
 
 	releaseFeatures, err := opts.Detector.ReleaseFeatures()

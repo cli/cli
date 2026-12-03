@@ -442,8 +442,7 @@ func createRun(opts *CreateOptions) error {
 	// TODO projectsV1Deprecation
 	// Remove this section as we should no longer need to detect
 	if opts.Detector == nil {
-		cachedClient := api.NewCachedHTTPClient(httpClient, time.Hour*24)
-		opts.Detector = fd.NewDetector(cachedClient, ctx.PRRefs.BaseRepo().RepoHost())
+		opts.Detector = fd.NewCachedDetector(httpClient, ctx.PRRefs.BaseRepo().RepoHost(), time.Hour*24)
 	}
 
 	projectsV1Support := opts.Detector.ProjectsV1()

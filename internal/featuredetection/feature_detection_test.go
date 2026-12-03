@@ -3,6 +3,7 @@ package featuredetection
 import (
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/MakeNowJust/heredoc"
 	"github.com/cli/cli/v2/internal/gh"
@@ -816,6 +817,23 @@ func TestAuthFeatures(t *testing.T) {
 			assert.Equal(t, tt.wantExpiring, features.ExpiringTokens)
 		})
 	}
+}
+
+func TestNewCachedDetector(t *testing.T) {
+	reg := &httpmock.Registry{}
+	defer reg.Verify(t)
+	var gotHeader string
+	reg.Register(
+		httpmock.WithHost(httpmock.REST("GET", "api/v3/meta"), "git.my.org"),
+		func(req *http.Request) (*http.Response, error) {
+			gotHeader = req.Header.Get("X-GH-CACHE-TTL")
+			return httpmock.JSONResponse(map[string]string{"installed_version": "3.23.0"})(req)
+		},
+	)
+
+	_, err := NewCachedDetector(&http.Client{Transport: reg}, "git.my.org", 24*time.Hour).AuthFeatures()
+	require.NoError(t, err)
+	assert.Equal(t, "24h0m0s", gotHeader)
 }
 
 func TestActionsFeatures(t *testing.T) {

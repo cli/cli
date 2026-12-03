@@ -130,8 +130,7 @@ func listRun(opts *ListOptions) error {
 	host, _ := cfg.Authentication().DefaultHost()
 
 	if opts.Detector == nil {
-		cachedClient := api.NewCachedHTTPClient(httpClient, time.Hour*24)
-		opts.Detector = fd.NewDetector(cachedClient, host)
+		opts.Detector = fd.NewCachedDetector(httpClient, host, time.Hour*24)
 	}
 	features, err := opts.Detector.RepositoryFeatures()
 	if err != nil {

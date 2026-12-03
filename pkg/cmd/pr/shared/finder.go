@@ -211,8 +211,7 @@ func (f *finder) Find(opts FindOptions) (*api.PullRequest, ghrepo.Interface, err
 
 	if fields.Contains("isInMergeQueue") || fields.Contains("isMergeQueueEnabled") {
 		if opts.Detector == nil {
-			cachedClient := api.NewCachedHTTPClient(httpClient, time.Hour*24)
-			opts.Detector = fd.NewDetector(cachedClient, f.baseRefRepo.RepoHost())
+			opts.Detector = fd.NewCachedDetector(httpClient, f.baseRefRepo.RepoHost(), time.Hour*24)
 		}
 		prFeatures, err := opts.Detector.PullRequestFeatures()
 		if err != nil {
@@ -236,8 +235,7 @@ func (f *finder) Find(opts FindOptions) (*api.PullRequest, ghrepo.Interface, err
 	// When removing this, remember to remove `projectCards` from the list of default fields in pr/view.go
 	if fields.Contains("projectCards") {
 		if opts.Detector == nil {
-			cachedClient := api.NewCachedHTTPClient(httpClient, time.Hour*24)
-			opts.Detector = fd.NewDetector(cachedClient, f.baseRefRepo.RepoHost())
+			opts.Detector = fd.NewCachedDetector(httpClient, f.baseRefRepo.RepoHost(), time.Hour*24)
 		}
 
 		if opts.Detector.ProjectsV1() == gh.ProjectsV1Unsupported {
