@@ -249,7 +249,7 @@ func renderRun(out io.Writer, opts WatchOptions, client *api.Client, repo ghrepo
 
 	for _, job := range jobs {
 		if as, ok := annotationCache[job.ID]; ok {
-			annotations = as
+			annotations = append(annotations, as...)
 			continue
 		}
 
@@ -265,8 +265,8 @@ func renderRun(out io.Writer, opts WatchOptions, client *api.Client, repo ghrepo
 
 		annotations = append(annotations, as...)
 
-		if job.Status != shared.InProgress {
-			annotationCache[job.ID] = annotations
+		if job.Status == shared.Completed {
+			annotationCache[job.ID] = as
 		}
 	}
 

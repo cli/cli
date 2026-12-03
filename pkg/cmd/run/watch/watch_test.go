@@ -524,3 +524,204 @@ func TestWatchRun_eventListenHint(t *testing.T) {
 		})
 	}
 }
+
+func TestWatchRun_annotationsCachingAndAggregation(t *testing.T) {
+	completedAt := time.Date(2021, 2, 23, 5, 51, 0, 0, time.UTC)
+
+	tests := []struct {
+		name           string
+		httpStubs      func(*httpmock.Registry)
+		wantContain    []string
+		wantNotContain []string
+	}{
+		{
+			name: "queued job on first poll shows annotations after completing",
+			httpStubs: func(reg *httpmock.Registry) {
+				inProgressRun := shared.TestRunWithCommit(2, shared.InProgress, "", "commit2")
+				completedRun := shared.TestRun(2, shared.Completed, shared.Failure)
+
+				queuedJob := shared.Job{
+					ID:     20,
+					Name:   "test",
+					Status: shared.Queued,
+				}
+				failedJob := shared.Job{
+					ID:          20,
+					Name:        "test",
+					Status:      shared.Completed,
+					Conclusion:  shared.Failure,
+					StartedAt:   shared.TestRunStartTime,
+					CompletedAt: completedAt,
+				}
+
+				// Poll 1: run in_progress, job queued with no annotations yet.
+				reg.Register(
+					httpmock.REST("GET", "repos/OWNER/REPO/actions/runs/2"),
+					httpmock.JSONResponse(inProgressRun))
+				reg.Register(
+					httpmock.REST("GET", "repos/OWNER/REPO/actions/workflows/123"),
+					httpmock.JSONResponse(shared.TestWorkflow))
+				reg.Register(
+					httpmock.REST("GET", "repos/OWNER/REPO/actions/runs/2"),
+					httpmock.JSONResponse(inProgressRun))
+				reg.Register(
+					httpmock.REST("GET", "runs/2/jobs"),
+					httpmock.JSONResponse(shared.JobsPayload{Jobs: []shared.Job{queuedJob}}))
+				reg.Register(
+					httpmock.REST("GET", "repos/OWNER/REPO/check-runs/20/annotations"),
+					httpmock.JSONResponse([]shared.Annotation{}))
+
+				// Poll 2: run completed, job completed with annotation; must be re-fetched.
+				reg.Register(
+					httpmock.REST("GET", "repos/OWNER/REPO/actions/runs/2"),
+					httpmock.JSONResponse(completedRun))
+				reg.Register(
+					httpmock.REST("GET", "runs/2/jobs"),
+					httpmock.JSONResponse(shared.JobsPayload{Jobs: []shared.Job{failedJob}}))
+				reg.Register(
+					httpmock.REST("GET", "repos/OWNER/REPO/check-runs/20/annotations"),
+					httpmock.JSONResponse([]shared.Annotation{{
+						JobName:   "test",
+						Message:   "TEST_JOB_ERROR",
+						Level:     shared.AnnotationFailure,
+						Path:      "main_test.go",
+						StartLine: 12,
+					}}))
+				reg.Register(
+					httpmock.REST("GET", "repos/OWNER/REPO/actions/workflows/123"),
+					httpmock.JSONResponse(shared.TestWorkflow))
+				reg.Register(
+					httpmock.REST("GET", "repos/OWNER/REPO/actions/workflows/123"),
+					httpmock.JSONResponse(shared.TestWorkflow))
+			},
+			wantContain: []string{
+				"ANNOTATIONS",
+				"TEST_JOB_ERROR",
+			},
+		},
+		{
+			name: "cached completed job annotations do not overwrite earlier jobs or re-fetch empty annotations",
+			httpStubs: func(reg *httpmock.Registry) {
+				inProgressRun := shared.TestRunWithCommit(2, shared.InProgress, "", "commit2")
+				completedRun := shared.TestRun(2, shared.Completed, shared.Failure)
+
+				slowRunning := shared.Job{
+					ID:        10,
+					Name:      "slow",
+					Status:    shared.InProgress,
+					StartedAt: shared.TestRunStartTime,
+				}
+				slowDone := shared.Job{
+					ID:          10,
+					Name:        "slow",
+					Status:      shared.Completed,
+					Conclusion:  shared.Failure,
+					StartedAt:   shared.TestRunStartTime,
+					CompletedAt: completedAt,
+				}
+				emptyDone := shared.Job{
+					ID:          15,
+					Name:        "lint",
+					Status:      shared.Completed,
+					Conclusion:  shared.Success,
+					StartedAt:   shared.TestRunStartTime,
+					CompletedAt: completedAt,
+				}
+				fastDone := shared.Job{
+					ID:          20,
+					Name:        "fast",
+					Status:      shared.Completed,
+					Conclusion:  shared.Failure,
+					StartedAt:   shared.TestRunStartTime,
+					CompletedAt: completedAt,
+				}
+
+				// Poll 1: slow in_progress, lint completed (0 annotations), fast completed (EARLY_FAST).
+				reg.Register(
+					httpmock.REST("GET", "repos/OWNER/REPO/actions/runs/2"),
+					httpmock.JSONResponse(inProgressRun))
+				reg.Register(
+					httpmock.REST("GET", "repos/OWNER/REPO/actions/workflows/123"),
+					httpmock.JSONResponse(shared.TestWorkflow))
+				reg.Register(
+					httpmock.REST("GET", "repos/OWNER/REPO/actions/runs/2"),
+					httpmock.JSONResponse(inProgressRun))
+				reg.Register(
+					httpmock.REST("GET", "runs/2/jobs"),
+					httpmock.JSONResponse(shared.JobsPayload{Jobs: []shared.Job{slowRunning, emptyDone, fastDone}}))
+				reg.Register(
+					httpmock.REST("GET", "repos/OWNER/REPO/check-runs/10/annotations"),
+					httpmock.JSONResponse([]shared.Annotation{}))
+				reg.Register(
+					httpmock.REST("GET", "repos/OWNER/REPO/check-runs/15/annotations"),
+					httpmock.JSONResponse([]shared.Annotation{}))
+				reg.Register(
+					httpmock.REST("GET", "repos/OWNER/REPO/check-runs/20/annotations"),
+					httpmock.JSONResponse([]shared.Annotation{{
+						JobName: "fast",
+						Message: "EARLY_FAST",
+						Level:   shared.AnnotationFailure,
+					}}))
+
+				// Poll 2: slow completes with LATE_SLOW; lint (ID 15) and fast (ID 20) use cache and are not re-fetched.
+				reg.Register(
+					httpmock.REST("GET", "repos/OWNER/REPO/actions/runs/2"),
+					httpmock.JSONResponse(completedRun))
+				reg.Register(
+					httpmock.REST("GET", "runs/2/jobs"),
+					httpmock.JSONResponse(shared.JobsPayload{Jobs: []shared.Job{slowDone, emptyDone, fastDone}}))
+				reg.Register(
+					httpmock.REST("GET", "repos/OWNER/REPO/check-runs/10/annotations"),
+					httpmock.JSONResponse([]shared.Annotation{{
+						JobName: "slow",
+						Message: "LATE_SLOW",
+						Level:   shared.AnnotationWarning,
+					}}))
+				reg.Register(
+					httpmock.REST("GET", "repos/OWNER/REPO/actions/workflows/123"),
+					httpmock.JSONResponse(shared.TestWorkflow))
+				reg.Register(
+					httpmock.REST("GET", "repos/OWNER/REPO/actions/workflows/123"),
+					httpmock.JSONResponse(shared.TestWorkflow))
+			},
+			wantContain: []string{
+				"LATE_SLOW",
+				"EARLY_FAST",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reg := &httpmock.Registry{}
+			defer reg.Verify(t)
+			tt.httpStubs(reg)
+
+			ios, _, stdout, _ := iostreams.Test()
+			opts := &WatchOptions{
+				IO: ios,
+				HttpClient: func() (*http.Client, error) {
+					return &http.Client{Transport: reg}, nil
+				},
+				BaseRepo: func() (ghrepo.Interface, error) {
+					return ghrepo.FromFullName("OWNER/REPO")
+				},
+				Now: func() time.Time {
+					return time.Date(2021, 2, 23, 5, 50, 0, 0, time.UTC)
+				},
+				RunID:      "2",
+				ExitStatus: true,
+			}
+
+			err := watchRun(opts)
+			assert.EqualError(t, err, cmdutil.SilentError.Error())
+			got := stdout.String()
+			for _, want := range tt.wantContain {
+				assert.Contains(t, got, want)
+			}
+			for _, unwanted := range tt.wantNotContain {
+				assert.NotContains(t, got, unwanted)
+			}
+		})
+	}
+}
