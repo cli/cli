@@ -638,7 +638,7 @@ func (d *detector) EventsFeatures() (EventsFeatures, error) {
 	defer cancel()
 	client := api.NewClientFromHTTP(d.client(http.StatusForbidden, http.StatusNotFound))
 	// Unlike other detections, which inspect the schema, this one calls a real endpoint, so the header marks the request
-	// as feature detection rather than data retrieval.
+	// as feature detection.
 	resp, err := client.RequestWithContext(ctx, d.host, http.MethodGet, u.String(), nil,
 		api.WithHeader("gh-feature-detection", "true"))
 	if err != nil {
