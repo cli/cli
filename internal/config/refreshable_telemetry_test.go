@@ -114,6 +114,7 @@ func TestRefreshTelemetry(t *testing.T) {
 			wantOutcome: "rejected_removed",
 			wantLock:    "held",
 			wantStorage: "plaintext",
+			wantWarning: "The refresh token of account test-user on github.com was rejected, so gh removed the stored credential",
 		},
 		{
 			name: "rejected but removal failed",
@@ -151,6 +152,7 @@ func TestRefreshTelemetry(t *testing.T) {
 			wantOutcome: "rejected_removed",
 			wantLock:    "held",
 			wantStorage: "keyring",
+			wantWarning: "The refresh token of account test-user on github.com was rejected, so gh removed the stored credential",
 		},
 		{
 			name:   "rejected but the keyring silently kept the credential",
@@ -213,6 +215,7 @@ func TestRefreshTelemetry(t *testing.T) {
 			wantOutcome: "rejected_removed",
 			wantLock:    "held",
 			wantStorage: "plaintext",
+			wantWarning: "The refresh token of account test-user on github.com was rejected, so gh removed the stored credential",
 		},
 		{
 			name:        "rejected and kept without the lock",
@@ -221,6 +224,7 @@ func TestRefreshTelemetry(t *testing.T) {
 			wantOutcome: "rejected_kept",
 			wantLock:    "unavailable",
 			wantStorage: "plaintext",
+			wantWarning: "The refresh token of account test-user on github.com was rejected, so gh could not authenticate",
 		},
 		{
 			name: "persist failed",
@@ -250,6 +254,45 @@ func TestRefreshTelemetry(t *testing.T) {
 			wantOutcome: "exchange_failed",
 			wantLock:    "held",
 			wantStorage: "plaintext",
+			wantWarning: "Could not refresh the token of account test-user on github.com: token endpoint unreachable",
+		},
+		{
+			name: "server returned an invalid credential",
+			refresher: func(*testing.T) gh.TokenRefresher {
+				return &ghmock.TokenRefresherMock{
+					RefreshFunc: func(string, string) (gh.RefreshableCredential, error) {
+						return gh.RefreshableCredential{RefreshToken: "new-refresh"}, nil
+					},
+				}
+			},
+			wantOutcome: "invalid_response",
+			wantLock:    "held",
+			wantStorage: "plaintext",
+			wantWarning: "Could not refresh the token of account test-user on github.com: " +
+				"the server returned an invalid credential: access token is empty",
+		},
+		{
+			name:   "reading the credential under the lock failed",
+			secure: true,
+			whileLock: func(t *testing.T) {
+				require.NoError(t, keyring.Set(refreshableServiceName(host), user, "not json"))
+			},
+			refresher:   func(*testing.T) gh.TokenRefresher { return renewingRefresher() },
+			wantOutcome: "read_failed",
+			wantLock:    "held",
+			wantStorage: "unknown",
+			wantWarning: "Could not read the stored token of account test-user on github.com to refresh it: invalid refreshable keyring credentials",
+		},
+		{
+			name:   "credential removed while waiting for the lock",
+			secure: true,
+			whileLock: func(*testing.T) {
+				keyring.MockInit()
+			},
+			refresher:   func(*testing.T) gh.TokenRefresher { return renewingRefresher() },
+			wantOutcome: "read_failed",
+			wantLock:    "held",
+			wantStorage: "unknown",
 		},
 		{
 			name:        "skipped because the lock file is inaccessible",
@@ -386,6 +429,9 @@ func TestRefreshTelemetryRecordsUnfinishedAttempts(t *testing.T) {
 		require.Error(t, err)
 		require.Len(t, spy.events, 1)
 		require.Equal(t, "reload_failed", spy.events[0].Dimensions["refresh_outcome"])
+		require.Len(t, authCfg.Warnings(), 1)
+		require.Contains(t, authCfg.Warnings()[0],
+			"Could not refresh the token of account test-user on github.com: could not reload configuration: reload failed")
 	})
 
 	t.Run("when the refresh panics", func(t *testing.T) {

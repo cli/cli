@@ -443,6 +443,16 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 		current, secure, err := c.refreshableForUser(hostname, username)
 		if err != nil {
 			attempt.outcome = refreshOutcomeReadFailed
+			// A missing credential means it was removed in the meantime, for example after a rejected refresh token,
+			// and whatever removed it is responsible for telling the user. An unavailable keyring also reads as
+			// missing, but it would have hidden the credential from the caller too, so it rarely gets this far.
+			if !errors.Is(err, errRefreshableNotFound) {
+				c.addWarning(fmt.Sprintf(
+					"Could not read the stored token of account %s on %s to refresh it: %v. "+
+						"The token has expired or is about to expire, so requests may fail. "+
+						"If this persists, run `gh auth login -h %s` to sign in again.",
+					username, hostname, err, hostname))
+			}
 			return err
 		}
 		attempt.storage = refreshStorageType(secure)
@@ -476,6 +486,8 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 			attempt.outcome = refreshOutcomeRejectedKept
 			if lockHeld {
 				c.removeRejectedCredential(hostname, username, secure, &attempt)
+			} else {
+				c.warnRejectedKept(hostname, username)
 			}
 			return gh.ErrRefreshTokenInvalid
 		}
@@ -488,6 +500,9 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 			// transient failure to let callers advise re-authentication instead of a pointless retry.
 			if !errors.Is(err, gh.ErrRefreshTokenInvalid) {
 				attempt.outcome = refreshOutcomeExchangeFailed
+				// Some causes need action from the user, such as an unverified primary email address, which the server
+				// reports in the error message.
+				c.warnRefreshFailed(hostname, username, err)
 				return err
 			}
 
@@ -533,6 +548,8 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 			attempt.outcome = refreshOutcomeRejectedKept
 			if lockHeld {
 				c.removeRejectedCredential(hostname, username, secure, &attempt)
+			} else {
+				c.warnRejectedKept(hostname, username)
 			}
 			return err
 		}
@@ -540,6 +557,8 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 		if err := validateRefreshableCredential(newCredential); err != nil {
 			attempt.outcome = refreshOutcomeInvalidResponse
 			result = current
+			err = fmt.Errorf("the server returned an invalid credential: %w", err)
+			c.warnRefreshFailed(hostname, username, err)
 			return err
 		}
 		if err := c.persistRefreshedCredential(hostname, username, newCredential, secure); err != nil {
@@ -569,8 +588,19 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 	if err != nil && attempt.outcome == refreshOutcomeIncomplete {
 		// withFreshConfigForRefresh only fails without running the callback when reloading the configuration fails.
 		attempt.outcome = refreshOutcomeReloadFailed
+		c.warnRefreshFailed(hostname, username, err)
 	}
 	return result, status, err
+}
+
+// warnRefreshFailed warns that refreshing the expiring token failed with err and the current token is used as is.
+// Callers of the refreshing token methods drop the returned error, so without it the user would only see the generic
+// HTTP 401 the stale token eventually earns.
+func (c *AuthConfig) warnRefreshFailed(hostname, username string, err error) {
+	c.addWarning(fmt.Sprintf(
+		"Could not refresh the token of account %s on %s: %v. "+
+			"The token has expired or is about to expire, so requests may fail until a refresh succeeds.",
+		username, hostname, err))
 }
 
 // refreshRejectionRecheckDelays are the pauses before each re-read in credentialRotatedByPeer. The first re-read is
@@ -600,18 +630,35 @@ func (c *AuthConfig) credentialRotatedByPeer(hostname, username, rejectedRefresh
 	return gh.Credential{}, false
 }
 
+// warnRejectedKept warns that the server rejected the refresh token while gh did not hold the refresh lock, so the
+// stored credential was kept and the caller receives no token. Without the lock the rejection may only mean that a peer
+// spent the same refresh token first, so the advice to sign in again is conditional.
+func (c *AuthConfig) warnRejectedKept(hostname, username string) {
+	c.addWarning(fmt.Sprintf(
+		"The refresh token of account %s on %s was rejected, so gh could not authenticate as that account. gh kept the "+
+			"stored credential because another gh process may have renewed it at the same time. "+
+			"If this persists, run `gh auth login -h %s` to sign in again.",
+		username, hostname, hostname))
+}
+
 // removeRejectedCredential removes the user's stored credential after the server rejected its refresh token, and
 // records the outcome on attempt. secure tells whether the credential was read from the keyring.
 //
 // It deliberately returns no error. The removal is cleanup on a path that has already failed: the refresh reports the
 // rejection either way, and the user has to sign in again whether or not the removal succeeds, so a removal error must
 // not replace the rejection the caller acts on. Callers of the refreshing token methods also drop returned errors, so
-// the error would never reach the user anyway. Instead, a failed removal is recorded in telemetry and surfaced as a
-// warning, because the rejected credential would otherwise keep being presented without the user knowing why.
+// the error would never reach the user anyway. Instead, the outcome is recorded in telemetry and surfaced as a warning
+// either way. After a successful removal, the next request goes out unauthenticated and may fail in a way that does not
+// point at the lost credential. After a failed removal, the rejected credential keeps being presented without the user
+// knowing why.
 func (c *AuthConfig) removeRejectedCredential(hostname, username string, secure bool, attempt *refreshAttempt) {
 	err := c.removeCredentialForUser(hostname, username, secure)
 	if err == nil {
 		attempt.outcome = refreshOutcomeRejectedRemoved
+		c.addWarning(fmt.Sprintf(
+			"The refresh token of account %s on %s was rejected, so gh removed the stored credential. "+
+				"Run `gh auth login -h %s` to sign in again.",
+			username, hostname, hostname))
 		return
 	}
 	attempt.outcome = refreshOutcomeRejectedRemoveFailed
