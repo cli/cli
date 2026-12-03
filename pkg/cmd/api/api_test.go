@@ -804,13 +804,15 @@ func Test_apiRun(t *testing.T) {
 }
 
 func Test_apiRun_eventListenHint(t *testing.T) {
-	const hint = "hint: if you need to wait for this pull request to be reviewed, merged, or closed before continuing, use this instead of polling:\n" +
-		"    gh event listen --resource https://github.com/OWNER/REPO/pull/7 --event com.github.pull_request.review.submitted.v1,com.github.pull_request.state.changed.v1\n" +
-		"  - It prints the first event as a JSON line on stdout and exits; run it again to wait for the next one.\n" +
-		"  - Add `--timeout` to stop waiting after a while, for example `--timeout 30m`; it then exits with status 8.\n" +
-		"  - Events carry no details; read the pull request to see what changed.\n" +
-		"  - It misses changes made before it starts, so read the pull request once it is running.\n" +
-		"  - See `gh event listen --help` for other event types.\n"
+	hint := func(host string) string {
+		return "hint: if you need to wait for this pull request to be reviewed, merged, or closed before continuing, use this instead of polling:\n" +
+			"    gh event listen --resource https://" + host + "/OWNER/REPO/pull/7 --event com.github.pull_request.review.submitted.v1,com.github.pull_request.state.changed.v1\n" +
+			"  - It prints the first event as a JSON line on stdout and exits; run it again to wait for the next one.\n" +
+			"  - Add `--timeout` to stop waiting after a while, for example `--timeout 30m`; it then exits with status 8.\n" +
+			"  - Events carry no details; read the pull request to see what changed.\n" +
+			"  - It misses changes made before it starts, so read the pull request once it is running.\n" +
+			"  - See `gh event listen --help` for other event types.\n"
+	}
 	tests := []struct {
 		name     string
 		agent    string
@@ -821,15 +823,16 @@ func Test_apiRun_eventListenHint(t *testing.T) {
 		want     string
 		wantErr  error
 	}{
-		{name: "agent reading pull request reviews", agent: "copilot-cli", path: "repos/OWNER/REPO/pulls/7/reviews", want: hint},
-		{name: "agent reading a pull request with a query", agent: "copilot-cli", path: "/repos/OWNER/REPO/pulls/7?per_page=1", want: hint},
+		{name: "agent reading pull request reviews", agent: "copilot-cli", path: "repos/OWNER/REPO/pulls/7/reviews", want: hint("github.com")},
+		{name: "agent reading a pull request with a query", agent: "copilot-cli", path: "/repos/OWNER/REPO/pulls/7?per_page=1", want: hint("github.com")},
 		{name: "agent writing to a pull request", agent: "copilot-cli", method: "POST", path: "repos/OWNER/REPO/pulls/7/reviews"},
 		{name: "agent reading pull request list", agent: "copilot-cli", path: "repos/OWNER/REPO/pulls"},
 		{name: "agent reading an issue", agent: "copilot-cli", path: "repos/OWNER/REPO/issues/7"},
-		{name: "agent reading a pull request on another host", agent: "copilot-cli", path: "repos/OWNER/REPO/pulls/7", hostname: "ghe.example.com"},
-		{name: "agent reading a pull request by its absolute API URL", agent: "copilot-cli", path: "https://api.github.com/repos/OWNER/REPO/pulls/7/reviews?per_page=1", want: hint},
-		{name: "agent reading a pull request by its absolute API URL while targeting another host", agent: "copilot-cli", path: "https://api.github.com/repos/OWNER/REPO/pulls/7", hostname: "ghe.example.com", want: hint},
-		{name: "agent reading a pull request by an absolute URL on another host", agent: "copilot-cli", path: "https://ghe.example.com/api/v3/repos/OWNER/REPO/pulls/7"},
+		{name: "agent reading a pull request on another host", agent: "copilot-cli", path: "repos/OWNER/REPO/pulls/7", hostname: "ghe.example.com", want: hint("ghe.example.com")},
+		{name: "agent reading a pull request by its absolute API URL", agent: "copilot-cli", path: "https://api.github.com/repos/OWNER/REPO/pulls/7/reviews?per_page=1", want: hint("github.com")},
+		{name: "agent reading a pull request by its absolute API URL while targeting another host", agent: "copilot-cli", path: "https://api.github.com/repos/OWNER/REPO/pulls/7", hostname: "ghe.example.com", want: hint("github.com")},
+		{name: "agent reading a pull request by its absolute GHES API URL", agent: "copilot-cli", path: "https://ghe.example.com/api/v3/repos/OWNER/REPO/pulls/7", want: hint("ghe.example.com")},
+		{name: "agent reading a pull request by its absolute GHE.com API URL", agent: "copilot-cli", path: "https://api.tenant.ghe.com/repos/OWNER/REPO/pulls/7", want: hint("tenant.ghe.com")},
 		{name: "agent reading a missing pull request", agent: "copilot-cli", path: "repos/OWNER/REPO/pulls/7", status: 404, want: "gh: HTTP 404\n", wantErr: cmdutil.SilentError},
 		{name: "no agent", path: "repos/OWNER/REPO/pulls/7"},
 	}
