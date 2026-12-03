@@ -31,7 +31,7 @@ func NewCmdPR(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder) *cob
 		Long: heredoc.Docf(`
 			Work with GitHub pull requests.
 
-			To wait for a pull request to be reviewed, merged, or closed, use %[1]sgh event listen%[1]s instead of polling.
+			To wait for a pull request on %[1]sgithub.com%[1]s to be reviewed, merged, or closed, use %[1]sgh event listen%[1]s instead of polling.
 			Changes made before the listener starts are not reported, so read the pull request once it is listening.
 		`, "`"),
 		Example: heredoc.Doc(`

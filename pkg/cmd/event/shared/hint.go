@@ -3,14 +3,16 @@ package shared
 import (
 	"fmt"
 	"io"
+	"net/url"
 
 	"github.com/MakeNowJust/heredoc"
 	fd "github.com/cli/cli/v2/internal/featuredetection"
+	"github.com/cli/cli/v2/pkg/cmd/event/client"
 )
 
 // PrintListenHint suggests `gh event listen` for the given pull request URL, because agents tend to poll when asked to
-// wait for a pull request to change. It prints nothing if event subscriptions are not enabled for the account, as told
-// by detector.
+// wait for a pull request to change. It prints nothing for hosts the Events API does not support, or if event
+// subscriptions are not enabled for the account, as told by detector.
 //
 // The suggested command exits on the first event by default, which suits agent harnesses: they resume an agent when
 // a background command exits, not when it prints.
@@ -25,7 +27,7 @@ func PrintListenHint(w io.Writer, detector fd.Detector, pullRequestURL string) {
 
 // PrintChecksListenHint suggests `gh event listen` for the check suites of the given pull request URL, because agents
 // tend to poll workflow runs when asked to wait for a pull request's checks to finish. Like PrintListenHint, it prints
-// nothing if event subscriptions are not enabled for the account.
+// nothing if the host or account does not support event subscriptions.
 func PrintChecksListenHint(w io.Writer, detector fd.Detector, pullRequestURL string) {
 	printListenHint(w, detector, pullRequestURL, listenHint{
 		purpose: "if you need to wait for the checks of this pull request to finish before continuing",
@@ -49,7 +51,8 @@ type listenHint struct {
 }
 
 func printListenHint(w io.Writer, detector fd.Detector, pullRequestURL string, h listenHint) {
-	if pullRequestURL == "" {
+	u, err := url.Parse(pullRequestURL)
+	if pullRequestURL == "" || err != nil || !client.SupportedHost(u.Hostname()) {
 		return
 	}
 	// TODO eventSubscriptionsPreviewCleanup

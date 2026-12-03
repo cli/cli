@@ -17,7 +17,7 @@ func NewCmdEvent(f *cmdutil.Factory) *cobra.Command {
 			Listen to events on GitHub resources as they happen, instead of polling. Changes made before
 			the listener starts are not reported, so read the resource once it is listening.
 
-			This is a preview, available to accounts enabled for event subscriptions.
+			This is a preview, available on %[1]sgithub.com%[1]s to accounts enabled for event subscriptions.
 		`, "`"),
 	}
 

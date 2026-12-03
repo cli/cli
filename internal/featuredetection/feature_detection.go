@@ -624,10 +624,15 @@ func (d *detector) AuthFeatures() (AuthFeatures, error) {
 
 const eventsFeatureDetectionTimeout = 3 * time.Second
 
-// EventsFeatures checks whether event subscriptions are enabled for the authenticated account. A 403 response means they
-// are not enabled for the account, and a 404 response means the host does not have the endpoint at all. Both are cached
-// like a successful response when the detector caches results.
+// EventsFeatures checks whether event subscriptions are enabled for the authenticated account. Only github.com is
+// supported, so GitHub Enterprise Server and GHE.com hosts report unavailable without making a request. A 403 response
+// means they are not enabled for the account, and a 404 response means the host does not have the endpoint at all. Both
+// are cached like a successful response when the detector caches results.
 func (d *detector) EventsFeatures() (EventsFeatures, error) {
+	if ghauth.IsEnterprise(d.host) || ghauth.IsTenancy(d.host) {
+		return EventsFeatures{}, nil
+	}
+
 	u, err := safeurl.JoinPath("event-subscriptions")
 	if err != nil {
 		return EventsFeatures{}, err

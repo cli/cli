@@ -377,7 +377,7 @@ func TestListenRun(t *testing.T) {
 			name:       "stops when a subscription passed by ID is not found",
 			opts:       ListenOptions{Subscription: "sub_1"},
 			openErrs:   []error{subNotFoundErr},
-			wantErrMsg: "subscription sub_1 was not found; it may have expired, or the host does not support event subscriptions: " + subNotFoundErr.Error() + "\n" + resubscribeAdviceMsg,
+			wantErrMsg: "subscription sub_1 was not found; it may have expired: " + subNotFoundErr.Error() + "\n" + resubscribeAdviceMsg,
 		},
 		{
 			name:       "retries attaching the stream when the server is unavailable",

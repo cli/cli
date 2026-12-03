@@ -9,7 +9,6 @@ import (
 	fd "github.com/cli/cli/v2/internal/featuredetection"
 	"github.com/cli/cli/v2/internal/ghrepo"
 	eventShared "github.com/cli/cli/v2/pkg/cmd/event/shared"
-	ghauth "github.com/cli/go-gh/v2/pkg/auth"
 )
 
 var pullRequestPathRE = regexp.MustCompile(`^/?repos/([^/?#]+)/([^/?#]+)/pulls/(\d+)(?:[/?#].*)?$`)
@@ -21,12 +20,13 @@ func printEventListenHint(opts *ApiOptions, host, method, requestPath string) {
 		return
 	}
 	if strings.Contains(requestPath, "://") {
-		// An absolute URL, such as the api_url of an event, decides the host on its own.
+		// An absolute URL decides the host on its own. Event subscriptions are only available on github.com, so only
+		// its API URLs, such as the api_url of an event, can get the hint.
 		u, err := url.Parse(requestPath)
-		if err != nil {
+		if err != nil || !strings.EqualFold(u.Host, "api.github.com") {
 			return
 		}
-		host, requestPath = ghauth.NormalizeHostname(u.Hostname()), strings.TrimPrefix(u.Path, "/api/v3")
+		host, requestPath = "github.com", u.Path
 	}
 	m := pullRequestPathRE.FindStringSubmatch(requestPath)
 	if m == nil {

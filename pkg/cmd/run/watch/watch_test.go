@@ -423,6 +423,7 @@ func TestWatchRun_eventListenHint(t *testing.T) {
 
 	tests := []struct {
 		name          string
+		host          string
 		invokingAgent string
 		completed     bool
 		pullRequests  string
@@ -451,6 +452,13 @@ func TestWatchRun_eventListenHint(t *testing.T) {
 			name:          "agent watching a run without a pull request",
 			invokingAgent: "copilot-cli",
 			wantStdout:    "trunk CI · 2\n",
+		},
+		{
+			name:          "agent watching a pull request run on an unsupported host",
+			host:          "octocorp.ghe.com",
+			invokingAgent: "copilot-cli",
+			pullRequests:  pullRequestNodes,
+			wantStdout:    "OWNER/REPO#2898",
 		},
 	}
 
@@ -486,6 +494,10 @@ func TestWatchRun_eventListenHint(t *testing.T) {
 					httpmock.JSONResponse(shared.JobsPayload{Jobs: []shared.Job{}}))
 			}
 
+			host := tt.host
+			if host == "" {
+				host = "github.com"
+			}
 			ios, _, stdout, stderr := iostreams.Test()
 			opts := &WatchOptions{
 				IO: ios,
@@ -493,7 +505,7 @@ func TestWatchRun_eventListenHint(t *testing.T) {
 					return &http.Client{Transport: reg}, nil
 				},
 				BaseRepo: func() (ghrepo.Interface, error) {
-					return ghrepo.New("OWNER", "REPO"), nil
+					return ghrepo.NewWithHost("OWNER", "REPO", host), nil
 				},
 				Now: func() time.Time {
 					return time.Date(2021, 2, 23, 5, 50, 0, 0, time.UTC)

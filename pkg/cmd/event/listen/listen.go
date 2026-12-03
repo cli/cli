@@ -115,6 +115,8 @@ func NewCmdListen(f *cmdutil.Factory, runF func(*ListenOptions) error) *cobra.Co
 			of them at a time. To listen to an existing subscription, pass its ID with %[1]s--subscription%[1]s.
 
 			If the event stream breaks, the command reconnects. Events that happen while it is disconnected are not delivered.
+
+			Events are only available for pull requests on %[1]sgithub.com%[1]s, not on GitHub Enterprise Server or GHE.com.
 		`, "`", shared.EventTypesHelp()),
 		Example: heredoc.Doc(`
 			# Wait for the next review on a pull request, for up to 30 minutes
@@ -307,8 +309,7 @@ func (l *listener) listen(ctx context.Context) error {
 			}
 			if errors.Is(err, client.ErrSubscriptionNotFound) {
 				if l.opts.Subscription != "" {
-					// TODO eventSubscriptionsHostSupportCleanup
-					return fmt.Errorf("subscription %s was not found; it may have expired, or the host does not support event subscriptions: %w\n%s",
+					return fmt.Errorf("subscription %s was not found; it may have expired: %w\n%s",
 						l.opts.Subscription, err, resubscribeAdvice)
 				}
 				if !resubscribed {
@@ -411,8 +412,7 @@ func (l *listener) subscribe(ctx context.Context) error {
 		case ctx.Err() != nil:
 			return ctx.Err()
 		case errors.Is(err, client.ErrResourceNotFound):
-			// TODO eventSubscriptionsHostSupportCleanup
-			return fmt.Errorf("could not subscribe to %s; the pull request was not found, you cannot access it, or the host does not support event subscriptions: %w",
+			return fmt.Errorf("could not subscribe to %s; the pull request was not found, or you cannot access it: %w",
 				l.opts.Resource, err)
 		case !isRetryable(err):
 			return shared.SubscriptionLimitError(err)

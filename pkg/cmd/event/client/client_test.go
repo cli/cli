@@ -357,18 +357,9 @@ func TestClientErrors(t *testing.T) {
 			wantErr:     ErrSubscriptionNotFound,
 			wantMessage: "Not Found",
 		},
-		{
-			name:        "stream on a host that rejects the event stream media type",
-			call:        stream,
-			matcher:     httpmock.REST("GET", "event-subscriptions/sub_1/events"),
-			responder:   errorResponse(http.StatusUnsupportedMediaType, "Unsupported 'Accept' header"),
-			wantErr:     ErrUnsupportedHost,
-			wantMessage: "Unsupported 'Accept' header",
-			wantHint:    "the host does not support event subscriptions",
-		},
 	}
 
-	sentinels := []error{ErrResourceNotFound, ErrSubscriptionNotFound, ErrPreviewNotEnabled, ErrUnsupportedHost}
+	sentinels := []error{ErrUnsupportedHost, ErrResourceNotFound, ErrSubscriptionNotFound, ErrPreviewNotEnabled}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -469,4 +460,16 @@ func TestOpenStream(t *testing.T) {
 
 		require.ErrorContains(t, err, `unexpected event stream content type "application/json"`)
 	})
+}
+
+func TestClientUnsupportedHost(t *testing.T) {
+	for _, host := range []string{"ghe.example.com", "example.ghe.com"} {
+		t.Run(host, func(t *testing.T) {
+			client, _ := newTestClient(t, host)
+
+			_, err := client.GetSubscription(context.Background(), "sub_1")
+
+			require.ErrorIs(t, err, ErrUnsupportedHost)
+		})
+	}
 }

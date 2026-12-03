@@ -958,29 +958,44 @@ func TestActionsFeatures(t *testing.T) {
 func TestEventsFeatures(t *testing.T) {
 	tests := []struct {
 		name         string
+		hostname     string
 		status       int
 		wantFeatures EventsFeatures
 		wantErr      bool
 	}{
 		{
 			name:         "subscriptions enabled",
+			hostname:     "github.com",
 			status:       http.StatusOK,
 			wantFeatures: EventsFeatures{Subscriptions: true},
 		},
 		{
 			name:         "subscriptions not enabled",
+			hostname:     "github.com",
 			status:       http.StatusForbidden,
 			wantFeatures: EventsFeatures{Subscriptions: false},
 		},
 		{
 			name:         "endpoint does not exist",
+			hostname:     "github.com",
 			status:       http.StatusNotFound,
 			wantFeatures: EventsFeatures{Subscriptions: false},
 		},
 		{
-			name:    "server error",
-			status:  http.StatusInternalServerError,
-			wantErr: true,
+			name:     "server error",
+			hostname: "github.com",
+			status:   http.StatusInternalServerError,
+			wantErr:  true,
+		},
+		{
+			name:         "GHES host",
+			hostname:     "ghe.example.com",
+			wantFeatures: EventsFeatures{Subscriptions: false},
+		},
+		{
+			name:         "GHE.com host",
+			hostname:     "example.ghe.com",
+			wantFeatures: EventsFeatures{Subscriptions: false},
 		},
 	}
 
@@ -988,20 +1003,25 @@ func TestEventsFeatures(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			reg := &httpmock.Registry{}
 			defer reg.Verify(t)
-			reg.Register(
-				httpmock.QueryMatcher("GET", "event-subscriptions", url.Values{"per_page": {"1"}}),
-				func(req *http.Request) (*http.Response, error) {
-					assert.Equal(t, "true", req.Header.Get("gh-feature-detection"))
-					return httpmock.StatusStringResponse(tt.status, `{}`)(req)
-				})
+			if tt.status != 0 {
+				reg.Register(
+					httpmock.QueryMatcher("GET", "event-subscriptions", url.Values{"per_page": {"1"}}),
+					func(req *http.Request) (*http.Response, error) {
+						assert.Equal(t, "true", req.Header.Get("gh-feature-detection"))
+						return httpmock.StatusStringResponse(tt.status, `{}`)(req)
+					})
+			}
 
-			features, err := NewDetector(&http.Client{Transport: reg}, "github.com").EventsFeatures()
+			features, err := NewDetector(&http.Client{Transport: reg}, tt.hostname).EventsFeatures()
 			if tt.wantErr {
 				require.Error(t, err)
 				return
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantFeatures, features)
+			if tt.status == 0 {
+				assert.Empty(t, reg.Requests)
+			}
 		})
 	}
 }

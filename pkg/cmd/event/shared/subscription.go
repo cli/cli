@@ -36,8 +36,7 @@ func NormalizeEventTypes(names []string) []string {
 // SubscriptionNotFoundError reports a subscription the API did not find. The API does not tell a missing
 // subscription apart from an expired, deleted, or another account's one.
 func SubscriptionNotFoundError(id string) error {
-	// TODO eventSubscriptionsHostSupportCleanup
-	return fmt.Errorf("subscription %s was not found; it may have expired or been deleted, you cannot access it, or the host does not support event subscriptions", id)
+	return fmt.Errorf("subscription %s was not found; it may have expired or been deleted, or you cannot access it", id)
 }
 
 // SubscriptionLimitError adds the commands that free a subscription slot to err when it reports the subscription

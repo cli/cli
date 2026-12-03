@@ -2,6 +2,7 @@ package view
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -675,12 +676,14 @@ func TestPRView_eventListenHint(t *testing.T) {
 		name       string
 		agent      string
 		state      string
+		host       string
 		jsonFields []string
 		wantFields []string
 		wantStdout string
 		want       string
 	}{
 		{name: "agent viewing an open pull request", agent: "copilot-cli", state: "OPEN", want: hint},
+		{name: "agent viewing a pull request on another host", agent: "copilot-cli", state: "OPEN", host: "ghe.example.com"},
 		{name: "agent viewing a merged pull request", agent: "copilot-cli", state: "MERGED"},
 		{name: "agent viewing a closed pull request", agent: "copilot-cli", state: "CLOSED"},
 		{name: "no agent", state: "OPEN"},
@@ -712,7 +715,7 @@ func TestPRView_eventListenHint(t *testing.T) {
 			finder := shared.NewMockFinder("123", &api.PullRequest{
 				Number: 123,
 				State:  tt.state,
-			}, ghrepo.New("OWNER", "REPO"))
+			}, ghrepo.NewWithHost("OWNER", "REPO", cmp.Or(tt.host, "github.com")))
 			opts := &ViewOptions{
 				IO:            ios,
 				Detector:      &fd.EnabledDetectorMock{},

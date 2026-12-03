@@ -85,8 +85,7 @@ func TestDeleteRun(t *testing.T) {
 			name:      "missing subscription",
 			tty:       true,
 			deleteErr: client.ErrSubscriptionNotFound,
-			wantErr: "subscription sub_1 was not found; it may have expired or been deleted, you cannot access it" +
-				", or the host does not support event subscriptions",
+			wantErr:   "subscription sub_1 was not found; it may have expired or been deleted, or you cannot access it",
 		},
 		{
 			name:      "other error",

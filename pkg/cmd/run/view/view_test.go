@@ -2971,6 +2971,7 @@ func TestViewRun_eventListenHint(t *testing.T) {
 
 	tests := []struct {
 		name          string
+		host          string
 		run           shared.Run
 		invokingAgent string
 		exporter      cmdutil.Exporter
@@ -2996,6 +2997,13 @@ func TestViewRun_eventListenHint(t *testing.T) {
 			invokingAgent: "copilot-cli",
 			exporter:      jsonExporter,
 			noPullRequest: true,
+		},
+		{
+			name:          "agent viewing an in-progress run on an unsupported host as JSON",
+			host:          "octocorp.ghe.com",
+			run:           inProgressRun,
+			invokingAgent: "copilot-cli",
+			exporter:      jsonExporter,
 		},
 		{
 			name:          "agent viewing a completed run",
@@ -3036,6 +3044,10 @@ func TestViewRun_eventListenHint(t *testing.T) {
 					httpmock.StringResponse(`{}`))
 			}
 
+			host := tt.host
+			if host == "" {
+				host = "github.com"
+			}
 			ios, _, stdout, stderr := iostreams.Test()
 			opts := &ViewOptions{
 				IO: ios,
@@ -3043,7 +3055,7 @@ func TestViewRun_eventListenHint(t *testing.T) {
 					return &http.Client{Transport: reg}, nil
 				},
 				BaseRepo: func() (ghrepo.Interface, error) {
-					return ghrepo.New("OWNER", "REPO"), nil
+					return ghrepo.NewWithHost("OWNER", "REPO", host), nil
 				},
 				Now: func() time.Time {
 					return time.Date(2021, 2, 23, 5, 50, 0, 0, time.UTC)

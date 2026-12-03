@@ -98,8 +98,7 @@ func createRun(ctx context.Context, opts *CreateOptions) error {
 	opts.IO.StopProgressIndicator()
 	if err != nil {
 		if errors.Is(err, client.ErrResourceNotFound) {
-			// TODO eventSubscriptionsHostSupportCleanup
-			return fmt.Errorf("could not subscribe to %s; the resource was not found, you cannot access it, or the host does not support event subscriptions: %w",
+			return fmt.Errorf("could not subscribe to %s; the resource was not found, or you cannot access it: %w",
 				opts.Resource, err)
 		}
 		return shared.SubscriptionLimitError(fmt.Errorf("failed to create subscription: %w", err))

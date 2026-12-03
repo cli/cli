@@ -10,19 +10,34 @@ import (
 
 func TestPrintListenHint(t *testing.T) {
 	tests := []struct {
-		name     string
-		detector fd.Detector
-		wantHint bool
+		name           string
+		detector       fd.Detector
+		pullRequestURL string
+		wantHint       bool
 	}{
 		{
-			name:     "event subscriptions enabled",
-			detector: &fd.EnabledDetectorMock{},
-			wantHint: true,
+			name:           "event subscriptions enabled",
+			detector:       &fd.EnabledDetectorMock{},
+			pullRequestURL: "https://github.com/OWNER/REPO/pull/1",
+			wantHint:       true,
 		},
 		{
-			name:     "event subscriptions not enabled",
-			detector: &fd.DisabledDetectorMock{},
-			wantHint: false,
+			name:           "event subscriptions not enabled",
+			detector:       &fd.DisabledDetectorMock{},
+			pullRequestURL: "https://github.com/OWNER/REPO/pull/1",
+			wantHint:       false,
+		},
+		{
+			name:           "unsupported GHES host",
+			detector:       &fd.EnabledDetectorMock{},
+			pullRequestURL: "https://ghe.example.com/OWNER/REPO/pull/1",
+			wantHint:       false,
+		},
+		{
+			name:           "unsupported GHE.com host",
+			detector:       &fd.EnabledDetectorMock{},
+			pullRequestURL: "https://example.ghe.com/OWNER/REPO/pull/1",
+			wantHint:       false,
 		},
 	}
 
@@ -30,10 +45,10 @@ func TestPrintListenHint(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			var out bytes.Buffer
 
-			PrintListenHint(&out, tt.detector, "https://github.com/OWNER/REPO/pull/1")
+			PrintListenHint(&out, tt.detector, tt.pullRequestURL)
 
 			if tt.wantHint {
-				assert.Contains(t, out.String(), "gh event listen --resource https://github.com/OWNER/REPO/pull/1")
+				assert.Contains(t, out.String(), "gh event listen --resource "+tt.pullRequestURL)
 			} else {
 				assert.Empty(t, out.String())
 			}
