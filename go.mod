@@ -18,7 +18,7 @@ require (
 	github.com/cenkalti/backoff/v4 v4.3.0
 	github.com/cenkalti/backoff/v5 v5.0.3
 	github.com/charmbracelet/x/ansi v0.12.0
-	github.com/cli/go-gh/v2 v2.17.0
+	github.com/cli/go-gh/v2 v2.17.1-0.20261202200650-d36e7c907fed
 	github.com/cli/go-internal v0.0.0-20241025142207-6c48bcd5ce24
 	github.com/cli/oauth v1.3.0
 	github.com/cli/safeexec v1.0.1

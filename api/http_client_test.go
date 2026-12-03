@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MakeNowJust/heredoc"
 	"github.com/cli/cli/v2/pkg/auth"
@@ -723,4 +724,46 @@ func normalizeVerboseLog(t string) string {
 	t = durationRE.ReplaceAllString(t, "* Request took <duration>")
 	t = timezoneRE.ReplaceAllString(t, "> Time-Zone: <timezone>")
 	return t
+}
+
+func TestNewCachedHTTPClientWithStatuses(t *testing.T) {
+	tests := []struct {
+		name         string
+		statuses     []int
+		wantStatuses string
+	}{
+		{
+			name:         "with statuses",
+			statuses:     []int{http.StatusForbidden, http.StatusNotFound},
+			wantStatuses: "403,404",
+		},
+		{
+			name:         "without statuses",
+			wantStatuses: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var gotHeader http.Header
+			httpClient := &http.Client{Transport: funcTripper{roundTrip: func(req *http.Request) (*http.Response, error) {
+				gotHeader = req.Header
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: req}, nil
+			}}}
+
+			client := NewCachedHTTPClientWithStatuses(httpClient, time.Hour, tt.statuses...)
+			res, err := client.Get("https://api.github.com/user")
+			require.NoError(t, err)
+			res.Body.Close()
+
+			assert.Equal(t, "1h0m0s", gotHeader.Get("X-GH-CACHE-TTL"))
+			if tt.wantStatuses != "" {
+				assert.Equal(t, tt.wantStatuses, gotHeader.Get("X-GH-CACHE-STATUSES"))
+			} else {
+				// We can't use the Get method because it'll return the same value for both empty and non-existent
+				// headers and we want to make sure the header is actually not present.
+				assert.Empty(t, gotHeader.Values("X-GH-CACHE-STATUSES"))
+			}
+		})
+	}
 }
