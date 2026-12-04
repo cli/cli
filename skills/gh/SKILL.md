@@ -98,7 +98,7 @@ blocked-by/blocking relationships.
 
 `--attach <path>` is available on `gh issue create`, `gh issue edit`,
 `gh issue comment`, `gh pr create`, `gh pr edit`, `gh pr comment`,
-`gh issue artifact create`, and `gh issue artifact edit`.
+`gh pr review`, `gh issue artifact create`, and `gh issue artifact edit`.
 
 - Repeat `--attach` to upload multiple files:
   `gh issue comment 12 --attach ./before.png --attach ./after.png`.
@@ -129,6 +129,10 @@ blocked-by/blocking relationships.
 - `gh issue comment` and `gh pr comment`: `--attach` cannot be used with
   `--web` or `--delete-last`. It works alone, with `--edit-last`, or with one
   of `--body`, `--body-file`, or `--editor`.
+- `gh pr review`: `--attach` works with `--approve`, `--request-changes`, or
+  `--comment` (alone or with `--body`/`--body-file`), or interactively when no
+  review type flag is given. With `--comment` or `--request-changes`, an
+  attachment satisfies the non-blank body requirement.
 - `gh issue artifact create` and `gh issue artifact edit`: `--attach` works
   only on Markdown documents, not links or HTML documents. With several
   Markdown documents, `create` uploads each file once and points every
