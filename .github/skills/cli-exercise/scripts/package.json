@@ -8,6 +8,7 @@
   },
   "overrides": {
     "tuistory": {
+      "@hono/node-server": "2.1.11",
       "zod": "4.6.6"
     }
   }
