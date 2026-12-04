@@ -107,6 +107,9 @@ func NewCmdCreate(f *cmdutil.Factory, runF func(*CreateOptions) error) *cobra.Co
 			host's default is used. The hash algorithm cannot be changed after the repository is created. This option is
 			only supported on github.com and GHE.com.
 
+			With %[1]s--source%[1]s, the new repository always uses the object format of the local repository, and
+			%[1]s--hash-algorithm%[1]s, if given, must match it.
+
 			The repo is created with the configured repository default branch, see <https://docs.github.com/en/account-and-profile/setting-up-and-managing-your-personal-account-on-github/managing-user-account-settings/managing-the-default-branch-name-for-your-repositories>.
 		`, "`"),
 		Example: heredoc.Doc(`
@@ -600,6 +603,15 @@ func createFromLocal(opts *CreateOptions) error {
 		return fmt.Errorf("%s is not a git repository. Run `git -C \"%s\" init` to initialize it", absPath, repoPath)
 	}
 
+	// The new repository must use the local repository's object format, otherwise it cannot accept the push.
+	localFormat, err := localObjectFormat(opts.GitClient)
+	if err != nil {
+		return err
+	}
+	if opts.HashAlgorithm != "" && opts.HashAlgorithm != localFormat {
+		return fmt.Errorf("cannot create a %s repository from %s, which uses %s", opts.HashAlgorithm, absPath, localFormat)
+	}
+
 	committed, err := hasCommits(opts.GitClient)
 	if err != nil {
 		return err
@@ -636,6 +648,12 @@ func createFromLocal(opts *CreateOptions) error {
 	if err := checkHashAlgorithmFlag(opts.HashAlgorithm, repoToCreate.RepoHost()); err != nil {
 		return err
 	}
+	// The local format is always sent explicitly so a host default never decides it. GHES ignores the field and
+	// creates a SHA-1 repository, which is right for SHA-1 sources but cannot work for any other format.
+	if localFormat != "sha1" && ghauth.IsEnterprise(repoToCreate.RepoHost()) {
+		return fmt.Errorf("cannot create a repository from %s, which uses %s: %s does not support %s repositories",
+			absPath, localFormat, repoToCreate.RepoHost(), localFormat)
+	}
 
 	input := repoCreateInput{
 		Name:              repoToCreate.RepoName(),
@@ -648,7 +666,7 @@ func createFromLocal(opts *CreateOptions) error {
 		HasWikiEnabled:    !opts.DisableWiki,
 		GitIgnoreTemplate: opts.GitIgnoreTemplate,
 		LicenseTemplate:   opts.LicenseTemplate,
-		HashAlgorithm:     opts.HashAlgorithm,
+		HashAlgorithm:     localFormat,
 	}
 
 	repo, err := repoCreate(httpClient, repoToCreate.RepoHost(), input)
@@ -831,6 +849,26 @@ func checkHashAlgorithmFlag(hashAlgorithm, host string) error {
 		return fmt.Errorf("the `--hash-algorithm` option is not supported on %s; it is only available on github.com and GHE.com", host)
 	}
 	return nil
+}
+
+// localObjectFormat returns the object format (e.g. "sha1" or "sha256") of the local repository.
+func localObjectFormat(gitClient *git.Client) (string, error) {
+	cmd, err := gitClient.Command(context.Background(), "rev-parse", "--show-object-format")
+	if err != nil {
+		return "", err
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("failed to determine the object format of the local repository: %w", err)
+	}
+	format := strings.TrimSpace(string(out))
+	// `git rev-parse` passes options it does not recognize through to its output (exit code 0), so Git versions
+	// without SHA-256 support print "--show-object-format" here. Those versions can only have SHA-1 repositories.
+	// Any other value is returned as is, so a format unknown to gh is never mistaken for SHA-1.
+	if format == "--show-object-format" {
+		return "sha1", nil
+	}
+	return format, nil
 }
 
 // clone the checkout branch to specified path
