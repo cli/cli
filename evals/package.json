@@ -19,5 +19,10 @@
   "devDependencies": {
     "@types/node": "22.18.6",
     "typescript": "5.9.3"
+  },
+  "overrides": {
+    "@github/copilot-sdk": {
+      "zod": "$zod"
+    }
   }
 }
