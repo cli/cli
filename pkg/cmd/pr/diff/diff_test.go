@@ -288,6 +288,44 @@ index f2b4805c..3d7bd0f9 100644
 			},
 		},
 		{
+			name: "name only with unmatched exclude and multiple files",
+			opts: DiffOptions{
+				SelectorArg: "123",
+				UseColor:    false,
+				NameOnly:    true,
+				Exclude:     []string{"*.nonexistent"},
+			},
+			wantFields: []string{"number"},
+			wantStdout: "one.txt\ntwo.txt\nthree.txt\nfour.txt\n",
+			httpStubs: func(reg *httpmock.Registry) {
+				stubDiffRequest(reg, "application/vnd.github.v3.diff", `diff --git a/one.txt b/one.txt
+--- a/one.txt
++++ b/one.txt
+@@ -1 +1 @@
+-one
++one
+diff --git a/two.txt b/two.txt
+--- a/two.txt
++++ b/two.txt
+@@ -1 +1 @@
+-two
++two
+diff --git a/three.txt b/three.txt
+--- a/three.txt
++++ b/three.txt
+@@ -1 +1 @@
+-three
++three
+diff --git a/four.txt b/four.txt
+--- a/four.txt
++++ b/four.txt
+@@ -1 +1 @@
+-four
++four
+`)
+			},
+		},
+		{
 			name: "web mode",
 			opts: DiffOptions{
 				SelectorArg: "123",
@@ -594,6 +632,33 @@ index 73974448..b7fc0154 100644
 			assert.Equal(t, tt.want, string(got))
 		})
 	}
+}
+
+func Test_filterDiff_preserves_section_separators(t *testing.T) {
+	diff := `diff --git a/one.txt b/one.txt
+--- a/one.txt
++++ b/one.txt
+@@ -1 +1 @@
+-one
++one
+diff --git a/two.txt b/two.txt
+--- a/two.txt
++++ b/two.txt
+@@ -1 +1 @@
+-two
++two
+diff --git a/three.txt b/three.txt
+--- a/three.txt
++++ b/three.txt
+@@ -1 +1 @@
+-three
++three
+`
+	reader, err := filterDiff(strings.NewReader(diff), []string{"*.nonexistent"})
+	require.NoError(t, err)
+	got, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	assert.Equal(t, diff, string(got))
 }
 
 func Test_matchesAny(t *testing.T) {

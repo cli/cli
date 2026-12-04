@@ -388,13 +388,18 @@ func splitDiffSections(diff string) []string {
 	}
 	sections := make([]string, 0, len(parts))
 	for i, p := range parts {
+		section := p
 		if i == 0 {
-			if len(p) > 0 {
-				sections = append(sections, p+"\n")
+			if len(section) == 0 {
+				continue
 			}
 		} else {
-			sections = append(sections, "diff --git "+p)
+			section = "diff --git " + p
 		}
+		if i < len(parts)-1 {
+			section += "\n"
+		}
+		sections = append(sections, section)
 	}
 	return sections
 }
