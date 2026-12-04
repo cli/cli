@@ -288,6 +288,20 @@ index f2b4805c..3d7bd0f9 100644
 			},
 		},
 		{
+			name: "name only with exclude across four files",
+			opts: DiffOptions{
+				SelectorArg: "123",
+				UseColor:    false,
+				NameOnly:    true,
+				Exclude:     []string{"*.nonexistent"},
+			},
+			wantFields: []string{"number"},
+			wantStdout: "one.txt\ntwo.txt\nthree.txt\nfour.txt\n",
+			httpStubs: func(reg *httpmock.Registry) {
+				stubDiffRequest(reg, "application/vnd.github.v3.diff", fourFileDiff)
+			},
+		},
+		{
 			name: "web mode",
 			opts: DiffOptions{
 				SelectorArg: "123",
@@ -594,7 +608,65 @@ index 73974448..b7fc0154 100644
 			assert.Equal(t, tt.want, string(got))
 		})
 	}
+
+	testsWithFourFiles := []struct {
+		name     string
+		patterns []string
+		keep     []int
+	}{
+		{name: "exclude first file", patterns: []string{"one.txt"}, keep: []int{1, 2, 3}},
+		{name: "exclude middle file", patterns: []string{"two.txt"}, keep: []int{0, 2, 3}},
+		{name: "exclude last file", patterns: []string{"four.txt"}, keep: []int{0, 1, 2}},
+		{name: "no matches", patterns: []string{"*.nonexistent"}, keep: []int{0, 1, 2, 3}},
+	}
+	for _, tt := range testsWithFourFiles {
+		t.Run(tt.name+" across four files", func(t *testing.T) {
+			reader, err := filterDiff(strings.NewReader(fourFileDiff), tt.patterns)
+			require.NoError(t, err)
+			got, err := io.ReadAll(reader)
+			require.NoError(t, err)
+
+			keptSections := make([]string, 0, len(tt.keep))
+			for _, i := range tt.keep {
+				keptSections = append(keptSections, fourFileDiffSections[i])
+			}
+			assert.Equal(t, strings.Join(keptSections, "\n")+"\n", string(got))
+		})
+	}
 }
+
+var fourFileDiffSections = []string{
+	`diff --git a/one.txt b/one.txt
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/one.txt
+@@ -0,0 +1 @@
++one`,
+	`diff --git a/two.txt b/two.txt
+new file mode 100644
+index 0000000..2222222
+--- /dev/null
++++ b/two.txt
+@@ -0,0 +1 @@
++two`,
+	`diff --git a/three.txt b/three.txt
+new file mode 100644
+index 0000000..3333333
+--- /dev/null
++++ b/three.txt
+@@ -0,0 +1 @@
++three`,
+	`diff --git a/four.txt b/four.txt
+new file mode 100644
+index 0000000..4444444
+--- /dev/null
++++ b/four.txt
+@@ -0,0 +1 @@
++four`,
+}
+
+var fourFileDiff = strings.Join(fourFileDiffSections, "\n") + "\n"
 
 func Test_matchesAny(t *testing.T) {
 	tests := []struct {

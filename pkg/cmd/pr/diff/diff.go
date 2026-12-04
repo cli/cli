@@ -393,7 +393,11 @@ func splitDiffSections(diff string) []string {
 				sections = append(sections, p+"\n")
 			}
 		} else {
-			sections = append(sections, "diff --git "+p)
+			section := "diff --git " + p
+			if i < len(parts)-1 {
+				section += "\n"
+			}
+			sections = append(sections, section)
 		}
 	}
 	return sections
