@@ -19,7 +19,7 @@ var _ ExtensionManager = &ExtensionManagerMock{}
 //
 //		// make and configure a mocked ExtensionManager
 //		mockedExtensionManager := &ExtensionManagerMock{
-//			CreateFunc: func(name string, tmplType ExtTemplateType) error {
+//			CreateFunc: func(name string, tmplType ExtTemplateType, opts ...CreateOption) error {
 //				panic("mock out the Create method")
 //			},
 //			DispatchFunc: func(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer) (bool, error) {
@@ -54,7 +54,7 @@ var _ ExtensionManager = &ExtensionManagerMock{}
 //	}
 type ExtensionManagerMock struct {
 	// CreateFunc mocks the Create method.
-	CreateFunc func(name string, tmplType ExtTemplateType) error
+	CreateFunc func(name string, tmplType ExtTemplateType, opts ...CreateOption) error
 
 	// DispatchFunc mocks the Dispatch method.
 	DispatchFunc func(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer) (bool, error)
@@ -88,6 +88,8 @@ type ExtensionManagerMock struct {
 			Name string
 			// TmplType is the tmplType argument value.
 			TmplType ExtTemplateType
+			// Opts is the opts argument value.
+			Opts []CreateOption
 		}
 		// Dispatch holds details about calls to the Dispatch method.
 		Dispatch []struct {
@@ -148,21 +150,23 @@ type ExtensionManagerMock struct {
 }
 
 // Create calls CreateFunc.
-func (mock *ExtensionManagerMock) Create(name string, tmplType ExtTemplateType) error {
+func (mock *ExtensionManagerMock) Create(name string, tmplType ExtTemplateType, opts ...CreateOption) error {
 	if mock.CreateFunc == nil {
 		panic("ExtensionManagerMock.CreateFunc: method is nil but ExtensionManager.Create was just called")
 	}
 	callInfo := struct {
 		Name     string
 		TmplType ExtTemplateType
+		Opts     []CreateOption
 	}{
 		Name:     name,
 		TmplType: tmplType,
+		Opts:     opts,
 	}
 	mock.lockCreate.Lock()
 	mock.calls.Create = append(mock.calls.Create, callInfo)
 	mock.lockCreate.Unlock()
-	return mock.CreateFunc(name, tmplType)
+	return mock.CreateFunc(name, tmplType, opts...)
 }
 
 // CreateCalls gets all the calls that were made to Create.
@@ -172,10 +176,12 @@ func (mock *ExtensionManagerMock) Create(name string, tmplType ExtTemplateType) 
 func (mock *ExtensionManagerMock) CreateCalls() []struct {
 	Name     string
 	TmplType ExtTemplateType
+	Opts     []CreateOption
 } {
 	var calls []struct {
 		Name     string
 		TmplType ExtTemplateType
+		Opts     []CreateOption
 	}
 	mock.lockCreate.RLock()
 	calls = mock.calls.Create

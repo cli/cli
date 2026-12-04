@@ -615,8 +615,18 @@ var scriptTmpl string
 //go:embed ext_tmpls/buildScript.sh
 var buildScript []byte
 
-func (m *Manager) Create(name string, tmplType extensions.ExtTemplateType) error {
-	if _, err := m.gitClient.CommandOutput([]string{"init", "--quiet", name}); err != nil {
+func (m *Manager) Create(name string, tmplType extensions.ExtTemplateType, opts ...extensions.CreateOption) error {
+	var createOpts extensions.CreateOptions
+	for _, opt := range opts {
+		opt(&createOpts)
+	}
+
+	initArgs := []string{"init", "--quiet"}
+	if createOpts.HashAlgorithm != "" {
+		initArgs = append(initArgs, "--object-format="+createOpts.HashAlgorithm)
+	}
+	initArgs = append(initArgs, name)
+	if _, err := m.gitClient.CommandOutput(initArgs); err != nil {
 		return err
 	}
 

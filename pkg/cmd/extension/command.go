@@ -577,6 +577,7 @@ func NewCmdExtension(f *cmdutil.Factory) *cobra.Command {
 				return extName, extensions.ExtTemplateType(extTmplType), err
 			}
 			var flagType string
+			var hashAlgorithm string
 			cmd := &cobra.Command{
 				Use:   "create [<name>]",
 				Short: "Create a new extension",
@@ -592,6 +593,9 @@ func NewCmdExtension(f *cmdutil.Factory) *cobra.Command {
 
 					# Create a non-Go precompiled extension
 					$ gh extension create --precompiled=other foobar
+
+					# Create an extension whose git repository uses SHA-256 object IDs
+					$ gh extension create --hash-algorithm sha256 foobar
 				`),
 				Args: cobra.MaximumNArgs(1),
 				RunE: func(cmd *cobra.Command, args []string) error {
@@ -631,7 +635,11 @@ func NewCmdExtension(f *cmdutil.Factory) *cobra.Command {
 					cs := io.ColorScheme()
 
 					commitIcon := cs.SuccessIcon()
-					if err := m.Create(fullName, tmplType); err != nil {
+					var createOpts []extensions.CreateOption
+					if hashAlgorithm != "" {
+						createOpts = append(createOpts, extensions.WithHashAlgorithm(hashAlgorithm))
+					}
+					if err := m.Create(fullName, tmplType, createOpts...); err != nil {
 						if errors.Is(err, ErrInitialCommitFailed) {
 							commitIcon = cs.FailureIcon()
 						} else {
@@ -664,6 +672,10 @@ func NewCmdExtension(f *cmdutil.Factory) *cobra.Command {
 						- compile a %[1]s binary locally and run 'gh %[2]s' to see changes`, fullName, extName)
 					}
 					link := "https://docs.github.com/github-cli/github-cli/creating-github-cli-extensions"
+					repoCreateCmd := "gh repo create"
+					if hashAlgorithm != "" {
+						repoCreateCmd += " --hash-algorithm " + hashAlgorithm
+					}
 					out := heredoc.Docf(`
 						%[1]s Created directory %[2]s
 						%[1]s Initialized git repository
@@ -674,16 +686,17 @@ func NewCmdExtension(f *cmdutil.Factory) *cobra.Command {
 
 						%[4]s
 						%[5]s
-						- run 'gh repo create' to share your extension with others
+						- run '%[8]s' to share your extension with others
 
 						For more information on writing extensions:
 						%[3]s
-					`, cs.SuccessIcon(), fullName, link, cs.Bold("Next Steps"), steps, goBinChecks, commitIcon)
+					`, cs.SuccessIcon(), fullName, link, cs.Bold("Next Steps"), steps, goBinChecks, commitIcon, repoCreateCmd)
 					fmt.Fprint(io.Out, out)
 					return nil
 				},
 			}
 			cmd.Flags().StringVar(&flagType, "precompiled", "", "Create a precompiled extension. Possible values: go, other")
+			cmdutil.StringEnumFlag(cmd, &hashAlgorithm, "hash-algorithm", "", "", []string{"sha1", "sha256"}, "Git object hash algorithm for the extension repository")
 			return cmd
 		}(),
 	)
