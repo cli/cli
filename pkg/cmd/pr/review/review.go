@@ -1,13 +1,16 @@
 package review
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
 
 	"github.com/MakeNowJust/heredoc"
 	"github.com/cli/cli/v2/api"
+	"github.com/cli/cli/v2/internal/attachments"
 	"github.com/cli/cli/v2/internal/gh"
+	"github.com/cli/cli/v2/internal/gh/ghtelemetry"
 	"github.com/cli/cli/v2/internal/ghrepo"
 	"github.com/cli/cli/v2/internal/prompter"
 	"github.com/cli/cli/v2/pkg/cmd/pr/shared"
@@ -29,9 +32,14 @@ type ReviewOptions struct {
 	InteractiveMode bool
 	ReviewType      api.PullRequestReviewState
 	Body            string
+
+	BodyDir     string
+	AttachFlag  *attachments.Flag
+	AttachEvent *attachments.TelemetryEvent
+	Assets      []attachments.UserAsset
 }
 
-func NewCmdReview(f *cmdutil.Factory, runF func(*ReviewOptions) error) *cobra.Command {
+func NewCmdReview(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder, runF func(*ReviewOptions) error) *cobra.Command {
 	opts := &ReviewOptions{
 		IO:         f.IOStreams,
 		HttpClient: f.HttpClient,
@@ -50,11 +58,26 @@ func NewCmdReview(f *cmdutil.Factory, runF func(*ReviewOptions) error) *cobra.Co
 	cmd := &cobra.Command{
 		Use:   "review [<number> | <url> | <branch>]",
 		Short: "Add a review to a pull request",
-		Long: heredoc.Doc(`
+		Long: heredoc.Docf(`
 			Add a review to a pull request.
 
 			Without an argument, the pull request that belongs to the current branch is reviewed.
-		`),
+
+			Use %[1]s--attach%[1]s to upload an image or video. If the body already references an
+			attached file, such as %[1]s![alt](./login.png)%[1]s, that reference is rewritten to point
+			at the uploaded asset. Paths in a %[1]s--body-file%[1]s are relative to its directory,
+			falling back to the working directory. Any attached file the body does not reference
+			is appended to the end of the review.
+			You can attach up to 50 files per command.
+
+			Alt text for an image follows the path after %[1]s#%[1]s, as in
+			%[1]s--attach './login.png#The login error state'%[1]s. Without it the filename is used.
+			A reference already in the body keeps the alt text written there. Video renders
+			as a player and has no alt text, so it cannot be given any.
+
+			If some attachments upload and others fail, the review is still submitted with the
+			ones that succeeded, and the command exits with a non-zero status.
+		`, "`"),
 		Example: heredoc.Doc(`
 			# Approve the pull request of the current branch
 			$ gh pr review --approve
@@ -67,6 +90,12 @@ func NewCmdReview(f *cmdutil.Factory, runF func(*ReviewOptions) error) *cobra.Co
 
 			# Request changes on a specific pull request
 			$ gh pr review 123 -r -b "needs more ASCII art"
+
+			# Request changes with an attached screenshot, with alt text after "#"
+			$ gh pr review 123 -r --attach './login.png#The login error state'
+
+			# Attach multiple files by repeating the flag
+			$ gh pr review 123 -c --attach ./before.png --attach ./after.png
 		`),
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -91,11 +120,11 @@ func NewCmdReview(f *cmdutil.Factory, runF func(*ReviewOptions) error) *cobra.Co
 				return err
 			}
 			if bodyFileProvided {
-				b, err := cmdutil.ReadFile(bodyFile, opts.IO.In)
+				var err error
+				opts.Body, opts.BodyDir, err = cmdutil.ReadMarkdownBodyFile(bodyFile, opts.IO.In)
 				if err != nil {
 					return err
 				}
-				opts.Body = string(b)
 			}
 
 			found := 0
@@ -106,27 +135,41 @@ func NewCmdReview(f *cmdutil.Factory, runF func(*ReviewOptions) error) *cobra.Co
 			if flagRequestChanges {
 				found++
 				opts.ReviewType = api.ReviewRequestChanges
-				if opts.Body == "" {
-					return cmdutil.FlagErrorf("body cannot be blank for request-changes review")
-				}
 			}
 			if flagComment {
 				found++
 				opts.ReviewType = api.ReviewComment
-				if opts.Body == "" {
-					return cmdutil.FlagErrorf("body cannot be blank for comment review")
-				}
 			}
 
-			if found == 0 && opts.Body == "" {
+			if found > 1 {
+				return cmdutil.FlagErrorf("need exactly one of --approve, --request-changes, or --comment")
+			}
+
+			if found == 0 && opts.Body != "" {
+				return cmdutil.FlagErrorf("--body unsupported without --approve, --request-changes, or --comment")
+			}
+
+			if found == 0 {
 				if !opts.IO.CanPrompt() {
 					return cmdutil.FlagErrorf("--approve, --request-changes, or --comment required when not running interactively")
 				}
 				opts.InteractiveMode = true
-			} else if found == 0 && opts.Body != "" {
-				return cmdutil.FlagErrorf("--body unsupported without --approve, --request-changes, or --comment")
-			} else if found > 1 {
-				return cmdutil.FlagErrorf("need exactly one of --approve, --request-changes, or --comment")
+			}
+
+			var err error
+			opts.AttachEvent = attachments.BeginTelemetry(telemetry, cmd.CommandPath(), opts.AttachFlag.Count())
+			opts.Assets, err = opts.AttachFlag.UserAssets()
+			if err != nil {
+				return err
+			}
+
+			if opts.Body == "" && len(opts.Assets) == 0 {
+				if flagRequestChanges {
+					return cmdutil.FlagErrorf("body cannot be blank for request-changes review")
+				}
+				if flagComment {
+					return cmdutil.FlagErrorf("body cannot be blank for comment review")
+				}
 			}
 
 			if runF != nil {
@@ -141,6 +184,7 @@ func NewCmdReview(f *cmdutil.Factory, runF func(*ReviewOptions) error) *cobra.Co
 	cmd.Flags().BoolVarP(&flagComment, "comment", "c", false, "Comment on a pull request")
 	cmd.Flags().StringVarP(&opts.Body, "body", "b", "", "Specify the body of a review")
 	cmd.Flags().StringVarP(&bodyFile, "body-file", "F", "", "Read body text from `file` (use \"-\" to read from standard input)")
+	opts.AttachFlag = attachments.AddFlag(cmd)
 
 	return cmd
 }
@@ -150,9 +194,26 @@ func reviewRun(opts *ReviewOptions) error {
 		Selector: opts.SelectorArg,
 		Fields:   []string{"id", "number"},
 	}
+	if len(opts.Assets) > 0 {
+		findOptions.Fields = append(findOptions.Fields, "repository")
+	}
 	pr, baseRepo, err := opts.Finder.Find(findOptions)
 	if err != nil {
 		return err
+	}
+
+	// Built before the prompts, so a run that cannot upload stops early.
+	var httpClient *http.Client
+	var uploader *attachments.Uploader
+	if len(opts.Assets) > 0 {
+		httpClient, err = opts.HttpClient()
+		if err != nil {
+			return err
+		}
+		uploader, err = attachments.NewUploader(httpClient, baseRepo.RepoHost(), pr.RepositoryDatabaseID(), pr.RepositoryViewerPermission())
+		if err != nil {
+			return err
+		}
 	}
 
 	var reviewData *api.PullRequestReviewInput
@@ -172,19 +233,35 @@ func reviewRun(opts *ReviewOptions) error {
 		}
 	}
 
-	httpClient, err := opts.HttpClient()
-	if err != nil {
-		return err
+	var uploadErr error
+	if uploader != nil {
+		var body string
+		var uploadResult attachments.UploadResult
+		body, uploadResult, uploadErr = uploader.UploadAndAttach(context.Background(), reviewData.Body, opts.BodyDir, opts.Assets)
+		opts.AttachEvent.RecordOperations(uploadResult)
+		if uploadErr != nil && uploadResult.Uploaded == 0 {
+			return fmt.Errorf("%w\nno review was submitted", uploadErr)
+		}
+		reviewData.Body = body
+	}
+
+	if httpClient == nil {
+		httpClient, err = opts.HttpClient()
+		if err != nil {
+			return err
+		}
 	}
 	apiClient := api.NewClientFromHTTP(httpClient)
 
 	err = api.AddReview(apiClient, baseRepo, pr, reviewData)
 	if err != nil {
-		return fmt.Errorf("failed to create review: %w", err)
+		// Upload first: an uploaded asset outlives the failed write, and the
+		// user needs to know it exists before hearing the review did not save.
+		return errors.Join(uploadErr, fmt.Errorf("failed to create review: %w", err))
 	}
 
 	if !opts.IO.IsStdoutTTY() || !opts.IO.IsStderrTTY() {
-		return nil
+		return uploadErr
 	}
 
 	cs := opts.IO.ColorScheme()
@@ -198,7 +275,7 @@ func reviewRun(opts *ReviewOptions) error {
 		fmt.Fprintf(opts.IO.ErrOut, "%s Requested changes to pull request %s#%d\n", cs.Red("+"), ghrepo.FullName(baseRepo), pr.Number)
 	}
 
-	return nil
+	return uploadErr
 }
 
 func reviewSurvey(opts *ReviewOptions) (*api.PullRequestReviewInput, error) {
@@ -225,7 +302,7 @@ func reviewSurvey(opts *ReviewOptions) (*api.PullRequestReviewInput, error) {
 	}
 
 	blankAllowed := false
-	if reviewState == api.ReviewApprove {
+	if reviewState == api.ReviewApprove || len(opts.Assets) > 0 {
 		blankAllowed = true
 	}
 
@@ -234,7 +311,7 @@ func reviewSurvey(opts *ReviewOptions) (*api.PullRequestReviewInput, error) {
 		return nil, err
 	}
 
-	if body == "" && (reviewState == api.ReviewComment || reviewState == api.ReviewRequestChanges) {
+	if body == "" && len(opts.Assets) == 0 && (reviewState == api.ReviewComment || reviewState == api.ReviewRequestChanges) {
 		return nil, errors.New("this type of review cannot be blank")
 	}
 
