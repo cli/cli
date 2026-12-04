@@ -590,6 +590,52 @@ func Test_repoCreate(t *testing.T) {
 			wantRepo: "https://github.com/snacks-inc/crisps",
 		},
 		{
+			name:     "create with SHA-256 hash algorithm",
+			hostname: "github.com",
+			input: repoCreateInput{
+				Name:             "crisps",
+				Visibility:       "private",
+				HashAlgorithm:    "sha256",
+				HasIssuesEnabled: true,
+				HasWikiEnabled:   true,
+			},
+			stubs: func(t *testing.T, r *httpmock.Registry) {
+				r.Register(
+					httpmock.REST("POST", "user/repos"),
+					httpmock.RESTPayload(201, `{"name":"crisps", "owner":{"login": "snacks-inc"}, "html_url":"the://URL"}`, func(payload map[string]any) {
+						assert.Equal(t, map[string]any{
+							"name":           "crisps",
+							"private":        true,
+							"hash_algorithm": "sha256",
+							"has_issues":     true,
+							"has_wiki":       true,
+						}, payload)
+					}))
+				r.Exclude(
+					t,
+					httpmock.GraphQL(`mutation RepositoryCreate\b`),
+				)
+			},
+			wantRepo: "https://github.com/snacks-inc/crisps",
+		},
+		{
+			name:     "create with SHA-256 hash algorithm on GHE.com",
+			hostname: "tenant.ghe.com",
+			input: repoCreateInput{
+				Name:          "crisps",
+				Visibility:    "private",
+				HashAlgorithm: "sha256",
+			},
+			stubs: func(t *testing.T, r *httpmock.Registry) {
+				r.Register(
+					httpmock.REST("POST", "user/repos"),
+					httpmock.RESTPayload(201, `{"name":"crisps", "owner":{"login": "snacks-inc"}, "html_url":"the://URL"}`, func(payload map[string]any) {
+						assert.Equal(t, "sha256", payload["hash_algorithm"])
+					}))
+			},
+			wantRepo: "https://tenant.ghe.com/snacks-inc/crisps",
+		},
+		{
 			name:     "create with license and gitignore on Enterprise",
 			hostname: "example.com",
 			input: repoCreateInput{

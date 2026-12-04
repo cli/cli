@@ -22,6 +22,7 @@ import (
 	"github.com/cli/cli/v2/pkg/cmd/repo/shared"
 	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/cli/cli/v2/pkg/iostreams"
+	ghauth "github.com/cli/go-gh/v2/pkg/auth"
 	"github.com/spf13/cobra"
 )
 
@@ -64,6 +65,7 @@ type CreateOptions struct {
 	Interactive        bool
 	IncludeAllBranches bool
 	AddReadme          bool
+	HashAlgorithm      string
 }
 
 func NewCmdCreate(f *cmdutil.Factory, runF func(*CreateOptions) error) *cobra.Command {
@@ -101,6 +103,10 @@ func NewCmdCreate(f *cmdutil.Factory, runF func(*CreateOptions) error) *cobra.Co
 
 			For license keywords to use with %[1]s--license%[1]s, run %[1]sgh repo license list%[1]s or visit <https://choosealicense.com>.
 
+			Pass %[1]s--hash-algorithm%[1]s to choose the Git object hash algorithm of the new repository. When omitted, the
+			host's default is used. The hash algorithm cannot be changed after the repository is created. This option is
+			only supported on github.com and GHE.com.
+
 			The repo is created with the configured repository default branch, see <https://docs.github.com/en/account-and-profile/setting-up-and-managing-your-personal-account-on-github/managing-user-account-settings/managing-the-default-branch-name-for-your-repositories>.
 		`, "`"),
 		Example: heredoc.Doc(`
@@ -115,6 +121,9 @@ func NewCmdCreate(f *cmdutil.Factory, runF func(*CreateOptions) error) *cobra.Co
 
 			# Create a remote repository from the current directory
 			$ gh repo create my-project --private --source=. --remote=upstream
+
+			# Create a new remote repository that uses SHA-256 object IDs
+			$ gh repo create my-project --private --hash-algorithm sha256
 		`),
 		Args:    cobra.MaximumNArgs(1),
 		Aliases: []string{"new"},
@@ -172,6 +181,10 @@ func NewCmdCreate(f *cmdutil.Factory, runF func(*CreateOptions) error) *cobra.Co
 				return cmdutil.FlagErrorf("the `--add-readme` option is not supported with `--template`")
 			}
 
+			if opts.Template != "" && opts.HashAlgorithm != "" {
+				return cmdutil.FlagErrorf("the `--hash-algorithm` option is not supported with `--template`")
+			}
+
 			if cmd.Flags().Changed("enable-issues") {
 				opts.DisableIssues = !enableIssues
 			}
@@ -210,6 +223,7 @@ func NewCmdCreate(f *cmdutil.Factory, runF func(*CreateOptions) error) *cobra.Co
 	cmd.Flags().BoolVar(&opts.DisableWiki, "disable-wiki", false, "Disable wiki in the new repository")
 	cmd.Flags().BoolVar(&opts.IncludeAllBranches, "include-all-branches", false, "Include all branches from template repository")
 	cmd.Flags().BoolVar(&opts.AddReadme, "add-readme", false, "Add a README file to the new repository")
+	cmdutil.StringEnumFlag(cmd, &opts.HashAlgorithm, "hash-algorithm", "", "", []string{"sha1", "sha256"}, "Git object hash algorithm for the new repository")
 
 	// deprecated flags
 	cmd.Flags().BoolP("confirm", "y", false, "Skip the confirmation prompt")
@@ -349,6 +363,10 @@ func createFromScratch(opts *CreateOptions) error {
 		repoToCreate = ghrepo.NewWithHost("", opts.Name, host)
 	}
 
+	if err := checkHashAlgorithmFlag(opts.HashAlgorithm, repoToCreate.RepoHost()); err != nil {
+		return err
+	}
+
 	input := repoCreateInput{
 		Name:               repoToCreate.RepoName(),
 		Visibility:         opts.Visibility,
@@ -362,6 +380,7 @@ func createFromScratch(opts *CreateOptions) error {
 		LicenseTemplate:    opts.LicenseTemplate,
 		IncludeAllBranches: opts.IncludeAllBranches,
 		InitReadme:         opts.AddReadme,
+		HashAlgorithm:      opts.HashAlgorithm,
 	}
 
 	var templateRepoMainBranch string
@@ -423,7 +442,7 @@ func createFromScratch(opts *CreateOptions) error {
 
 		if !opts.AddReadme && opts.LicenseTemplate == "" && opts.GitIgnoreTemplate == "" && opts.Template == "" {
 			// cloning empty repository or template
-			if err := localInit(opts.GitClient, remoteURL, repo.RepoName()); err != nil {
+			if err := localInit(opts.GitClient, remoteURL, repo.RepoName(), opts.HashAlgorithm); err != nil {
 				return err
 			}
 		} else if err := cloneWithRetry(opts, remoteURL, templateRepoMainBranch); err != nil {
@@ -614,6 +633,10 @@ func createFromLocal(opts *CreateOptions) error {
 		repoToCreate = ghrepo.NewWithHost("", opts.Name, host)
 	}
 
+	if err := checkHashAlgorithmFlag(opts.HashAlgorithm, repoToCreate.RepoHost()); err != nil {
+		return err
+	}
+
 	input := repoCreateInput{
 		Name:              repoToCreate.RepoName(),
 		Visibility:        opts.Visibility,
@@ -625,6 +648,7 @@ func createFromLocal(opts *CreateOptions) error {
 		HasWikiEnabled:    !opts.DisableWiki,
 		GitIgnoreTemplate: opts.GitIgnoreTemplate,
 		LicenseTemplate:   opts.LicenseTemplate,
+		HashAlgorithm:     opts.HashAlgorithm,
 	}
 
 	repo, err := repoCreate(httpClient, repoToCreate.RepoHost(), input)
@@ -800,10 +824,24 @@ func localRepoType(gitClient *git.Client) (repoType, error) {
 	}
 }
 
+// checkHashAlgorithmFlag rejects --hash-algorithm on GHES. GHES accepts the field but silently creates a SHA-1
+// repository, so a successful request would not mean the requested algorithm was used.
+func checkHashAlgorithmFlag(hashAlgorithm, host string) error {
+	if hashAlgorithm != "" && ghauth.IsEnterprise(host) {
+		return fmt.Errorf("the `--hash-algorithm` option is not supported on %s; it is only available on github.com and GHE.com", host)
+	}
+	return nil
+}
+
 // clone the checkout branch to specified path
-func localInit(gitClient *git.Client, remoteURL, path string) error {
+func localInit(gitClient *git.Client, remoteURL, path, objectFormat string) error {
 	ctx := context.Background()
-	gitInit, err := gitClient.Command(ctx, "init", path)
+	args := []string{"init"}
+	if objectFormat != "" {
+		args = append(args, "--object-format="+objectFormat)
+	}
+	args = append(args, path)
+	gitInit, err := gitClient.Command(ctx, args...)
 	if err != nil {
 		return err
 	}

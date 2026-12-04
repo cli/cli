@@ -73,6 +73,27 @@ func TestNewCmdCreate(t *testing.T) {
 				Source:  "/path/to/repo"},
 		},
 		{
+			name: "new remote with hash algorithm",
+			cli:  "NEWREPO --public --hash-algorithm sha256",
+			wantsOpts: CreateOptions{
+				Name:          "NEWREPO",
+				Public:        true,
+				HashAlgorithm: "sha256",
+			},
+		},
+		{
+			name:     "invalid hash algorithm",
+			cli:      "NEWREPO --public --hash-algorithm md5",
+			wantsErr: true,
+			errMsg:   "invalid argument \"md5\" for \"--hash-algorithm\" flag: valid values are {sha1|sha256}",
+		},
+		{
+			name:     "template with hash algorithm",
+			cli:      "NEWREPO --public --template OWNER/REPO --hash-algorithm sha256",
+			wantsErr: true,
+			errMsg:   "the `--hash-algorithm` option is not supported with `--template`",
+		},
+		{
 			name: "new remote from local with remote",
 			cli:  "--source=/path/to/repo --public --remote upstream",
 			wantsOpts: CreateOptions{
@@ -182,6 +203,7 @@ func TestNewCmdCreate(t *testing.T) {
 			assert.Equal(t, tt.wantsOpts.Internal, opts.Internal)
 			assert.Equal(t, tt.wantsOpts.Private, opts.Private)
 			assert.Equal(t, tt.wantsOpts.Clone, opts.Clone)
+			assert.Equal(t, tt.wantsOpts.HashAlgorithm, opts.HashAlgorithm)
 		})
 	}
 }
@@ -936,6 +958,39 @@ func Test_createRun(t *testing.T) {
 				cs.Register(`git clone https://github.com/OWNER/ElliotAlderson`, 0, "")
 			},
 			wantStdout: "https://github.com/OWNER/ElliotAlderson\n",
+		},
+		{
+			name: "noninteractive clone from scratch with sha256",
+			opts: &CreateOptions{
+				Interactive:   false,
+				Name:          "REPO",
+				Visibility:    "PRIVATE",
+				Clone:         true,
+				HashAlgorithm: "sha256",
+			},
+			tty: false,
+			httpStubs: func(reg *httpmock.Registry) {
+				reg.Register(
+					httpmock.REST("POST", "user/repos"),
+					httpmock.StringResponse(`{"name":"REPO", "owner":{"login": "OWNER"}, "html_url":"https://github.com/OWNER/REPO"}`))
+			},
+			execStubs: func(cs *run.CommandStubber) {
+				cs.Register(`git init --object-format=sha256 REPO`, 0, "")
+				cs.Register(`git -C REPO remote add origin https://github.com/OWNER/REPO`, 0, "")
+			},
+			wantStdout: "https://github.com/OWNER/REPO\n",
+		},
+		{
+			name: "noninteractive create from scratch with hash algorithm on GHES",
+			opts: &CreateOptions{
+				Interactive:   false,
+				Name:          "example.com/OWNER/REPO",
+				Visibility:    "PRIVATE",
+				HashAlgorithm: "sha256",
+			},
+			tty:     false,
+			wantErr: true,
+			errMsg:  "the `--hash-algorithm` option is not supported on example.com; it is only available on github.com and GHE.com",
 		},
 		{
 			name: "noninteractive create from template with retry",

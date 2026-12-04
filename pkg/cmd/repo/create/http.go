@@ -18,6 +18,7 @@ type repoCreateInput struct {
 	HomepageURL          string
 	Description          string
 	Visibility           string
+	HashAlgorithm        string
 	OwnerLogin           string
 	TeamSlug             string
 	TemplateRepositoryID string
@@ -34,6 +35,7 @@ type createRepositoryInputV3 struct {
 	Name              string `json:"name"`
 	HomepageURL       string `json:"homepage,omitempty"`
 	Description       string `json:"description,omitempty"`
+	HashAlgorithm     string `json:"hash_algorithm,omitempty"`
 	IsPrivate         bool   `json:"private"`
 	Visibility        string `json:"visibility,omitempty"`
 	TeamID            uint64 `json:"team_id,omitempty"`
@@ -173,11 +175,12 @@ func repoCreate(client *http.Client, hostname string, input repoCreateInput) (*a
 		return api.InitRepoHostname(&response.CloneTemplateRepository.Repository, hostname), nil
 	}
 
-	if input.GitIgnoreTemplate != "" || input.LicenseTemplate != "" || input.InitReadme {
+	if input.HashAlgorithm != "" || input.GitIgnoreTemplate != "" || input.LicenseTemplate != "" || input.InitReadme {
 		inputv3 := createRepositoryInputV3{
 			Name:              input.Name,
 			HomepageURL:       input.HomepageURL,
 			Description:       input.Description,
+			HashAlgorithm:     input.HashAlgorithm,
 			IsPrivate:         strings.EqualFold(input.Visibility, "PRIVATE"),
 			TeamID:            teamIDv3,
 			HasIssuesEnabled:  input.HasIssuesEnabled,
