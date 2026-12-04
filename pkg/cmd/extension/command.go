@@ -672,10 +672,6 @@ func NewCmdExtension(f *cmdutil.Factory) *cobra.Command {
 						- compile a %[1]s binary locally and run 'gh %[2]s' to see changes`, fullName, extName)
 					}
 					link := "https://docs.github.com/github-cli/github-cli/creating-github-cli-extensions"
-					repoCreateCmd := "gh repo create"
-					if hashAlgorithm != "" {
-						repoCreateCmd += " --hash-algorithm " + hashAlgorithm
-					}
 					out := heredoc.Docf(`
 						%[1]s Created directory %[2]s
 						%[1]s Initialized git repository
@@ -686,11 +682,11 @@ func NewCmdExtension(f *cmdutil.Factory) *cobra.Command {
 
 						%[4]s
 						%[5]s
-						- run '%[8]s' to share your extension with others
+						- run 'gh repo create' to share your extension with others
 
 						For more information on writing extensions:
 						%[3]s
-					`, cs.SuccessIcon(), fullName, link, cs.Bold("Next Steps"), steps, goBinChecks, commitIcon, repoCreateCmd)
+					`, cs.SuccessIcon(), fullName, link, cs.Bold("Next Steps"), steps, goBinChecks, commitIcon)
 					fmt.Fprint(io.Out, out)
 					return nil
 				},
