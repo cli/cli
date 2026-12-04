@@ -633,7 +633,7 @@ func TestNewCmdExtension(t *testing.T) {
 			name: "create extension interactive",
 			args: []string{"create"},
 			managerStubs: func(em *extensions.ExtensionManagerMock) func(*testing.T) {
-				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType) error {
+				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType, opts ...extensions.CreateOption) error {
 					return nil
 				}
 				return func(t *testing.T) {
@@ -671,10 +671,51 @@ func TestNewCmdExtension(t *testing.T) {
 			`),
 		},
 		{
+			name: "create extension with arg, --hash-algorithm=SHA256",
+			args: []string{"create", "test", "--hash-algorithm", "SHA256"},
+			managerStubs: func(em *extensions.ExtensionManagerMock) func(*testing.T) {
+				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType, opts ...extensions.CreateOption) error {
+					return nil
+				}
+				return func(t *testing.T) {
+					calls := em.CreateCalls()
+					assert.Equal(t, 1, len(calls))
+					assert.Equal(t, "gh-test", calls[0].Name)
+					var got extensions.CreateOptions
+					for _, opt := range calls[0].Opts {
+						opt(&got)
+					}
+					assert.Equal(t, "sha256", got.HashAlgorithm)
+				}
+			},
+			isTTY: true,
+			wantStdout: heredoc.Doc(`
+				✓ Created directory gh-test
+				✓ Initialized git repository
+				✓ Made initial commit
+				✓ Set up extension scaffolding
+
+				gh-test is ready for development!
+
+				Next Steps
+				- run 'cd gh-test; gh extension install .; gh test' to see your new extension in action
+				- run 'gh repo create' to share your extension with others
+
+				For more information on writing extensions:
+				https://docs.github.com/github-cli/github-cli/creating-github-cli-extensions
+			`),
+		},
+		{
+			name:    "create extension with invalid --hash-algorithm",
+			args:    []string{"create", "test", "--hash-algorithm", "md5"},
+			wantErr: true,
+			errMsg:  "invalid argument \"md5\" for \"--hash-algorithm\" flag: valid values are {sha1|sha256}",
+		},
+		{
 			name: "create extension with arg, --precompiled=go",
 			args: []string{"create", "test", "--precompiled", "go"},
 			managerStubs: func(em *extensions.ExtensionManagerMock) func(*testing.T) {
-				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType) error {
+				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType, opts ...extensions.CreateOption) error {
 					return nil
 				}
 				return func(t *testing.T) {
@@ -707,7 +748,7 @@ func TestNewCmdExtension(t *testing.T) {
 			name: "create extension with arg, --precompiled=other",
 			args: []string{"create", "test", "--precompiled", "other"},
 			managerStubs: func(em *extensions.ExtensionManagerMock) func(*testing.T) {
-				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType) error {
+				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType, opts ...extensions.CreateOption) error {
 					return nil
 				}
 				return func(t *testing.T) {
@@ -739,7 +780,7 @@ func TestNewCmdExtension(t *testing.T) {
 			name: "create extension tty with argument",
 			args: []string{"create", "test"},
 			managerStubs: func(em *extensions.ExtensionManagerMock) func(*testing.T) {
-				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType) error {
+				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType, opts ...extensions.CreateOption) error {
 					return nil
 				}
 				return func(t *testing.T) {
@@ -769,7 +810,7 @@ func TestNewCmdExtension(t *testing.T) {
 			name: "create extension tty with argument commit fails",
 			args: []string{"create", "test"},
 			managerStubs: func(em *extensions.ExtensionManagerMock) func(*testing.T) {
-				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType) error {
+				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType, opts ...extensions.CreateOption) error {
 					return ErrInitialCommitFailed
 				}
 				return func(t *testing.T) {
@@ -799,7 +840,7 @@ func TestNewCmdExtension(t *testing.T) {
 			name: "create extension notty",
 			args: []string{"create", "gh-test"},
 			managerStubs: func(em *extensions.ExtensionManagerMock) func(*testing.T) {
-				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType) error {
+				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType, opts ...extensions.CreateOption) error {
 					return nil
 				}
 				return func(t *testing.T) {

@@ -412,6 +412,26 @@ func TestClientCommitsReturnsCommitMetadata(t *testing.T) {
 	}, commits)
 }
 
+func TestClientCommitsReturnsSHA256CommitMetadata(t *testing.T) {
+	// Given a SHA-256 repository with a feature branch commit
+	repo := newSHA256TestRepo(t)
+	repo.run(t, "commit", "--quiet", "--allow-empty", "-m", "base")
+	baseRef := repo.run(t, "rev-parse", "HEAD")
+	repo.run(t, "checkout", "--quiet", "-b", "feature")
+	repo.run(t, "commit", "--quiet", "--allow-empty", "-m", "feature commit", "-m", "body")
+	featureSHA := repo.run(t, "rev-parse", "HEAD")
+	require.Len(t, featureSHA, 64)
+
+	// When commits unique to the feature branch are requested
+	commits, err := repo.client.Commits(t.Context(), baseRef, "feature")
+
+	// Then the commit is returned with its full 64-character object ID
+	require.NoError(t, err)
+	assert.Equal(t, []*Commit{
+		{Sha: featureSHA, Title: "feature commit", Body: "body\n"},
+	}, commits)
+}
+
 func TestClientCommitsReportsNoCommitsBetweenRefs(t *testing.T) {
 	// Given two refs that identify the same commit
 	repo := newTestRepo(t)
@@ -1554,15 +1574,20 @@ type testRepo struct {
 
 func newTestRepo(t *testing.T) *testRepo {
 	t.Helper()
-	return newTestRepoWithMode(t, false)
+	return newTestRepoWithMode(t, false, "")
+}
+
+func newSHA256TestRepo(t *testing.T) *testRepo {
+	t.Helper()
+	return newTestRepoWithMode(t, false, "sha256")
 }
 
 func newBareTestRepo(t *testing.T) *testRepo {
 	t.Helper()
-	return newTestRepoWithMode(t, true)
+	return newTestRepoWithMode(t, true, "")
 }
 
-func newTestRepoWithMode(t *testing.T, bare bool) *testRepo {
+func newTestRepoWithMode(t *testing.T, bare bool, objectFormat string) *testRepo {
 	t.Helper()
 	IsolateConfig(t)
 	// Fail instead of waiting for terminal input if Git requests credentials.
@@ -1581,6 +1606,9 @@ func newTestRepoWithMode(t *testing.T, bare bool) *testRepo {
 	initArgs := []string{"init", "--quiet", "--initial-branch=trunk"}
 	if bare {
 		initArgs = append(initArgs, "--bare")
+	}
+	if objectFormat != "" {
+		initArgs = append(initArgs, "--object-format="+objectFormat)
 	}
 	repo.run(t, initArgs...)
 	if !bare {

@@ -1388,6 +1388,28 @@ func TestManager_Create(t *testing.T) {
 	gcOne.AssertExpectations(t)
 }
 
+func TestManager_Create_hash_algorithm(t *testing.T) {
+	tempDir := t.TempDir()
+	t.Chdir(tempDir)
+	err := os.MkdirAll("gh-test", 0755)
+	require.NoError(t, err)
+
+	ios, _, _, _ := iostreams.Test()
+
+	gc, gcOne := &mockGitClient{}, &mockGitClient{}
+	gc.On("ForRepo", "gh-test").Return(gcOne).Once()
+	gc.On("CommandOutput", []string{"init", "--quiet", "--object-format=sha256", "gh-test"}).Return("", nil).Once()
+	gcOne.On("CommandOutput", []string{"add", "gh-test", "--chmod=+x"}).Return("", nil).Once()
+	gcOne.On("CommandOutput", []string{"commit", "-m", "initial commit"}).Return("", nil).Once()
+
+	m := newTestManager(".", t.TempDir(), nil, gc, ios)
+
+	err = m.Create("gh-test", extensions.GitTemplateType, extensions.WithHashAlgorithm("sha256"))
+	assert.NoError(t, err)
+	gc.AssertExpectations(t)
+	gcOne.AssertExpectations(t)
+}
+
 func TestManager_Create_go_binary(t *testing.T) {
 	tempDir := t.TempDir()
 	t.Chdir(tempDir)

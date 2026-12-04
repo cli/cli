@@ -577,6 +577,7 @@ func NewCmdExtension(f *cmdutil.Factory) *cobra.Command {
 				return extName, extensions.ExtTemplateType(extTmplType), err
 			}
 			var flagType string
+			var hashAlgorithm string
 			cmd := &cobra.Command{
 				Use:   "create [<name>]",
 				Short: "Create a new extension",
@@ -592,6 +593,9 @@ func NewCmdExtension(f *cmdutil.Factory) *cobra.Command {
 
 					# Create a non-Go precompiled extension
 					$ gh extension create --precompiled=other foobar
+
+					# Create an extension whose git repository uses SHA-256 object IDs
+					$ gh extension create --hash-algorithm sha256 foobar
 				`),
 				Args: cobra.MaximumNArgs(1),
 				RunE: func(cmd *cobra.Command, args []string) error {
@@ -631,7 +635,12 @@ func NewCmdExtension(f *cmdutil.Factory) *cobra.Command {
 					cs := io.ColorScheme()
 
 					commitIcon := cs.SuccessIcon()
-					if err := m.Create(fullName, tmplType); err != nil {
+					var createOpts []extensions.CreateOption
+					if hashAlgorithm != "" {
+						// The enum flag accepts any letter case, but git only accepts lowercase names.
+						createOpts = append(createOpts, extensions.WithHashAlgorithm(strings.ToLower(hashAlgorithm)))
+					}
+					if err := m.Create(fullName, tmplType, createOpts...); err != nil {
 						if errors.Is(err, ErrInitialCommitFailed) {
 							commitIcon = cs.FailureIcon()
 						} else {
@@ -684,6 +693,7 @@ func NewCmdExtension(f *cmdutil.Factory) *cobra.Command {
 				},
 			}
 			cmd.Flags().StringVar(&flagType, "precompiled", "", "Create a precompiled extension. Possible values: go, other")
+			cmdutil.StringEnumFlag(cmd, &hashAlgorithm, "hash-algorithm", "", "", []string{"sha1", "sha256"}, "Git object hash algorithm for the extension repository")
 			return cmd
 		}(),
 	)

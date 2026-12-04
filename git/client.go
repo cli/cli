@@ -43,7 +43,7 @@ var remoteRE = regexp.MustCompile(`(.+)\s+(.+)\s+\((push|fetch)\)`)
 // match as few characters as possible while still satisfying the rest of the regexp.
 // This is important because it allows us to match the first null byte after the title and body,
 // rather than the last null byte in the entire string.
-var commitLogRE = regexp.MustCompile(`(?m)^[0-9a-fA-F]{7,40}\x00.*?\x00[\S\s]*?\x00$`)
+var commitLogRE = regexp.MustCompile(`(?m)^[0-9a-fA-F]{7,64}\x00.*?\x00[\S\s]*?\x00$`)
 
 type errWithExitCode interface {
 	error

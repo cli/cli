@@ -123,7 +123,7 @@ func (e *em) Dispatch(_ []string, _ io.Reader, _, _ io.Writer) (bool, error) {
 	return false, nil
 }
 
-func (e *em) Create(_ string, _ extensions.ExtTemplateType) error {
+func (e *em) Create(_ string, _ extensions.ExtTemplateType, _ ...extensions.CreateOption) error {
 	return nil
 }
 
