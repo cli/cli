@@ -73,8 +73,8 @@ func TestNewCmdCreate(t *testing.T) {
 				Source:  "/path/to/repo"},
 		},
 		{
-			name: "new remote with hash algorithm",
-			cli:  "NEWREPO --public --hash-algorithm sha256",
+			name: "new remote with hash algorithm in upper case",
+			cli:  "NEWREPO --public --hash-algorithm SHA256",
 			wantsOpts: CreateOptions{
 				Name:          "NEWREPO",
 				Public:        true,

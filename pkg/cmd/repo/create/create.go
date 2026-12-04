@@ -184,6 +184,8 @@ func NewCmdCreate(f *cmdutil.Factory, runF func(*CreateOptions) error) *cobra.Co
 				return cmdutil.FlagErrorf("the `--add-readme` option is not supported with `--template`")
 			}
 
+			// The enum flag accepts any letter case, but git and the API only accept lowercase names.
+			opts.HashAlgorithm = strings.ToLower(opts.HashAlgorithm)
 			if opts.Template != "" && opts.HashAlgorithm != "" {
 				return cmdutil.FlagErrorf("the `--hash-algorithm` option is not supported with `--template`")
 			}
