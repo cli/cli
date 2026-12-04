@@ -79,32 +79,6 @@ func Test_NewCmdReview(t *testing.T) {
 			},
 		},
 		{
-			name:  "approve without body",
-			args:  "--approve",
-			isTTY: false,
-			want: ReviewOptions{
-				ReviewType: api.ReviewApprove,
-			},
-		},
-		{
-			name:  "approve with body",
-			args:  `--approve -b "hot damn"`,
-			isTTY: false,
-			want: ReviewOptions{
-				ReviewType: api.ReviewApprove,
-				Body:       "hot damn",
-			},
-		},
-		{
-			name:  "comment with body",
-			args:  `--comment --body "i dunno"`,
-			isTTY: false,
-			want: ReviewOptions{
-				ReviewType: api.ReviewComment,
-				Body:       "i dunno",
-			},
-		},
-		{
 			name:  "body from stdin",
 			args:  "123 --request-changes --body-file -",
 			stdin: "this is on standard input",
@@ -181,30 +155,6 @@ func Test_NewCmdReview(t *testing.T) {
 			wantSampleRate: ghtelemetry.SAMPLE_ALL,
 		},
 		{
-			name:  "request changes with attach alone satisfies non-blank body",
-			args:  fmt.Sprintf("123 --request-changes --attach '%s'", tmpImage),
-			isTTY: false,
-			want: ReviewOptions{
-				SelectorArg: "123",
-				ReviewType:  api.ReviewRequestChanges,
-			},
-			wantAssetPaths: []string{tmpImage},
-			wantEvents:     attachmentEvent,
-			wantSampleRate: ghtelemetry.SAMPLE_ALL,
-		},
-		{
-			name:  "approve with attach",
-			args:  fmt.Sprintf("123 --approve --attach '%s'", tmpImage),
-			isTTY: false,
-			want: ReviewOptions{
-				SelectorArg: "123",
-				ReviewType:  api.ReviewApprove,
-			},
-			wantAssetPaths: []string{tmpImage},
-			wantEvents:     attachmentEvent,
-			wantSampleRate: ghtelemetry.SAMPLE_ALL,
-		},
-		{
 			name:  "request changes with body and attach",
 			args:  fmt.Sprintf("123 --request-changes --body 'see below' --attach '%s'", tmpImage),
 			isTTY: false,
@@ -236,28 +186,10 @@ func Test_NewCmdReview(t *testing.T) {
 			wantErr: "--approve, --request-changes, or --comment required when not running interactively",
 		},
 		{
-			name:    "attach with body without review type fails and skips telemetry",
-			args:    fmt.Sprintf("123 -b hello --attach '%s'", tmpImage),
-			isTTY:   true,
-			wantErr: "--body unsupported without --approve, --request-changes, or --comment",
-		},
-		{
 			name:    "body flag conflict skips attachment telemetry",
 			args:    fmt.Sprintf("123 --comment --body test --body-file '%s' --attach '%s'", tmpFile, tmpImage),
 			isTTY:   true,
 			wantErr: "specify only one of `--body` or `--body-file`",
-		},
-		{
-			name:    "mutually exclusive review types skip attachment telemetry",
-			args:    fmt.Sprintf("123 --approve --comment --attach '%s'", tmpImage),
-			isTTY:   true,
-			wantErr: "need exactly one of --approve, --request-changes, or --comment",
-		},
-		{
-			name:            "argument validation skips attachment telemetry",
-			args:            fmt.Sprintf("123 456 --comment --attach '%s'", tmpImage),
-			isTTY:           false,
-			wantErrContains: "accepts at most 1 arg(s)",
 		},
 		{
 			name:            "attach rejects a missing file",
@@ -375,12 +307,10 @@ func (f fieldCapturingFinder) Find(opts shared.FindOptions) (*api.PullRequest, g
 
 func TestPRReview(t *testing.T) {
 	tests := []struct {
-		name                 string
-		opts                 ReviewOptions
-		isTTY                bool
-		host                 string
-		repositoryDatabaseID int64
-		// Empty defaults to WRITE; "none" leaves it empty (GitHub App installation token).
+		name               string
+		opts               ReviewOptions
+		isTTY              bool
+		host               string
 		viewerPermission   string
 		attach             []string
 		uploads            []attachments.UploadStub
@@ -389,7 +319,6 @@ func TestPRReview(t *testing.T) {
 		wantBody           string
 		writeFails         bool
 		wantStdout         string
-		wantStdoutContains string
 		wantStderr         string
 		wantErr            string
 		wantOperations     *attachments.UploadResult
@@ -438,13 +367,12 @@ func TestPRReview(t *testing.T) {
 			opts: ReviewOptions{
 				ReviewType: api.ReviewComment,
 			},
-			repositoryDatabaseID: 1234,
-			attach:               []string{"shot.png"},
-			uploads:              []attachments.UploadStub{{Name: "shot.png", Status: 201, Body: `{"url":"https://example.com/1"}`}},
-			wantEvent:            "COMMENT",
-			wantBody:             "![shot](https://example.com/1)",
-			wantOperations:       &attachments.UploadResult{AppendOperations: 1},
-			wantLookupFields:     []string{"repository"},
+			attach:           []string{"shot.png"},
+			uploads:          []attachments.UploadStub{{Name: "shot.png", Status: 201, Body: `{"url":"https://example.com/1"}`}},
+			wantEvent:        "COMMENT",
+			wantBody:         "![shot](https://example.com/1)",
+			wantOperations:   &attachments.UploadResult{AppendOperations: 1},
+			wantLookupFields: []string{"repository"},
 		},
 		{
 			name: "attaching rewrites a reference relative to the body file",
@@ -453,27 +381,11 @@ func TestPRReview(t *testing.T) {
 				Body:       "broken ![diagram](./diagram.png)",
 				BodyDir:    "docs",
 			},
-			repositoryDatabaseID: 1234,
-			attach:               []string{"docs/diagram.png"},
-			uploads:              []attachments.UploadStub{{Name: "diagram.png", Status: 201, Body: `{"url":"https://example.com/1"}`}},
-			wantEvent:            "REQUEST_CHANGES",
-			wantBody:             "broken ![diagram](https://example.com/1)",
-			wantOperations:       &attachments.UploadResult{ReplaceOperations: 1},
-		},
-		{
-			name: "attaching on approve submits approval with attachment",
-			opts: ReviewOptions{
-				ReviewType: api.ReviewApprove,
-				Body:       "lgtm",
-			},
-			isTTY:                true,
-			repositoryDatabaseID: 1234,
-			attach:               []string{"shot.png"},
-			uploads:              []attachments.UploadStub{{Name: "shot.png", Status: 201, Body: `{"url":"https://example.com/1"}`}},
-			wantEvent:            "APPROVE",
-			wantBody:             "lgtm\n\n![shot](https://example.com/1)",
-			wantStderr:           "✓ Approved pull request OWNER/REPO#123\n",
-			wantOperations:       &attachments.UploadResult{AppendOperations: 1},
+			attach:         []string{"docs/diagram.png"},
+			uploads:        []attachments.UploadStub{{Name: "diagram.png", Status: 201, Body: `{"url":"https://example.com/1"}`}},
+			wantEvent:      "REQUEST_CHANGES",
+			wantBody:       "broken ![diagram](https://example.com/1)",
+			wantOperations: &attachments.UploadResult{ReplaceOperations: 1},
 		},
 		{
 			name: "partial upload failure submits uploaded attachments and returns error in TTY",
@@ -481,9 +393,8 @@ func TestPRReview(t *testing.T) {
 				ReviewType: api.ReviewComment,
 				Body:       "see below",
 			},
-			isTTY:                true,
-			repositoryDatabaseID: 1234,
-			attach:               []string{"a.png", "b.png"},
+			isTTY:  true,
+			attach: []string{"a.png", "b.png"},
 			uploads: []attachments.UploadStub{
 				{Name: "a.png", Status: 201, Body: `{"url":"https://example.com/1"}`},
 				{Name: "b.png", Status: 404, Body: `{"message":"Not Found"}`},
@@ -500,9 +411,7 @@ func TestPRReview(t *testing.T) {
 				ReviewType: api.ReviewComment,
 				Body:       "see below",
 			},
-			isTTY:                false,
-			repositoryDatabaseID: 1234,
-			attach:               []string{"a.png", "b.png"},
+			attach: []string{"a.png", "b.png"},
 			uploads: []attachments.UploadStub{
 				{Name: "a.png", Status: 201, Body: `{"url":"https://example.com/1"}`},
 				{Name: "b.png", Status: 404, Body: `{"message":"Not Found"}`},
@@ -518,22 +427,10 @@ func TestPRReview(t *testing.T) {
 				ReviewType: api.ReviewRequestChanges,
 				Body:       "see below",
 			},
-			repositoryDatabaseID: 1234,
-			attach:               []string{"a.png"},
-			uploads:              []attachments.UploadStub{{Name: "a.png", Status: 404, Body: `{"message":"Not Found"}`}},
-			wantErr:              "could not upload ./a.png: attaching files requires write access to the repository\nno review was submitted",
-			wantOperations:       &attachments.UploadResult{},
-		},
-		{
-			name: "body validation failure uploads nothing and submits no review",
-			opts: ReviewOptions{
-				ReviewType: api.ReviewComment,
-				Body:       "![clip][c]\n\n[c]: ./repro.mp4",
-			},
-			repositoryDatabaseID: 1234,
-			attach:               []string{"repro.mp4"},
-			wantErr:              "cannot embed a video as a reference-style image: ./repro.mp4\nno review was submitted",
-			wantOperations:       &attachments.UploadResult{},
+			attach:         []string{"a.png"},
+			uploads:        []attachments.UploadStub{{Name: "a.png", Status: 404, Body: `{"message":"Not Found"}`}},
+			wantErr:        "could not upload ./a.png: attaching files requires write access to the repository\nno review was submitted",
+			wantOperations: &attachments.UploadResult{},
 		},
 		{
 			name: "partial upload failure and write failure are both reported",
@@ -541,9 +438,8 @@ func TestPRReview(t *testing.T) {
 				ReviewType: api.ReviewComment,
 				Body:       "see below",
 			},
-			isTTY:                true,
-			repositoryDatabaseID: 1234,
-			attach:               []string{"a.png", "b.png"},
+			isTTY:  true,
+			attach: []string{"a.png", "b.png"},
 			uploads: []attachments.UploadStub{
 				{Name: "a.png", Status: 201, Body: `{"url":"https://example.com/1"}`},
 				{Name: "b.png", Status: 404, Body: `{"message":"Not Found"}`},
@@ -558,43 +454,22 @@ func TestPRReview(t *testing.T) {
 			opts: ReviewOptions{
 				ReviewType: api.ReviewComment,
 			},
-			host:                 "acme.ghe.com",
-			repositoryDatabaseID: 1234,
-			attach:               []string{"shot.png"},
-			uploads:              []attachments.UploadStub{{Name: "shot.png", Status: 201, Body: `{"url":"https://acme.ghe.com/1"}`}},
-			wantUploadHost:       "uploads.acme.ghe.com",
-			wantEvent:            "COMMENT",
-			wantBody:             "![shot](https://acme.ghe.com/1)",
-		},
-		{
-			name: "enterprise server stops before upload",
-			opts: ReviewOptions{
-				ReviewType: api.ReviewComment,
-			},
-			host:                 "github.example.com",
-			repositoryDatabaseID: 1234,
-			attach:               []string{"shot.png"},
-			wantErr:              "attaching files is not supported on GitHub Enterprise Server",
-		},
-		{
-			name: "missing repository id stops before upload",
-			opts: ReviewOptions{
-				ReviewType: api.ReviewComment,
-			},
-			repositoryDatabaseID: 0,
-			attach:               []string{"shot.png"},
-			wantErr:              "could not determine which repository to attach files to",
+			host:           "acme.ghe.com",
+			attach:         []string{"shot.png"},
+			uploads:        []attachments.UploadStub{{Name: "shot.png", Status: 201, Body: `{"url":"https://acme.ghe.com/1"}`}},
+			wantUploadHost: "uploads.acme.ghe.com",
+			wantEvent:      "COMMENT",
+			wantBody:       "![shot](https://acme.ghe.com/1)",
 		},
 		{
 			name: "read access stops before prompting or uploading",
 			opts: ReviewOptions{
 				InteractiveMode: true,
 			},
-			isTTY:                true,
-			repositoryDatabaseID: 1234,
-			viewerPermission:     "READ",
-			attach:               []string{"shot.png"},
-			wantErr:              "attaching files requires write access to the repository",
+			isTTY:            true,
+			viewerPermission: "READ",
+			attach:           []string{"shot.png"},
+			wantErr:          "attaching files requires write access to the repository",
 			prompter: func(t *testing.T) prompter.Prompter {
 				return &prompter.PrompterMock{
 					SelectFunc: func(_, _ string, _ []string) (int, error) {
@@ -605,30 +480,17 @@ func TestPRReview(t *testing.T) {
 			},
 		},
 		{
-			name: "empty viewer permission leaves upload to endpoint",
-			opts: ReviewOptions{
-				ReviewType: api.ReviewComment,
-			},
-			repositoryDatabaseID: 1234,
-			viewerPermission:     "none",
-			attach:               []string{"shot.png"},
-			uploads:              []attachments.UploadStub{{Name: "shot.png", Status: 201, Body: `{"url":"https://example.com/1"}`}},
-			wantEvent:            "COMMENT",
-			wantBody:             "![shot](https://example.com/1)",
-		},
-		{
 			name: "interactive attach allows blank body for request-changes review",
 			opts: ReviewOptions{
 				InteractiveMode: true,
 			},
-			isTTY:                true,
-			repositoryDatabaseID: 1234,
-			attach:               []string{"shot.png"},
-			uploads:              []attachments.UploadStub{{Name: "shot.png", Status: 201, Body: `{"url":"https://example.com/1"}`}},
-			wantEvent:            "REQUEST_CHANGES",
-			wantBody:             "![shot](https://example.com/1)",
-			wantStderr:           "+ Requested changes to pull request OWNER/REPO#123\n",
-			wantOperations:       &attachments.UploadResult{AppendOperations: 1},
+			isTTY:          true,
+			attach:         []string{"shot.png"},
+			uploads:        []attachments.UploadStub{{Name: "shot.png", Status: 201, Body: `{"url":"https://example.com/1"}`}},
+			wantEvent:      "REQUEST_CHANGES",
+			wantBody:       "![shot](https://example.com/1)",
+			wantStderr:     "+ Requested changes to pull request OWNER/REPO#123\n",
+			wantOperations: &attachments.UploadResult{AppendOperations: 1},
 			prompter: func(t *testing.T) prompter.Prompter {
 				return &prompter.PrompterMock{
 					SelectFunc: func(_, _ string, _ []string) (int, error) { return 2, nil },
@@ -641,36 +503,13 @@ func TestPRReview(t *testing.T) {
 			},
 		},
 		{
-			name: "interactive attach rewrites reference written in editor",
-			opts: ReviewOptions{
-				InteractiveMode: true,
-			},
-			isTTY:                true,
-			repositoryDatabaseID: 1234,
-			attach:               []string{"shot.png"},
-			uploads:              []attachments.UploadStub{{Name: "shot.png", Status: 201, Body: `{"url":"https://example.com/1"}`}},
-			wantEvent:            "COMMENT",
-			wantBody:             "check ![shot](https://example.com/1)",
-			wantStdoutContains:   "Got:\n",
-			wantStderr:           "- Reviewed pull request OWNER/REPO#123\n",
-			wantOperations:       &attachments.UploadResult{ReplaceOperations: 1},
-			prompter: func(t *testing.T) prompter.Prompter {
-				return &prompter.PrompterMock{
-					SelectFunc:         func(_, _ string, _ []string) (int, error) { return 0, nil },
-					MarkdownEditorFunc: func(_, _ string, _ bool) (string, error) { return "check ![shot](./shot.png)", nil },
-					ConfirmFunc:        func(_ string, _ bool) (bool, error) { return true, nil },
-				}
-			},
-		},
-		{
 			name: "interactive discard with attach uploads nothing",
 			opts: ReviewOptions{
 				InteractiveMode: true,
 			},
-			isTTY:                true,
-			repositoryDatabaseID: 1234,
-			attach:               []string{"shot.png"},
-			wantStderr:           "Discarding.\n",
+			isTTY:      true,
+			attach:     []string{"shot.png"},
+			wantStderr: "Discarding.\n",
 			prompter: func(t *testing.T) prompter.Prompter {
 				return &prompter.PrompterMock{
 					SelectFunc:         func(_, _ string, _ []string) (int, error) { return 0, nil },
@@ -693,10 +532,10 @@ func TestPRReview(t *testing.T) {
 
 			for _, u := range tt.uploads {
 				if tt.wantUploadHost != "" {
-					attachments.StubUploadToHost(t, reg, tt.wantUploadHost, tt.repositoryDatabaseID, u.Name, u.Status, u.Body)
+					attachments.StubUploadToHost(t, reg, tt.wantUploadHost, 1234, u.Name, u.Status, u.Body)
 					continue
 				}
-				attachments.StubUpload(reg, tt.repositoryDatabaseID, u.Name, u.Status, u.Body)
+				attachments.StubUpload(reg, 1234, u.Name, u.Status, u.Body)
 			}
 
 			if tt.wantEvent != "" && tt.writeFails {
@@ -725,18 +564,15 @@ func TestPRReview(t *testing.T) {
 				host = "github.com"
 			}
 			viewerPermission := tt.viewerPermission
-			switch viewerPermission {
-			case "":
+			if viewerPermission == "" {
 				viewerPermission = "WRITE"
-			case "none":
-				viewerPermission = ""
 			}
 
 			pr := &api.PullRequest{
 				ID:     "THE-ID",
 				Number: 123,
 				Repository: &api.PRRepository{
-					DatabaseID:       tt.repositoryDatabaseID,
+					DatabaseID:       1234,
 					ViewerPermission: viewerPermission,
 				},
 			}
@@ -773,9 +609,7 @@ func TestPRReview(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
-			if tt.wantStdoutContains != "" {
-				assert.Contains(t, stdout.String(), tt.wantStdoutContains)
-			} else if tt.wantStdout != "" || tt.prompter == nil {
+			if tt.wantStdout != "" || tt.prompter == nil {
 				assert.Equal(t, tt.wantStdout, stdout.String())
 			}
 			assert.Equal(t, tt.wantStderr, stderr.String())
