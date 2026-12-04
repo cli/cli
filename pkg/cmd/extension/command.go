@@ -637,7 +637,8 @@ func NewCmdExtension(f *cmdutil.Factory) *cobra.Command {
 					commitIcon := cs.SuccessIcon()
 					var createOpts []extensions.CreateOption
 					if hashAlgorithm != "" {
-						createOpts = append(createOpts, extensions.WithHashAlgorithm(hashAlgorithm))
+						// The enum flag accepts any letter case, but git only accepts lowercase names.
+						createOpts = append(createOpts, extensions.WithHashAlgorithm(strings.ToLower(hashAlgorithm)))
 					}
 					if err := m.Create(fullName, tmplType, createOpts...); err != nil {
 						if errors.Is(err, ErrInitialCommitFailed) {

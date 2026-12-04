@@ -671,8 +671,8 @@ func TestNewCmdExtension(t *testing.T) {
 			`),
 		},
 		{
-			name: "create extension with arg, --hash-algorithm=sha256",
-			args: []string{"create", "test", "--hash-algorithm", "sha256"},
+			name: "create extension with arg, --hash-algorithm=SHA256",
+			args: []string{"create", "test", "--hash-algorithm", "SHA256"},
 			managerStubs: func(em *extensions.ExtensionManagerMock) func(*testing.T) {
 				em.CreateFunc = func(name string, tmplType extensions.ExtTemplateType, opts ...extensions.CreateOption) error {
 					return nil
