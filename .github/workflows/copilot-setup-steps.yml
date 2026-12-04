@@ -17,6 +17,8 @@ jobs:
     permissions:
       contents: read
 
+    # Setup steps run before the agent firewall is enabled, so pinned tool and
+    # dependency downloads that the agent needs for lint and cli-exercise happen here.
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -26,3 +28,41 @@ jobs:
         uses: github/gh-aw-actions/setup-cli@221ba4f4319de6b8e809d1a15528b3ae6a818aa5 # v1.0.1
         with:
           version: v1.0.1
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Install golangci-lint
+        run: |
+          set -euo pipefail
+          version="$(cat .github/golangci-lint-version)"
+          sudo mkdir -p /opt/golangci-lint/bin
+          sudo chown -R "$(id -u):$(id -g)" /opt/golangci-lint
+          GOBIN=/opt/golangci-lint/bin go install "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@${version}"
+          sudo ln -sf /opt/golangci-lint/bin/golangci-lint /usr/local/bin/golangci-lint
+          golangci-lint version
+      - name: Prefetch Go modules
+        run: |
+          set -euo pipefail
+          go mod download
+          go -C .github/skills/cli-exercise/tool mod download
+      - name: Install cli-exercise helper, Tuistory, ffmpeg, and font
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
+          sudo mkdir -p /opt/cli-exercise/bin /opt/cli-exercise/deps
+          sudo chown -R "$(id -u):$(id -g)" /opt/cli-exercise
+          skill=.github/skills/cli-exercise
+          go -C "$skill/tool" build -mod=readonly -trimpath -buildvcs=false -o /opt/cli-exercise/bin/cli-exercise .
+          cp "$skill/scripts/package.json" "$skill/scripts/package-lock.json" /opt/cli-exercise/deps/
+          npm ci --prefix /opt/cli-exercise/deps --ignore-scripts --no-audit --no-fund
+          /opt/cli-exercise/bin/cli-exercise --skill-root "$skill" preflight check \
+            --module-root /opt/cli-exercise/deps/node_modules --format mp4 \
+            --output /opt/cli-exercise/preflight.json
+          cat > /opt/cli-exercise/README.txt <<'TXT'
+          Prebuilt cli-exercise helper: /opt/cli-exercise/bin/cli-exercise
+          Tuistory module root: /opt/cli-exercise/deps/node_modules
+          Preflight receipt: /opt/cli-exercise/preflight.json
+          golangci-lint: /usr/local/bin/golangci-lint
+          TXT
