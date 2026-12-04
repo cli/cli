@@ -176,6 +176,18 @@ func repoCreate(client *http.Client, hostname string, input repoCreateInput) (*a
 	}
 
 	if input.HashAlgorithm != "" || input.GitIgnoreTemplate != "" || input.LicenseTemplate != "" || input.InitReadme {
+		// POST /user/repos always creates the repository for the authenticated user, so an explicit personal owner
+		// must be that user. Otherwise the repository would silently be created under a different account.
+		if input.OwnerLogin != "" && !isOrg {
+			login, err := api.CurrentLoginName(apiClient, hostname)
+			if err != nil {
+				return nil, err
+			}
+			if !strings.EqualFold(login, input.OwnerLogin) {
+				return nil, fmt.Errorf("cannot create a repository for %s: repositories can only be created for the authenticated user or an organization", input.OwnerLogin)
+			}
+		}
+
 		inputv3 := createRepositoryInputV3{
 			Name:              input.Name,
 			HomepageURL:       input.HomepageURL,

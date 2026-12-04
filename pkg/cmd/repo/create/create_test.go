@@ -1019,6 +1019,9 @@ func Test_createRun(t *testing.T) {
 					httpmock.REST("GET", "api/v3/users/OWNER"),
 					httpmock.StringResponse(`{ "node_id": "OWNERID", "type": "User" }`))
 				reg.Register(
+					httpmock.GraphQL(`query UserCurrent\b`),
+					httpmock.StringResponse(`{"data": {"viewer": {"login": "OWNER"}}}`))
+				reg.Register(
 					httpmock.REST("POST", "api/v3/user/repos"),
 					httpmock.RESTPayload(201, `{"name":"REPO", "owner":{"login": "OWNER"}, "html_url":"https://example.com/OWNER/REPO"}`,
 						func(payload map[string]any) {
