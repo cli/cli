@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/cli/cli/v2/git"
+	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/cli/cli/v2/internal/config"
 	"github.com/cli/cli/v2/internal/gh"
 	ghmock "github.com/cli/cli/v2/internal/gh/mock"
@@ -608,4 +609,41 @@ func TestConfigWithTokenRefresher(t *testing.T) {
 		require.EqualError(t, err, "config boom")
 		require.Equal(t, 0, plainCalls)
 	})
+}
+
+func TestHttpClientFuncWithResolverUsesSelectedAccount(t *testing.T) {
+	cfg, _ := config.NewIsolatedTestConfig(t, "")
+	_, err := cfg.Authentication().Login("github.com", "alice", "TOK_ALICE", "", false)
+	require.NoError(t, err)
+	_, err = cfg.Authentication().Login("github.com", "bob", "TOK_BOB", "", false)
+	require.NoError(t, err)
+	require.NoError(t, cfg.Authentication().SwitchUser("github.com", "alice"))
+
+	var gotAuth string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer ts.Close()
+
+	ios, _, _, _ := iostreams.Test()
+	cfgFunc := func() (gh.Config, error) { return cfg, nil }
+	resolver := authresolve.New(cfgFunc)
+	resolver.SetSelection(authresolve.Selection{Account: "bob", Source: authresolve.SourceFlag})
+
+	client, err := HttpClientFuncWithResolver(cfgFunc, resolver, ios, "v1.2.3", "", &telemetry.NoOpService{})()
+	require.NoError(t, err)
+
+	req, err := http.NewRequest("GET", ts.URL, nil)
+	require.NoError(t, err)
+	req.Host = "api.github.com"
+
+	res, err := client.Do(req)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusNoContent, res.StatusCode)
+	assert.Equal(t, "token TOK_BOB", gotAuth)
+
+	activeUser, err := cfg.Authentication().ActiveUser("github.com")
+	require.NoError(t, err)
+	assert.Equal(t, "alice", activeUser)
 }
