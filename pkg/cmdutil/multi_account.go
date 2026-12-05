@@ -9,6 +9,7 @@ import (
 
 	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
 
 const (
@@ -151,12 +152,16 @@ func ClearLeadingAccountOverride(cmd *cobra.Command) {
 
 // PrepareAccountArgs extracts leading root-level --account flags appearing
 // before the first subcommand when the resolved target command disables flag
-// parsing (extensions, aliases, extension exec, copilot). Doing this before
-// Cobra strips the command name preserves any --account flags typed after the
-// command name for the target executable itself.
+// parsing (extensions, aliases, extension exec, copilot). It also rejects
+// global --account flags supplied before a command that disables account
+// overrides (including on intermediate parent commands before a leaf command
+// that defines its own local --account flag, such as `gh auth identity create`).
 func PrepareAccountArgs(rootCmd *cobra.Command, f *Factory, args []string) ([]string, *cobra.Command, error) {
 	ClearLeadingAccountOverride(rootCmd)
 	if rootCmd == nil || !IsMultiAccountEnabled(f) || len(args) == 0 {
+		return args, nil, nil
+	}
+	if args[0] == cobra.ShellCompRequestCmd || args[0] == cobra.ShellCompNoDescRequestCmd {
 		return args, nil, nil
 	}
 
@@ -198,6 +203,14 @@ func PrepareAccountArgs(rootCmd *cobra.Command, f *Factory, args []string) ([]st
 	}
 
 	if !hasLeading {
+		targetCmd, _, findErr := rootCmd.Find(args)
+		if findErr == nil && targetCmd != nil &&
+			!IsAccountOverrideEnabled(targetCmd) &&
+			targetCmd.LocalNonPersistentFlags().Lookup("account") != nil {
+			if err := rejectPreTargetAccountFlag(rootCmd, targetCmd, args); err != nil {
+				return nil, targetCmd, err
+			}
+		}
 		return args, nil, nil
 	}
 	if len(stripped) > 0 && (stripped[0] == cobra.ShellCompRequestCmd || stripped[0] == cobra.ShellCompNoDescRequestCmd) {
@@ -205,15 +218,15 @@ func PrepareAccountArgs(rootCmd *cobra.Command, f *Factory, args []string) ([]st
 	}
 
 	targetCmd, _, findErr := rootCmd.Find(stripped)
+	if findErr == nil && targetCmd != nil && !IsAccountOverrideEnabled(targetCmd) {
+		return nil, targetCmd, FlagErrorWrap(&UnsupportedAccountFlagError{CommandPath: targetCmd.CommandPath()})
+	}
 	if findErr != nil || targetCmd == nil || !targetCmd.DisableFlagParsing {
 		// Hand unknown commands, unknown flags, and standard commands back to
 		// Cobra unchanged so normal flag parsing and error formatting apply.
 		return args, nil, nil //nolint:nilerr
 	}
 
-	if !IsAccountOverrideEnabled(targetCmd) {
-		return nil, targetCmd, FlagErrorWrap(&UnsupportedAccountFlagError{CommandPath: targetCmd.CommandPath()})
-	}
 	account := strings.TrimSpace(leadingAccount)
 	if account == "" {
 		return nil, targetCmd, FlagErrorf("`--account` requires an account login")
@@ -221,6 +234,129 @@ func PrepareAccountArgs(rootCmd *cobra.Command, f *Factory, args []string) ([]st
 
 	SetLeadingAccountOverride(rootCmd, account)
 	return stripped, nil, nil
+}
+
+// rejectPreTargetAccountFlag rejects --account placed anywhere before targetCmd
+// on the command line when targetCmd disables global account overrides but
+// defines its own local --account flag (such as `gh auth identity create`).
+// Without this check, Cobra's flag merging lets targetCmd's local --account
+// absorb misplaced flags like `gh auth --account alice identity create work`
+// or `gh -h github.com --account alice auth identity create work`.
+func rejectPreTargetAccountFlag(rootCmd, targetCmd *cobra.Command, args []string) error {
+	var chain []*cobra.Command
+	for c := targetCmd; c != nil && c != rootCmd; c = c.Parent() {
+		chain = append(chain, c)
+	}
+	slices.Reverse(chain)
+	if len(chain) == 0 {
+		return nil
+	}
+
+	cur := rootCmd
+	step := 0
+	for i := 0; i < len(args); {
+		arg := args[i]
+		if arg == "--" {
+			return nil
+		}
+		if arg == "--account" || strings.HasPrefix(arg, "--account=") {
+			return FlagErrorWrap(&UnsupportedAccountFlagError{CommandPath: targetCmd.CommandPath()})
+		}
+		if strings.HasPrefix(arg, "-") && arg != "-" {
+			if preTargetFlagConsumesNextArg(targetCmd, cur, arg) && i+1 < len(args) {
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		}
+		if arg == chain[step].Name() || chain[step].HasAlias(arg) {
+			cur = chain[step]
+			step++
+			if step == len(chain) {
+				return nil
+			}
+		}
+		i++
+	}
+	return nil
+}
+
+// preTargetFlagConsumesNextArg reports whether flag arg appearing before
+// targetCmd consumes the following argument token, matching Cobra/pflag rules
+// (including leaf flags like -h/--hostname, short-flag clusters, and Cobra's
+// unknown-flag skipping in stripFlags).
+func preTargetFlagConsumesNextArg(targetCmd, cur *cobra.Command, arg string) bool {
+	if strings.Contains(arg, "=") {
+		return false
+	}
+	if name, ok := strings.CutPrefix(arg, "--"); ok {
+		if name == "" {
+			return false
+		}
+		if f := lookupFlagForPreTarget(targetCmd, cur, name); f != nil {
+			return f.NoOptDefVal == ""
+		}
+		return true
+	}
+	short := arg[1:]
+	if short == "" {
+		return false
+	}
+	for j := 0; j < len(short); j++ {
+		f := lookupShorthandForPreTarget(targetCmd, cur, short[j:j+1])
+		if f == nil {
+			return len(short) == 1
+		}
+		if f.NoOptDefVal == "" {
+			return j == len(short)-1
+		}
+	}
+	return false
+}
+
+func lookupFlagForPreTarget(targetCmd, cur *cobra.Command, name string) *pflag.Flag {
+	if f := targetCmd.Flags().Lookup(name); f != nil {
+		return f
+	}
+	for c := targetCmd; c != nil; c = c.Parent() {
+		if f := c.PersistentFlags().Lookup(name); f != nil {
+			return f
+		}
+	}
+	if cur != nil {
+		if f := cur.LocalNonPersistentFlags().Lookup(name); f != nil {
+			return f
+		}
+		for c := cur; c != nil; c = c.Parent() {
+			if f := c.PersistentFlags().Lookup(name); f != nil {
+				return f
+			}
+		}
+	}
+	return nil
+}
+
+func lookupShorthandForPreTarget(targetCmd, cur *cobra.Command, shorthand string) *pflag.Flag {
+	if f := targetCmd.Flags().ShorthandLookup(shorthand); f != nil {
+		return f
+	}
+	for c := targetCmd; c != nil; c = c.Parent() {
+		if f := c.PersistentFlags().ShorthandLookup(shorthand); f != nil {
+			return f
+		}
+	}
+	if cur != nil {
+		if f := cur.LocalNonPersistentFlags().ShorthandLookup(shorthand); f != nil {
+			return f
+		}
+		for c := cur; c != nil; c = c.Parent() {
+			if f := c.PersistentFlags().ShorthandLookup(shorthand); f != nil {
+				return f
+			}
+		}
+	}
+	return nil
 }
 
 // AccountEnv returns invocation-local environment overrides (such as
