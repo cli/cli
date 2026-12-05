@@ -34,6 +34,8 @@ const (
 	SourceRepository Source = "repository"
 	// SourceDirectory indicates a persistent directory-tree identity binding.
 	SourceDirectory Source = "directory"
+	// SourceOwner indicates a persistent repository-owner identity binding.
+	SourceOwner Source = "owner"
 	// SourceActive indicates the saved active account for the host.
 	SourceActive Source = "active"
 )
@@ -44,11 +46,15 @@ type Selection struct {
 	Source  Source
 }
 
-// Target identifies the destination being authenticated. It is a struct so
-// future routing dimensions (such as repository owner) can be added without
-// breaking existing callers.
+// Target identifies the destination being authenticated.
 type Target struct {
 	Host string
+
+	// Owner optionally narrows persistent scope resolution to a matching owner
+	// binding (for example extracted from an HTTP request or Git credential path).
+	// Higher-precedence tiers (env token, --account/GH_ACCOUNT, repository
+	// binding, and directory binding) still take precedence over owner bindings.
+	Owner string
 
 	// DisableAPIHost disables reverse-mapping Host through configured api_host
 	// entries. Git HTTPS credential helpers set this so api_host gateways do
@@ -69,6 +75,14 @@ type ScopeMatch struct {
 // ScopeProvider resolves persistent repository or directory bindings for a host.
 type ScopeProvider interface {
 	ResolveScope(ctx context.Context, host string) (ScopeMatch, bool, error)
+}
+
+// OwnerScopeProvider is optionally implemented by a ScopeProvider that also
+// supports opt-in owner-based identity bindings (`gh auth use --owner`).
+type OwnerScopeProvider interface {
+	ScopeProvider
+	HasOwnerBindings(host string) bool
+	ResolveScopeForOwner(ctx context.Context, host, owner string) (ScopeMatch, bool, error)
 }
 
 // AuthProvider is the minimal authentication storage seam required by Resolver.
@@ -140,10 +154,34 @@ func (e *BoundAccountMissingError) Error() string {
 		scopeLabel = "repository"
 	case SourceDirectory:
 		scopeLabel = "directory"
+	case SourceOwner:
+		scopeLabel = "owner"
 	}
 	return fmt.Sprintf(
 		"identity %q binds this %s to %s account %q, which is not logged in; run `gh auth login --hostname %s` or `%s`",
 		e.Identity, scopeLabel, e.Host, e.Account, e.Host, FormatUnsetCommand(e.Source, e.ScopePath, e.Host),
+	)
+}
+
+// AmbiguousOwnerBindingError is returned when a repository's remotes (or a
+// multi-owner request) match multiple owner bindings on the same host that
+// point to different identities.
+type AmbiguousOwnerBindingError struct {
+	Host       string
+	Owners     []string
+	Identities []string
+}
+
+func (e *AmbiguousOwnerBindingError) Error() string {
+	if len(e.Identities) > 0 {
+		return fmt.Sprintf(
+			"multiple owner bindings on %s match (%s -> %s); run `gh auth use <identity>` in this repository to choose one explicitly",
+			e.Host, strings.Join(e.Owners, ", "), strings.Join(e.Identities, ", "),
+		)
+	}
+	return fmt.Sprintf(
+		"multiple owner bindings on %s match (%s); run `gh auth use <identity>` in this repository to choose one explicitly",
+		e.Host, strings.Join(e.Owners, ", "),
 	)
 }
 
@@ -155,8 +193,11 @@ func FormatUnsetCommand(src Source, scopePath, host string) string {
 
 func formatUnsetCommandForOS(isWindows bool, src Source, scopePath, host string) string {
 	args := []string{"gh", "auth", "use", "--unset"}
-	if src == SourceDirectory && scopePath != "" {
+	switch {
+	case src == SourceDirectory && scopePath != "":
 		args = append(args, "--directory", scopePath)
+	case src == SourceOwner && scopePath != "":
+		args = append(args, "--owner", scopePath)
 	}
 	if host != "" {
 		args = append(args, "--hostname", host)
@@ -325,7 +366,7 @@ func (r *Resolver) resolve(ctx context.Context, target Target, refresh bool) (Re
 	scopeProvider := r.scopeProvider
 	r.mu.RUnlock()
 
-	canonicalHost, mappedViaAPIHost, prematchedScope, err := resolveCanonicalHost(ctx, auth, target.Host, target.DisableAPIHost, sel, scopeProvider)
+	canonicalHost, mappedViaAPIHost, prematchedScope, err := resolveCanonicalHost(ctx, auth, target.Host, target.Owner, target.DisableAPIHost, sel, scopeProvider)
 	if err != nil {
 		return Resolution{}, err
 	}
@@ -380,7 +421,7 @@ func (r *Resolver) resolve(ctx context.Context, target Target, refresh bool) (Re
 		}, nil
 	}
 
-	// 3. Persistent scope binding (repository/worktree > deepest directory).
+	// 3. Persistent scope binding (repository/worktree > deepest directory > owner).
 	if scopeProvider != nil {
 		var (
 			scopeMatch ScopeMatch
@@ -390,7 +431,7 @@ func (r *Resolver) resolve(ctx context.Context, target Target, refresh bool) (Re
 			scopeMatch = *prematchedScope
 			hasScope = true
 		} else {
-			scopeMatch, hasScope, err = scopeProvider.ResolveScope(ctx, canonicalHost)
+			scopeMatch, hasScope, err = resolveProviderScope(ctx, scopeProvider, canonicalHost, target.Owner)
 			if err != nil {
 				return Resolution{}, err
 			}
@@ -500,11 +541,23 @@ func (r *Resolver) resolve(ctx context.Context, target Target, refresh bool) (Re
 	}, nil
 }
 
+func resolveProviderScope(ctx context.Context, sp ScopeProvider, host, owner string) (ScopeMatch, bool, error) {
+	if sp == nil {
+		return ScopeMatch{}, false, nil
+	}
+	if owner != "" {
+		if osp, ok := sp.(OwnerScopeProvider); ok {
+			return osp.ResolveScopeForOwner(ctx, host, owner)
+		}
+	}
+	return sp.ResolveScope(ctx, host)
+}
+
 // resolveCanonicalHost maps an api_host gateway back to the configured host
 // that owns it. It checks HostForAPIHost first (an in-memory config lookup) so
 // ordinary requests never pay an extra keyring read when no api_host mapping
 // applies.
-func resolveCanonicalHost(ctx context.Context, auth AuthProvider, host string, disableAPIHost bool, sel Selection, scopeProvider ScopeProvider) (canonical string, useExactStorageKey bool, prematchedScope *ScopeMatch, err error) {
+func resolveCanonicalHost(ctx context.Context, auth AuthProvider, host, owner string, disableAPIHost bool, sel Selection, scopeProvider ScopeProvider) (canonical string, useExactStorageKey bool, prematchedScope *ScopeMatch, err error) {
 	if host == "" {
 		return "", false, nil, nil
 	}
@@ -524,7 +577,7 @@ func resolveCanonicalHost(ctx context.Context, auth AuthProvider, host string, d
 				return lower, true, nil, nil
 			}
 			if scopeProvider != nil {
-				scopeMatch, matchedScope, scopeErr := scopeProvider.ResolveScope(ctx, lower)
+				scopeMatch, matchedScope, scopeErr := resolveProviderScope(ctx, scopeProvider, lower, owner)
 				if scopeErr != nil {
 					return "", false, nil, scopeErr
 				}
@@ -558,7 +611,7 @@ func resolveCanonicalHost(ctx context.Context, auth AuthProvider, host string, d
 		// skip querying scopeProvider on the gateway so a scope-provider error cannot
 		// block env-token authentication (matching direct host behavior).
 		if _, hasMappedEnv := auth.EnvToken(mapped); !hasMappedEnv {
-			scopeMatch, matchedScope, scopeErr := scopeProvider.ResolveScope(ctx, normalized)
+			scopeMatch, matchedScope, scopeErr := resolveProviderScope(ctx, scopeProvider, normalized, owner)
 			if scopeErr != nil {
 				return "", false, nil, scopeErr
 			}

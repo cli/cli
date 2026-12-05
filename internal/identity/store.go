@@ -18,7 +18,9 @@ import (
 
 const (
 	identitiesSubdir  = "identities"
+	attributionSubdir = "attribution"
 	credentialsSubdir = "credentials"
+	ownersSubdir      = "owners"
 	authConfigFile    = "auth.gitconfig"
 	lockFileName      = "identities.lock"
 	gitconfigSuffix   = ".gitconfig"
@@ -66,6 +68,7 @@ type StoreSnapshot struct {
 type ResetInspectResult struct {
 	IdentityFiles         []string
 	MalformedIdentities   []string
+	AttributionFiles      []string
 	CredentialFiles       []string
 	HasAuthConfig         bool
 	BindingsCount         int
@@ -75,10 +78,11 @@ type ResetInspectResult struct {
 	GlobalIncludeCheckErr error
 }
 
-// HasAnything reports whether any managed identity file, credential config,
-// auth.gitconfig file, or global Git config include was found.
+// HasAnything reports whether any managed identity file, attribution config,
+// credential config, auth.gitconfig file, or global Git config include was found.
 func (r ResetInspectResult) HasAnything() bool {
 	return len(r.IdentityFiles) > 0 ||
+		len(r.AttributionFiles) > 0 ||
 		len(r.CredentialFiles) > 0 ||
 		r.HasAuthConfig ||
 		r.GlobalIncludePresent
@@ -86,18 +90,20 @@ func (r ResetInspectResult) HasAnything() bool {
 
 // ResetResult summarizes managed multi-account artifacts removed by Store.Reset.
 type ResetResult struct {
-	RemovedIdentities    []string
-	RemovedCredentials   []string
-	AuthConfigRemoved    bool
-	BindingsRemoved      int
-	BindingsParseable    bool
-	GlobalIncludeRemoved bool
+	RemovedIdentities       []string
+	RemovedAttributionFiles []string
+	RemovedCredentials      []string
+	AuthConfigRemoved       bool
+	BindingsRemoved         int
+	BindingsParseable       bool
+	GlobalIncludeRemoved    bool
 }
 
 // AnythingRemoved reports whether Reset removed at least one managed artifact
 // or global Git config include.
 func (r ResetResult) AnythingRemoved() bool {
 	return len(r.RemovedIdentities) > 0 ||
+		len(r.RemovedAttributionFiles) > 0 ||
 		len(r.RemovedCredentials) > 0 ||
 		r.AuthConfigRemoved ||
 		r.GlobalIncludeRemoved
@@ -146,9 +152,23 @@ func (s *Store) IdentityPath(name string) string {
 	return filepath.Join(s.configDir, identitiesSubdir, name+gitconfigSuffix)
 }
 
+// IdentityAttributionPath returns the path to
+// <configDir>/identities/attribution/<name>.gitconfig, which holds ONLY [user]
+// attribution lines (no [credential] username) for owner hasconfig: includes.
+func (s *Store) IdentityAttributionPath(name string) string {
+	return filepath.Join(s.configDir, identitiesSubdir, attributionSubdir, name+gitconfigSuffix)
+}
+
 // CredentialPath returns the path to <configDir>/credentials/<host>.gitconfig.
 func (s *Store) CredentialPath(host string) string {
 	return filepath.Join(s.configDir, credentialsSubdir, host+gitconfigSuffix)
+}
+
+// CredentialOwnerPath returns the path to
+// <configDir>/credentials/owners/<host>.gitconfig, which is created only when
+// at least one owner binding exists for host.
+func (s *Store) CredentialOwnerPath(host string) string {
+	return filepath.Join(s.configDir, credentialsSubdir, ownersSubdir, host+gitconfigSuffix)
 }
 
 func (s *Store) canonicalManagedPath(p string) string {
@@ -164,9 +184,11 @@ func (s *Store) lockPath() string {
 	return filepath.Join(s.configDir, lockFileName)
 }
 
-// ManagedFilePaths returns canonicalized paths of all gh-managed Git config
-// files currently on disk (auth.gitconfig, identities/*.gitconfig, and
-// credentials/*.gitconfig), plus auth.gitconfig itself even if not yet created.
+// ManagedFilePaths returns canonicalized paths of all `gh`-managed Git config
+// files currently on disk (auth.gitconfig, identities/*.gitconfig,
+// identities/attribution/*.gitconfig, credentials/*.gitconfig, and
+// credentials/owners/*.gitconfig), plus auth.gitconfig itself even if not yet
+// created.
 func (s *Store) ManagedFilePaths() []string {
 	var paths []string
 	add := func(p string) {
@@ -175,14 +197,19 @@ func (s *Store) ManagedFilePaths() []string {
 		}
 	}
 	add(s.AuthConfigPath())
-	for _, sub := range []string{identitiesSubdir, credentialsSubdir} {
-		dir := filepath.Join(s.configDir, sub)
-		entries, err := os.ReadDir(dir)
-		if err != nil {
+	for _, subdirs := range [][]string{
+		{identitiesSubdir},
+		{identitiesSubdir, attributionSubdir},
+		{credentialsSubdir},
+		{credentialsSubdir, ownersSubdir},
+	} {
+		entries, ok, err := readRealManagedDirChain(s.configDir, subdirs...)
+		if err != nil || !ok {
 			continue
 		}
+		dir := filepath.Join(append([]string{s.configDir}, subdirs...)...)
 		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), gitconfigSuffix) {
+			if e.IsDir() || e.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(e.Name(), gitconfigSuffix) {
 				continue
 			}
 			add(filepath.Join(dir, e.Name()))
@@ -412,6 +439,7 @@ func (s *Store) BindingsForIdentity(name string) ([]Binding, error) {
 }
 
 // CreateIdentity persists a new identity under identities/<name>.gitconfig
+// (plus identities/attribution/<name>.gitconfig when Git attribution is set)
 // without modifying global Git config.
 func (s *Store) CreateIdentity(ctx context.Context, id Identity) (Identity, error) {
 	normalized, err := normalizeAndValidateIdentity(id)
@@ -427,8 +455,15 @@ func (s *Store) CreateIdentity(ctx context.Context, id Identity) (Identity, erro
 	if err := s.ensureIdentityDoesNotExist(normalized.Name); err != nil {
 		return Identity{}, err
 	}
+	if err := s.checkIdentityPathsNotSymlink(normalized.Name); err != nil {
+		return Identity{}, err
+	}
 	if err := writeFileAtomic(s.IdentityPath(normalized.Name), renderIdentityConfig(normalized), 0o600); err != nil {
 		return Identity{}, fmt.Errorf("writing identity %q: %w", normalized.Name, err)
+	}
+	if err := s.syncIdentityAttributionLocked(normalized); err != nil {
+		_ = os.Remove(s.IdentityPath(normalized.Name))
+		return Identity{}, fmt.Errorf("writing attribution config for identity %q: %w", normalized.Name, err)
 	}
 	return normalized, nil
 }
@@ -451,13 +486,8 @@ func (s *Store) UpdateIdentity(ctx context.Context, name string, mutate func(*Id
 	}
 	defer unlock()
 
-	idDir := filepath.Join(s.configDir, identitiesSubdir)
-	if dirInfo, lstatErr := os.Lstat(idDir); lstatErr == nil && dirInfo.Mode()&os.ModeSymlink != 0 {
-		return Identity{}, fmt.Errorf("refusing to edit identity %q: %s is a symbolic link", name, idDir)
-	}
-	idPath := s.IdentityPath(name)
-	if info, lstatErr := os.Lstat(idPath); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
-		return Identity{}, fmt.Errorf("refusing to edit identity %q: %s is a symbolic link", name, idPath)
+	if err := s.checkIdentityPathsNotSymlink(name); err != nil {
+		return Identity{}, err
 	}
 
 	current, err := s.GetIdentity(name)
@@ -486,10 +516,56 @@ func (s *Store) UpdateIdentity(ctx context.Context, name string, mutate func(*Id
 			return Identity{}, err
 		}
 	}
+	idSnap, err := captureSnapshot(s.IdentityPath(normalized.Name))
+	if err != nil {
+		return Identity{}, err
+	}
 	if err := writeFileAtomic(s.IdentityPath(normalized.Name), renderIdentityConfig(normalized), 0o600); err != nil {
 		return Identity{}, fmt.Errorf("writing identity %q: %w", normalized.Name, err)
 	}
+	if err := s.syncIdentityAttributionLocked(normalized); err != nil {
+		return Identity{}, errors.Join(fmt.Errorf("updating attribution config for identity %q: %w", normalized.Name, err), restoreSnapshots([]fileSnapshot{idSnap}))
+	}
 	return normalized, nil
+}
+
+func (s *Store) checkIdentityPathsNotSymlink(name string) error {
+	for _, p := range []string{
+		filepath.Join(s.configDir, identitiesSubdir),
+		filepath.Join(s.configDir, identitiesSubdir, attributionSubdir),
+		s.IdentityPath(name),
+		s.IdentityAttributionPath(name),
+	} {
+		if info, err := os.Lstat(p); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to edit identity %q: %s is a symbolic link", name, p)
+		}
+	}
+	return nil
+}
+
+func (s *Store) syncIdentityAttributionLocked(id Identity) error {
+	if err := ensureNoSymlinkChain(s.configDir, identitiesSubdir, attributionSubdir); err != nil {
+		return err
+	}
+	attrPath := s.IdentityAttributionPath(id.Name)
+	data := renderIdentityAttributionConfig(id)
+	if len(data) == 0 {
+		if info, err := os.Lstat(attrPath); err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("%s is a symbolic link", attrPath)
+			}
+			if err := os.Remove(attrPath); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		if ok, err := isRealManagedDirChain(s.configDir, identitiesSubdir, attributionSubdir); err == nil && ok {
+			return removeDirIfEmpty(filepath.Join(s.configDir, identitiesSubdir, attributionSubdir))
+		}
+		return nil
+	}
+	return writeFileAtomic(attrPath, data, 0o600)
 }
 
 // InspectReset inspects managed multi-account files and global Git config
@@ -501,7 +577,7 @@ func (s *Store) InspectReset(ctx context.Context) (ResetInspectResult, error) {
 	var res ResetInspectResult
 
 	idDir := filepath.Join(s.configDir, identitiesSubdir)
-	if entries, ok, err := readRealManagedDir(idDir); err != nil {
+	if entries, ok, err := readRealManagedDirChain(s.configDir, identitiesSubdir); err != nil {
 		return ResetInspectResult{}, fmt.Errorf("reading identities directory: %w", err)
 	} else if ok {
 		for _, e := range entries {
@@ -521,10 +597,21 @@ func (s *Store) InspectReset(ctx context.Context) (ResetInspectResult, error) {
 		}
 		sort.Strings(res.IdentityFiles)
 		sort.Strings(res.MalformedIdentities)
+
+		if attrEntries, attrOK, attrErr := readRealManagedDirChain(s.configDir, identitiesSubdir, attributionSubdir); attrErr != nil {
+			return ResetInspectResult{}, fmt.Errorf("reading identity attribution directory: %w", attrErr)
+		} else if attrOK {
+			for _, e := range attrEntries {
+				if e.IsDir() || e.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(e.Name(), gitconfigSuffix) {
+					continue
+				}
+				res.AttributionFiles = append(res.AttributionFiles, strings.TrimSuffix(e.Name(), gitconfigSuffix))
+			}
+			sort.Strings(res.AttributionFiles)
+		}
 	}
 
-	credDir := filepath.Join(s.configDir, credentialsSubdir)
-	if entries, ok, err := readRealManagedDir(credDir); err != nil {
+	if entries, ok, err := readRealManagedDirChain(s.configDir, credentialsSubdir); err != nil {
 		return ResetInspectResult{}, fmt.Errorf("reading credentials directory: %w", err)
 	} else if ok {
 		for _, e := range entries {
@@ -532,6 +619,16 @@ func (s *Store) InspectReset(ctx context.Context) (ResetInspectResult, error) {
 				continue
 			}
 			res.CredentialFiles = append(res.CredentialFiles, e.Name())
+		}
+		if ownerEntries, ownerOK, ownerErr := readRealManagedDirChain(s.configDir, credentialsSubdir, ownersSubdir); ownerErr != nil {
+			return ResetInspectResult{}, fmt.Errorf("reading owner credentials directory: %w", ownerErr)
+		} else if ownerOK {
+			for _, e := range ownerEntries {
+				if e.IsDir() || e.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(e.Name(), gitconfigSuffix) {
+					continue
+				}
+				res.CredentialFiles = append(res.CredentialFiles, ownersSubdir+"/"+e.Name())
+			}
 		}
 		sort.Strings(res.CredentialFiles)
 	}
@@ -630,10 +727,22 @@ func (s *Store) Reset(ctx context.Context) (ResetResult, error) {
 		result.BindingsParseable = true
 	}
 
-	// 3. Remove regular managed .gitconfig files inside real identities/ and
-	// credentials/ directories (never following symlinks).
+	// 3. Remove regular managed .gitconfig files inside real identities/,
+	// identities/attribution/, credentials/, and credentials/owners/
+	// directories (verifying every parent segment with os.Lstat so symlinks are
+	// never followed).
 	idDir := filepath.Join(s.configDir, identitiesSubdir)
-	removedIDs, err := removeManagedGitconfigFiles(idDir)
+	attrDir := filepath.Join(idDir, attributionSubdir)
+	removedAttrFiles, err := removeManagedGitconfigFilesChain(s.configDir, identitiesSubdir, attributionSubdir)
+	if err != nil {
+		return ResetResult{}, fmt.Errorf("removing identity attribution configs: %w", err)
+	}
+	for _, fileName := range removedAttrFiles {
+		result.RemovedAttributionFiles = append(result.RemovedAttributionFiles, strings.TrimSuffix(fileName, gitconfigSuffix))
+	}
+	sort.Strings(result.RemovedAttributionFiles)
+
+	removedIDs, err := removeManagedGitconfigFilesChain(s.configDir, identitiesSubdir)
 	if err != nil {
 		return ResetResult{}, fmt.Errorf("removing identities: %w", err)
 	}
@@ -643,37 +752,96 @@ func (s *Store) Reset(ctx context.Context) (ResetResult, error) {
 	sort.Strings(result.RemovedIdentities)
 
 	credDir := filepath.Join(s.configDir, credentialsSubdir)
-	removedCreds, err := removeManagedGitconfigFiles(credDir)
+	ownerCredDir := filepath.Join(credDir, ownersSubdir)
+	removedCreds, err := removeManagedGitconfigFilesChain(s.configDir, credentialsSubdir)
 	if err != nil {
 		return ResetResult{}, fmt.Errorf("removing credentials: %w", err)
+	}
+	removedOwnerCreds, err := removeManagedGitconfigFilesChain(s.configDir, credentialsSubdir, ownersSubdir)
+	if err != nil {
+		return ResetResult{}, fmt.Errorf("removing owner credentials: %w", err)
+	}
+	for _, fileName := range removedOwnerCreds {
+		removedCreds = append(removedCreds, ownersSubdir+"/"+fileName)
 	}
 	result.RemovedCredentials = removedCreds
 	sort.Strings(result.RemovedCredentials)
 
-	// 4. Remove empty real identities/ and credentials/ directories (never
-	// removing symlinks or directories that still contain unrelated user files).
-	for _, dir := range []string{idDir, credDir} {
-		if err := removeDirIfEmpty(dir); err != nil {
+	// 4. Remove empty real subdirectories before parent directories (verifying
+	// parent chains so symlinked parents are never traversed and directories
+	// containing unrelated user files are preserved).
+	if ok, err := isRealManagedDirChain(s.configDir, identitiesSubdir, attributionSubdir); err != nil {
+		return ResetResult{}, err
+	} else if ok {
+		if err := removeDirIfEmpty(attrDir); err != nil {
 			return ResetResult{}, err
 		}
+	}
+	if err := removeDirIfEmpty(idDir); err != nil {
+		return ResetResult{}, err
+	}
+	if ok, err := isRealManagedDirChain(s.configDir, credentialsSubdir, ownersSubdir); err != nil {
+		return ResetResult{}, err
+	} else if ok {
+		if err := removeDirIfEmpty(ownerCredDir); err != nil {
+			return ResetResult{}, err
+		}
+	}
+	if err := removeDirIfEmpty(credDir); err != nil {
+		return ResetResult{}, err
 	}
 
 	return result, nil
 }
 
-// readRealManagedDir reads dir only if os.Lstat confirms dir is a real
-// directory and not a symlink, preventing symlink traversal outside the store.
-func readRealManagedDir(dir string) ([]os.DirEntry, bool, error) {
-	info, err := os.Lstat(dir)
-	if os.IsNotExist(err) {
-		return nil, false, nil
+// isRealManagedDirChain reports whether every path segment in subdirs beneath
+// base exists as a real directory (not a symbolic link).
+func isRealManagedDirChain(base string, subdirs ...string) (bool, error) {
+	cur := base
+	for _, sub := range subdirs {
+		cur = filepath.Join(cur, sub)
+		info, err := os.Lstat(cur)
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return false, nil
+		}
 	}
-	if err != nil {
+	return true, nil
+}
+
+// ensureNoSymlinkChain verifies with os.Lstat that no existing directory
+// segment in subdirs beneath base is a symbolic link.
+func ensureNoSymlinkChain(base string, subdirs ...string) error {
+	cur := base
+	for _, sub := range subdirs {
+		cur = filepath.Join(cur, sub)
+		info, err := os.Lstat(cur)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to modify managed path: %s is a symbolic link", cur)
+		}
+	}
+	return nil
+}
+
+// readRealManagedDirChain reads the directory joined from base and subdirs
+// only if os.Lstat confirms every segment in the chain is a real directory.
+func readRealManagedDirChain(base string, subdirs ...string) ([]os.DirEntry, bool, error) {
+	ok, err := isRealManagedDirChain(base, subdirs...)
+	if err != nil || !ok {
 		return nil, false, err
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return nil, false, nil
-	}
+	dir := filepath.Join(append([]string{base}, subdirs...)...)
 	entries, err := os.ReadDir(dir)
 	if os.IsNotExist(err) {
 		return nil, false, nil
@@ -684,17 +852,27 @@ func readRealManagedDir(dir string) ([]os.DirEntry, bool, error) {
 	return entries, true, nil
 }
 
-func removeManagedGitconfigFiles(dir string) ([]string, error) {
-	entries, ok, err := readRealManagedDir(dir)
+func removeManagedGitconfigFilesChain(base string, subdirs ...string) ([]string, error) {
+	entries, ok, err := readRealManagedDirChain(base, subdirs...)
 	if err != nil || !ok {
 		return nil, err
 	}
+	dir := filepath.Join(append([]string{base}, subdirs...)...)
 	var removed []string
 	for _, e := range entries {
 		if e.IsDir() || e.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(e.Name(), gitconfigSuffix) {
 			continue
 		}
-		if err := os.Remove(filepath.Join(dir, e.Name())); err != nil && !os.IsNotExist(err) {
+		childPath := filepath.Join(dir, e.Name())
+		if info, lstatErr := os.Lstat(childPath); lstatErr != nil {
+			if os.IsNotExist(lstatErr) {
+				continue
+			}
+			return nil, lstatErr
+		} else if info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
+			continue
+		}
+		if err := os.Remove(childPath); err != nil && !os.IsNotExist(err) {
 			return nil, err
 		}
 		removed = append(removed, e.Name())
@@ -783,26 +961,37 @@ func (s *Store) CreateIdentityAndBind(ctx context.Context, id Identity, b Bindin
 	if err := s.ensureIdentityDoesNotExist(normalized.Name); err != nil {
 		return Identity{}, err
 	}
+	if err := s.checkIdentityPathsNotSymlink(normalized.Name); err != nil {
+		return Identity{}, err
+	}
 
 	idPath := s.IdentityPath(normalized.Name)
 	idSnap, err := captureSnapshot(idPath)
 	if err != nil {
 		return Identity{}, err
 	}
+	attrPath := s.IdentityAttributionPath(normalized.Name)
+	attrSnap, err := captureSnapshot(attrPath)
+	if err != nil {
+		return Identity{}, err
+	}
 	if err := writeFileAtomic(idPath, renderIdentityConfig(normalized), 0o600); err != nil {
 		return Identity{}, fmt.Errorf("writing identity %q: %w", normalized.Name, err)
+	}
+	if err := s.syncIdentityAttributionLocked(normalized); err != nil {
+		return Identity{}, errors.Join(fmt.Errorf("writing attribution config for identity %q: %w", normalized.Name, err), restoreSnapshots([]fileSnapshot{idSnap}))
 	}
 
 	b.Identity = normalized.Name
 	b.Host = normalized.Host
-	if err := s.applyBindingLocked(ctx, normalized, b, []fileSnapshot{idSnap}); err != nil {
+	if err := s.applyBindingLocked(ctx, normalized, b, []fileSnapshot{idSnap, attrSnap}); err != nil {
 		return Identity{}, err
 	}
 	return normalized, nil
 }
 
 func (s *Store) applyBindingLocked(ctx context.Context, id Identity, b Binding, priorSnaps []fileSnapshot) error {
-	if b.Kind != ScopeDirectory && b.Kind != ScopeRepository {
+	if b.Kind != ScopeDirectory && b.Kind != ScopeRepository && b.Kind != ScopeOwner {
 		return errors.Join(fmt.Errorf("unsupported binding scope %q", b.Kind), restoreSnapshots(priorSnaps))
 	}
 	host := id.Host
@@ -816,9 +1005,20 @@ func (s *Store) applyBindingLocked(ctx context.Context, id Identity, b Binding, 
 		}
 		host = normHost
 	}
-	canonPath, err := CanonicalizeScopePath(b.Path)
-	if err != nil {
-		return errors.Join(err, restoreSnapshots(priorSnaps))
+
+	var canonPath string
+	if b.Kind == ScopeOwner {
+		normOwner, err := NormalizeOwner(b.Path)
+		if err != nil {
+			return errors.Join(err, restoreSnapshots(priorSnaps))
+		}
+		canonPath = normOwner
+	} else {
+		var err error
+		canonPath, err = CanonicalizeScopePath(b.Path)
+		if err != nil {
+			return errors.Join(err, restoreSnapshots(priorSnaps))
+		}
 	}
 
 	bindings, err := s.ListBindings()
@@ -832,7 +1032,7 @@ func (s *Store) applyBindingLocked(ctx context.Context, id Identity, b Binding, 
 
 	next := make([]Binding, 0, len(bindings)+1)
 	for _, existing := range bindings {
-		if existing.Kind == b.Kind && existing.Host == host && pathsEqual(isWindowsPlatform, existing.Path, canonPath) {
+		if existing.Kind == b.Kind && existing.Host == host && bindingPathsEqual(existing.Kind, existing.Path, canonPath) {
 			continue
 		}
 		next = append(next, existing)
@@ -847,8 +1047,17 @@ func (s *Store) applyBindingLocked(ctx context.Context, id Identity, b Binding, 
 	return s.commitBindingsLocked(ctx, next, priorSnaps)
 }
 
+func bindingPathsEqual(kind ScopeKind, a, b string) bool {
+	if kind == ScopeOwner {
+		return strings.EqualFold(a, b)
+	}
+	return pathsEqual(isWindowsPlatform, a, b)
+}
+
 func (s *Store) validateCrossHostAttributionLocked(bindings []Binding, candidate Identity, kind ScopeKind, host, canonPath string) error {
-	if candidate.GitName == "" && candidate.GitEmail == "" {
+	// Owner bindings include their host in hasconfig:remote.*.url:https://<host>/...,
+	// so two different hosts binding the same owner name do not overlap.
+	if kind == ScopeOwner || (candidate.GitName == "" && candidate.GitEmail == "") {
 		return nil
 	}
 	for _, existing := range bindings {
@@ -871,7 +1080,7 @@ func (s *Store) validateCrossHostAttributionForEditLocked(bindings []Binding, up
 		return nil
 	}
 	for _, b := range bindings {
-		if b.Identity != updated.Name {
+		if b.Identity != updated.Name || b.Kind == ScopeOwner {
 			continue
 		}
 		for _, other := range bindings {
@@ -934,24 +1143,60 @@ func (s *Store) NestedAttributionWarnings(target Identity, targetBindings []Bind
 	}
 
 	scopeLabel := func(k ScopeKind) string {
-		if k == ScopeRepository {
+		switch k {
+		case ScopeRepository:
 			return "repository"
+		case ScopeOwner:
+			return "owner"
+		default:
+			return "directory"
 		}
-		return "directory"
 	}
 
 	ordered := sortBindings(isWindowsPlatform, snap.Bindings)
 
+	// Cache repo HTTPS remote owners by (repoCommonDir, host) only when both an
+	// owner binding and a repository binding are involved.
+	hasAnyOwnerBinding := false
+	for _, b := range ordered {
+		if b.Kind == ScopeOwner {
+			hasAnyOwnerBinding = true
+			break
+		}
+	}
+	repoOwnersCache := map[string][]string{}
+	repoOwnersFor := func(repoCommonDir, host string) []string {
+		if !hasAnyOwnerBinding || s.gitClient == nil {
+			return nil
+		}
+		key := repoCommonDir + "\x00" + host
+		if cached, ok := repoOwnersCache[key]; ok {
+			return cached
+		}
+		owners, err := RepoHTTPSRemoteOwners(context.Background(), s.gitClient, repoCommonDir, host)
+		if err != nil {
+			owners = nil
+		}
+		repoOwnersCache[key] = owners
+		return owners
+	}
+
 	// Resolve the exact winning managed identity for user.name and user.email
-	// at (kind, scopePath) using Git's renderer precedence order (shallowest
-	// directory -> deepest directory -> repository).
+	// at (kind, scopePath) using Git's renderer precedence order (owner ->
+	// shallowest directory -> deepest directory -> repository).
 	winningManagedAttribution := func(scopePath string, kind ScopeKind) (nameOwner *Binding, nameID Identity, emailOwner *Binding, emailID Identity) {
 		for i := range ordered {
 			b := ordered[i]
 			covers := false
 			switch b.Kind {
+			case ScopeOwner:
+				if kind == ScopeRepository {
+					covers = slices.ContainsFunc(repoOwnersFor(scopePath, b.Host), func(o string) bool {
+						return strings.EqualFold(o, b.Path)
+					})
+				}
 			case ScopeDirectory:
-				covers = pathIsWithin(isWindowsPlatform, scopePath, b.Path)
+				covers = kind != ScopeOwner && pathIsWithin(isWindowsPlatform, scopePath, b.Path)
 			case ScopeRepository:
 				covers = kind == ScopeRepository && pathsEqual(isWindowsPlatform, scopePath, b.Path)
 			}
@@ -981,42 +1226,61 @@ func (s *Store) NestedAttributionWarnings(target Identity, targetBindings []Bind
 			owner.Identity == target.Name &&
 			owner.Kind == tb.Kind &&
 			owner.Host == tb.Host &&
-			pathsEqual(isWindowsPlatform, owner.Path, tbPath)
+			bindingPathsEqual(tb.Kind, owner.Path, tbPath)
 	}
 
 	for _, tb := range targetBindings {
 		tbPath := tb.Path
-		if canon, cErr := CanonicalizeFSPath(tbPath); cErr == nil {
+		if tb.Kind == ScopeOwner {
+			if norm, nErr := NormalizeOwner(tbPath); nErr == nil {
+				tbPath = norm
+			}
+		} else if canon, cErr := CanonicalizeFSPath(tbPath); cErr == nil {
 			tbPath = canon
 		}
 
 		// 1. Check whether tb itself inherits user.name or user.email from
-		// another managed binding (cross-host same scope or ancestor directory).
-		tbNameOwner, tbNameID, tbEmailOwner, tbEmailID := winningManagedAttribution(tbPath, tb.Kind)
-		if target.GitName == "" && tbNameOwner != nil && tbNameOwner.Identity != target.Name {
-			if tbNameOwner.Kind == tb.Kind && pathsEqual(isWindowsPlatform, tbNameOwner.Path, tbPath) {
-				addWarn(fmt.Sprintf(
-					"Nested Git attribution: this %s (%s) will inherit user.name %q from %s binding to identity %q; set `--git-name` on %q to override it.",
-					scopeLabel(tb.Kind), tbPath, tbNameID.GitName, tbNameOwner.Host, tbNameID.Name, target.Name,
-				))
-			} else {
-				addWarn(fmt.Sprintf(
-					"Nested Git attribution: this %s (%s) will inherit user.name %q from ancestor directory binding %s (identity %q); set `--git-name` on %q to override it.",
-					scopeLabel(tb.Kind), tbPath, tbNameID.GitName, tbNameOwner.Path, tbNameID.Name, target.Name,
-				))
+		// another managed binding (cross-host same scope, ancestor directory,
+		// or matching owner binding for a repository).
+		if tb.Kind != ScopeOwner {
+			tbNameOwner, tbNameID, tbEmailOwner, tbEmailID := winningManagedAttribution(tbPath, tb.Kind)
+			if target.GitName == "" && tbNameOwner != nil && tbNameOwner.Identity != target.Name {
+				switch {
+				case tbNameOwner.Kind == ScopeOwner:
+					addWarn(fmt.Sprintf(
+						"Nested Git attribution: this %s (%s) will inherit user.name %q from owner binding %s on %s (identity %q); set `--git-name` on %q to override it.",
+						scopeLabel(tb.Kind), tbPath, tbNameID.GitName, tbNameOwner.Path, tbNameOwner.Host, tbNameID.Name, target.Name,
+					))
+				case tbNameOwner.Kind == tb.Kind && pathsEqual(isWindowsPlatform, tbNameOwner.Path, tbPath):
+					addWarn(fmt.Sprintf(
+						"Nested Git attribution: this %s (%s) will inherit user.name %q from %s binding to identity %q; set `--git-name` on %q to override it.",
+						scopeLabel(tb.Kind), tbPath, tbNameID.GitName, tbNameOwner.Host, tbNameID.Name, target.Name,
+					))
+				default:
+					addWarn(fmt.Sprintf(
+						"Nested Git attribution: this %s (%s) will inherit user.name %q from ancestor directory binding %s (identity %q); set `--git-name` on %q to override it.",
+						scopeLabel(tb.Kind), tbPath, tbNameID.GitName, tbNameOwner.Path, tbNameID.Name, target.Name,
+					))
+				}
 			}
-		}
-		if target.GitEmail == "" && tbEmailOwner != nil && tbEmailOwner.Identity != target.Name {
-			if tbEmailOwner.Kind == tb.Kind && pathsEqual(isWindowsPlatform, tbEmailOwner.Path, tbPath) {
-				addWarn(fmt.Sprintf(
-					"Nested Git attribution: this %s (%s) will inherit user.email %q from %s binding to identity %q; set `--git-email` on %q to override it.",
-					scopeLabel(tb.Kind), tbPath, tbEmailID.GitEmail, tbEmailOwner.Host, tbEmailID.Name, target.Name,
-				))
-			} else {
-				addWarn(fmt.Sprintf(
-					"Nested Git attribution: this %s (%s) will inherit user.email %q from ancestor directory binding %s (identity %q); set `--git-email` on %q to override it.",
-					scopeLabel(tb.Kind), tbPath, tbEmailID.GitEmail, tbEmailOwner.Path, tbEmailID.Name, target.Name,
-				))
+			if target.GitEmail == "" && tbEmailOwner != nil && tbEmailOwner.Identity != target.Name {
+				switch {
+				case tbEmailOwner.Kind == ScopeOwner:
+					addWarn(fmt.Sprintf(
+						"Nested Git attribution: this %s (%s) will inherit user.email %q from owner binding %s on %s (identity %q); set `--git-email` on %q to override it.",
+						scopeLabel(tb.Kind), tbPath, tbEmailID.GitEmail, tbEmailOwner.Path, tbEmailOwner.Host, tbEmailID.Name, target.Name,
+					))
+				case tbEmailOwner.Kind == tb.Kind && pathsEqual(isWindowsPlatform, tbEmailOwner.Path, tbPath):
+					addWarn(fmt.Sprintf(
+						"Nested Git attribution: this %s (%s) will inherit user.email %q from %s binding to identity %q; set `--git-email` on %q to override it.",
+						scopeLabel(tb.Kind), tbPath, tbEmailID.GitEmail, tbEmailOwner.Host, tbEmailID.Name, target.Name,
+					))
+				default:
+					addWarn(fmt.Sprintf(
+						"Nested Git attribution: this %s (%s) will inherit user.email %q from ancestor directory binding %s (identity %q); set `--git-email` on %q to override it.",
+						scopeLabel(tb.Kind), tbPath, tbEmailID.GitEmail, tbEmailOwner.Path, tbEmailID.Name, target.Name,
+					))
+				}
 			}
 		}
 
@@ -1024,11 +1288,12 @@ func (s *Store) NestedAttributionWarnings(target Identity, targetBindings []Bind
 			continue
 		}
 
-		// 2. Check cross-host same-scope and strict descendant bindings where
-		// target's GitName or GitEmail actually wins in Git precedence order.
+		// 2. Check cross-host same-scope, strict descendant, and overlapping
+		// repository bindings where target's GitName or GitEmail actually wins
+		// in Git precedence order.
 		for i := range ordered {
 			other := ordered[i]
-			if other.Identity == target.Name && other.Kind == tb.Kind && other.Host == tb.Host && pathsEqual(isWindowsPlatform, other.Path, tbPath) {
+			if other.Identity == target.Name && other.Kind == tb.Kind && other.Host == tb.Host && bindingPathsEqual(tb.Kind, other.Path, tbPath) {
 				continue
 			}
 			otherID, ok := snap.Identities[other.Identity]
@@ -1036,9 +1301,12 @@ func (s *Store) NestedAttributionWarnings(target Identity, targetBindings []Bind
 				continue
 			}
 
-			sameScopeOtherHost := other.Kind == tb.Kind && other.Host != tb.Host && pathsEqual(isWindowsPlatform, other.Path, tbPath)
-			strictDescendant := tb.Kind == ScopeDirectory && pathIsWithin(isWindowsPlatform, other.Path, tbPath) && !pathsEqual(isWindowsPlatform, other.Path, tbPath)
-			if !sameScopeOtherHost && !strictDescendant {
+			sameScopeOtherHost := tb.Kind != ScopeOwner && other.Kind == tb.Kind && other.Host != tb.Host && pathsEqual(isWindowsPlatform, other.Path, tbPath)
+			strictDescendant := tb.Kind == ScopeDirectory && other.Kind != ScopeOwner && pathIsWithin(isWindowsPlatform, other.Path, tbPath) && !pathsEqual(isWindowsPlatform, other.Path, tbPath)
+			ownerCoversRepo := tb.Kind == ScopeOwner && other.Kind == ScopeRepository && slices.ContainsFunc(repoOwnersFor(other.Path, tb.Host), func(o string) bool {
+				return strings.EqualFold(o, tbPath)
+			})
+			if !sameScopeOtherHost && !strictDescendant && !ownerCoversRepo {
 				continue
 			}
 
@@ -1080,7 +1348,7 @@ func (s *Store) NestedAttributionWarnings(target Identity, targetBindings []Bind
 // If host is empty, bindings for all hosts at that scope are removed. Works
 // even when scopePath no longer exists on disk.
 func (s *Store) UnsetBinding(ctx context.Context, kind ScopeKind, scopePath, host string) ([]Binding, error) {
-	if kind != ScopeDirectory && kind != ScopeRepository {
+	if kind != ScopeDirectory && kind != ScopeRepository && kind != ScopeOwner {
 		return nil, fmt.Errorf("unsupported binding scope %q", kind)
 	}
 	var normHost string
@@ -1091,9 +1359,19 @@ func (s *Store) UnsetBinding(ctx context.Context, kind ScopeKind, scopePath, hos
 			return nil, err
 		}
 	}
-	canonPath, err := CanonicalizeFSPath(scopePath)
-	if err != nil {
-		return nil, err
+	var canonPath string
+	if kind == ScopeOwner {
+		var err error
+		canonPath, err = NormalizeOwner(scopePath)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		var err error
+		canonPath, err = CanonicalizeFSPath(scopePath)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	unlock, err := acquireLock(ctx, s.lockPath())
@@ -1109,7 +1387,7 @@ func (s *Store) UnsetBinding(ctx context.Context, kind ScopeKind, scopePath, hos
 	var kept, removed []Binding
 	for _, b := range bindings {
 		matchHost := normHost == "" || b.Host == normHost
-		if b.Kind == kind && matchHost && pathsEqual(isWindowsPlatform, b.Path, canonPath) {
+		if b.Kind == kind && matchHost && bindingPathsEqual(b.Kind, b.Path, canonPath) {
 			removed = append(removed, b)
 			continue
 		}
@@ -1183,6 +1461,10 @@ func (s *Store) deleteIdentity(ctx context.Context, name string, checkExpected b
 	}
 
 	idPath := s.IdentityPath(name)
+	idSnap, err := captureSnapshot(idPath)
+	if err != nil {
+		return Identity{}, nil, err
+	}
 	var rollbackSnaps []fileSnapshot
 	var restoreGlobal func() error
 
@@ -1195,13 +1477,45 @@ func (s *Store) deleteIdentity(ctx context.Context, name string, checkExpected b
 		restoreGlobal = globalRestore
 	}
 
-	if err := os.Remove(idPath); err != nil && !os.IsNotExist(err) {
+	rollbackDelete := func() error {
 		var rbErr error
 		if restoreGlobal != nil {
 			rbErr = errors.Join(rbErr, restoreGlobal())
 		}
 		rbErr = errors.Join(rbErr, restoreSnapshots(rollbackSnaps))
-		return Identity{}, nil, errors.Join(fmt.Errorf("removing identity %q: %w", name, err), rbErr)
+		return rbErr
+	}
+
+	if err := os.Remove(idPath); err != nil && !os.IsNotExist(err) {
+		return Identity{}, nil, errors.Join(fmt.Errorf("removing identity %q: %w", name, err), rollbackDelete())
+	}
+
+	if ok, dirErr := isRealManagedDirChain(s.configDir, identitiesSubdir, attributionSubdir); dirErr != nil {
+		return Identity{}, nil, errors.Join(
+			fmt.Errorf("inspecting attribution directory for identity %q: %w", name, dirErr),
+			restoreSnapshots([]fileSnapshot{idSnap}),
+			rollbackDelete(),
+		)
+	} else if ok {
+		attrPath := s.IdentityAttributionPath(name)
+		info, lstatErr := os.Lstat(attrPath)
+		if lstatErr != nil && !os.IsNotExist(lstatErr) {
+			return Identity{}, nil, errors.Join(
+				fmt.Errorf("inspecting attribution config for identity %q: %w", name, lstatErr),
+				restoreSnapshots([]fileSnapshot{idSnap}),
+				rollbackDelete(),
+			)
+		}
+		if lstatErr == nil && info.Mode()&os.ModeSymlink == 0 {
+			if err := os.Remove(attrPath); err != nil && !os.IsNotExist(err) {
+				return Identity{}, nil, errors.Join(
+					fmt.Errorf("removing attribution config for identity %q: %w", name, err),
+					restoreSnapshots([]fileSnapshot{idSnap}),
+					rollbackDelete(),
+				)
+			}
+			_ = removeDirIfEmpty(filepath.Join(s.configDir, identitiesSubdir, attributionSubdir))
+		}
 	}
 	return current, removed, nil
 }
@@ -1214,14 +1528,14 @@ func bindingsMatch(a, b []Binding) bool {
 		if a[i].Identity != b[i].Identity ||
 			a[i].Host != b[i].Host ||
 			a[i].Kind != b[i].Kind ||
-			!pathsEqual(isWindowsPlatform, a[i].Path, b[i].Path) {
+			!bindingPathsEqual(a[i].Kind, a[i].Path, b[i].Path) {
 			return false
 		}
 	}
 	return true
 }
 
-// commitBindingsLocked writes credentials/<host>.gitconfig and auth.gitconfig,
+// commitBindingsLocked writes per-host credential configs and auth.gitconfig,
 // updates the global Git include, and prunes orphaned credential files only
 // after auth.gitconfig and global config are published.
 func (s *Store) commitBindingsLocked(ctx context.Context, next []Binding, priorSnaps []fileSnapshot) error {
@@ -1238,15 +1552,23 @@ func (s *Store) commitBindingsWithRollbackLocked(ctx context.Context, next []Bin
 	snaps = append(snaps, authSnap)
 
 	activeHosts := map[string]bool{}
+	activeOwnerHosts := map[string]bool{}
+	activeOwnerIdentities := map[string]bool{}
 	for _, b := range next {
-		activeHosts[b.Host] = true
+		if b.Kind == ScopeOwner {
+			activeOwnerHosts[b.Host] = true
+			activeOwnerIdentities[b.Identity] = true
+		} else {
+			activeHosts[b.Host] = true
+		}
 	}
 
 	credDir := filepath.Join(s.configDir, credentialsSubdir)
+	ownerCredDir := filepath.Join(credDir, ownersSubdir)
 	var existingCredFiles []string
-	if entries, err := os.ReadDir(credDir); err == nil {
+	if entries, ok, err := readRealManagedDirChain(s.configDir, credentialsSubdir); err == nil && ok {
 		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), gitconfigSuffix) {
+			if e.IsDir() || e.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(e.Name(), gitconfigSuffix) {
 				continue
 			}
 			p := filepath.Join(credDir, e.Name())
@@ -1258,16 +1580,74 @@ func (s *Store) commitBindingsWithRollbackLocked(ctx context.Context, next []Bin
 			snaps = append(snaps, snap)
 		}
 	}
+	var existingOwnerCredFiles []string
+	if entries, ok, err := readRealManagedDirChain(s.configDir, credentialsSubdir, ownersSubdir); err == nil && ok {
+		for _, e := range entries {
+			if e.IsDir() || e.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(e.Name(), gitconfigSuffix) {
+				continue
+			}
+			p := filepath.Join(ownerCredDir, e.Name())
+			existingOwnerCredFiles = append(existingOwnerCredFiles, e.Name())
+			snap, snapErr := captureSnapshot(p)
+			if snapErr != nil {
+				return nil, nil, errors.Join(snapErr, restoreSnapshots(snaps))
+			}
+			snaps = append(snaps, snap)
+		}
+	}
 
-	// 1. Write required per-host credential files BEFORE publishing auth.gitconfig.
+	// 1. Write required per-host credential files (and ensure attribution-only
+	// files for attributed owner-bound identities) BEFORE publishing auth.gitconfig.
+	if len(activeHosts) > 0 {
+		if err := ensureNoSymlinkChain(s.configDir, credentialsSubdir); err != nil {
+			return nil, nil, errors.Join(err, restoreSnapshots(snaps))
+		}
+	}
 	for host := range activeHosts {
 		credPath := s.CredentialPath(host)
+		if info, err := os.Lstat(credPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return nil, nil, errors.Join(fmt.Errorf("refusing to write credential config: %s is a symbolic link", credPath), restoreSnapshots(snaps))
+		}
 		if _, err := os.Stat(credPath); os.IsNotExist(err) {
 			snaps = append(snaps, fileSnapshot{path: credPath, existed: false})
 		}
 		data := renderCredentialConfig(isWindowsPlatform, host, s.ghPath)
 		if err := writeFileAtomic(credPath, data, 0o600); err != nil {
 			return nil, nil, errors.Join(fmt.Errorf("writing credential config for %s: %w", host, err), restoreSnapshots(snaps))
+		}
+	}
+	if len(activeOwnerHosts) > 0 {
+		if err := ensureNoSymlinkChain(s.configDir, credentialsSubdir, ownersSubdir); err != nil {
+			return nil, nil, errors.Join(err, restoreSnapshots(snaps))
+		}
+	}
+	for host := range activeOwnerHosts {
+		ownerCredPath := s.CredentialOwnerPath(host)
+		if info, err := os.Lstat(ownerCredPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return nil, nil, errors.Join(fmt.Errorf("refusing to write owner credential config: %s is a symbolic link", ownerCredPath), restoreSnapshots(snaps))
+		}
+		if _, err := os.Stat(ownerCredPath); os.IsNotExist(err) {
+			snaps = append(snaps, fileSnapshot{path: ownerCredPath, existed: false})
+		}
+		data := renderOwnerCredentialConfig(isWindowsPlatform, host, s.ghPath)
+		if err := writeFileAtomic(ownerCredPath, data, 0o600); err != nil {
+			return nil, nil, errors.Join(fmt.Errorf("writing owner credential config for %s: %w", host, err), restoreSnapshots(snaps))
+		}
+	}
+	for idName := range activeOwnerIdentities {
+		id, getErr := s.GetIdentity(idName)
+		if getErr != nil || (id.GitName == "" && id.GitEmail == "") {
+			continue
+		}
+		if err := s.checkIdentityPathsNotSymlink(idName); err != nil {
+			return nil, nil, errors.Join(err, restoreSnapshots(snaps))
+		}
+		attrPath := s.IdentityAttributionPath(idName)
+		if _, err := os.Stat(attrPath); os.IsNotExist(err) {
+			snaps = append(snaps, fileSnapshot{path: attrPath, existed: false})
+		}
+		if err := s.syncIdentityAttributionLocked(id); err != nil {
+			return nil, nil, errors.Join(fmt.Errorf("writing attribution config for %q: %w", idName, err), restoreSnapshots(snaps))
 		}
 	}
 
@@ -1281,7 +1661,9 @@ func (s *Store) commitBindingsWithRollbackLocked(ctx context.Context, next []Bin
 			isWindowsPlatform,
 			next,
 			func(host string) string { return s.canonicalManagedPath(s.CredentialPath(host)) },
+			func(host string) string { return s.canonicalManagedPath(s.CredentialOwnerPath(host)) },
 			func(name string) string { return s.canonicalManagedPath(s.IdentityPath(name)) },
+			func(name string) string { return s.canonicalManagedPath(s.IdentityAttributionPath(name)) },
 		)
 		if err := writeFileAtomic(s.AuthConfigPath(), authData, 0o600); err != nil {
 			return nil, nil, errors.Join(fmt.Errorf("writing auth.gitconfig: %w", err), restoreSnapshots(snaps))
@@ -1299,17 +1681,45 @@ func (s *Store) commitBindingsWithRollbackLocked(ctx context.Context, next []Bin
 	}
 
 	// 4. Prune orphaned credential files ONLY AFTER auth.gitconfig and global config are live.
-	for _, fileName := range existingCredFiles {
-		host := strings.TrimSuffix(fileName, gitconfigSuffix)
-		if !activeHosts[host] {
-			if err := os.Remove(filepath.Join(credDir, fileName)); err != nil && !os.IsNotExist(err) {
-				var rbErr error
-				if restoreGlobal != nil {
-					rbErr = errors.Join(rbErr, restoreGlobal())
+	if ok, _ := isRealManagedDirChain(s.configDir, credentialsSubdir); ok {
+		for _, fileName := range existingCredFiles {
+			host := strings.TrimSuffix(fileName, gitconfigSuffix)
+			if !activeHosts[host] {
+				target := filepath.Join(credDir, fileName)
+				if info, lstatErr := os.Lstat(target); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+					continue
 				}
-				rbErr = errors.Join(rbErr, restoreSnapshots(snaps))
-				return nil, nil, errors.Join(fmt.Errorf("removing unused credential config %q: %w", fileName, err), rbErr)
+				if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+					var rbErr error
+					if restoreGlobal != nil {
+						rbErr = errors.Join(rbErr, restoreGlobal())
+					}
+					rbErr = errors.Join(rbErr, restoreSnapshots(snaps))
+					return nil, nil, errors.Join(fmt.Errorf("removing unused credential config %q: %w", fileName, err), rbErr)
+				}
 			}
+		}
+	}
+	if ok, _ := isRealManagedDirChain(s.configDir, credentialsSubdir, ownersSubdir); ok {
+		for _, fileName := range existingOwnerCredFiles {
+			host := strings.TrimSuffix(fileName, gitconfigSuffix)
+			if !activeOwnerHosts[host] {
+				target := filepath.Join(ownerCredDir, fileName)
+				if info, lstatErr := os.Lstat(target); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+					continue
+				}
+				if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+					var rbErr error
+					if restoreGlobal != nil {
+						rbErr = errors.Join(rbErr, restoreGlobal())
+					}
+					rbErr = errors.Join(rbErr, restoreSnapshots(snaps))
+					return nil, nil, errors.Join(fmt.Errorf("removing unused owner credential config %q: %w", fileName, err), rbErr)
+				}
+			}
+		}
+		if len(activeOwnerHosts) == 0 {
+			_ = removeDirIfEmpty(ownerCredDir)
 		}
 	}
 
