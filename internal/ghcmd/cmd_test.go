@@ -12,6 +12,7 @@ import (
 	"github.com/MakeNowJust/heredoc"
 	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/internal/agents"
+	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/cli/cli/v2/internal/config"
 	"github.com/cli/cli/v2/internal/gh"
 	ghmock "github.com/cli/cli/v2/internal/gh/mock"
@@ -716,10 +717,27 @@ func Test_printAuthWarnings(t *testing.T) {
 		warnings:   []string{"first line\nsecond line", "another warning"},
 	}
 
-	var out bytes.Buffer
-	printAuthWarnings(&out, ios.ColorScheme(), authCfg)
+	// Build a real AccountResolver that records a warning, plus test a typed-nil *authresolve.Resolver.
+	cfg, _ := config.NewIsolatedTestConfig(t, "")
+	t.Setenv("GH_TOKEN", "env-token")
+	resolver := authresolve.New(func() (gh.Config, error) { return cfg, nil })
+	resolver.SetSelection(authresolve.Selection{Account: "bob", Source: authresolve.SourceFlag})
+	_, err := resolver.ResolveReadOnly(t.Context(), authresolve.Target{Host: "github.com"})
+	require.NoError(t, err)
 
-	assert.Equal(t, "! first line\n  second line\n! another warning\n", out.String())
+	dupProvider := warningsAuthConfig{
+		AuthConfig: config.NewMockConfig().Authentication(),
+		warnings:   []string{"another warning"},
+	}
+	var nilResolver *authresolve.Resolver
+
+	var out bytes.Buffer
+	printAuthWarnings(&out, ios.ColorScheme(), authCfg, dupProvider, resolver, nilResolver, nil)
+
+	assert.Equal(t,
+		"! first line\n  second line\n! another warning\n! ignoring --account \"bob\" for github.com because GH_TOKEN is set\n",
+		out.String(),
+	)
 }
 
 func Test_telemetryCommandPath(t *testing.T) {

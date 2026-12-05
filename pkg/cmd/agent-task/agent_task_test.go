@@ -3,6 +3,7 @@ package agent
 import (
 	"testing"
 
+	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/cli/cli/v2/internal/config"
 	"github.com/cli/cli/v2/internal/gh"
 	ghmock "github.com/cli/cli/v2/internal/gh/mock"
@@ -123,6 +124,20 @@ func TestNewCmdAgentTask(t *testing.T) {
 			tokenSource: "",
 			wantErr:     true,
 		},
+		{
+			name: "selected oauth account via AccountResolver is accepted",
+			customConfig: func() (gh.Config, error) {
+				cfg, _ := config.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "classic-active", "ghp_CLASSIC", "", false)
+				require.NoError(t, err)
+				_, err = cfg.Authentication().Login("github.com", "oauth-user", "gho_OAUTH_SELECTED", "", false)
+				require.NoError(t, err)
+				require.NoError(t, cfg.Authentication().SwitchUser("github.com", "classic-active"))
+				return cfg, nil
+			},
+			wantErr:    false,
+			wantStdout: "",
+		},
 	}
 
 	for _, tt := range tests {
@@ -134,6 +149,14 @@ func TestNewCmdAgentTask(t *testing.T) {
 				f.Config = tt.customConfig
 			} else {
 				f.Config = func() (gh.Config, error) { return setupMockOAuthConfig(t, tt.tokenSource), nil }
+			}
+			if tt.name == "selected oauth account via AccountResolver is accepted" {
+				cfg, err := f.Config()
+				require.NoError(t, err)
+				f.Config = func() (gh.Config, error) { return cfg, nil }
+				r := authresolve.New(f.Config)
+				r.SetSelection(authresolve.Selection{Account: "oauth-user", Source: authresolve.SourceFlag})
+				f.AccountResolver = r
 			}
 
 			cmd := NewCmdAgentTask(f)
