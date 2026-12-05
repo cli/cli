@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/cli/cli/v2/internal/ghinstance"
 	ghauth "github.com/cli/go-gh/v2/pkg/auth"
@@ -31,8 +32,10 @@ const (
 	ScopeRepository ScopeKind = "repository"
 )
 
-// Identity represents a reusable Core HTTPS identity backed by
+// Identity represents a reusable GitHub account identity backed by
 // identities/<name>.gitconfig under the `gh` configuration directory.
+// Name, Host, and Account are immutable after creation; optional Git commit
+// attribution fields (GitName, GitEmail) can be updated in place.
 type Identity struct {
 	// Name is the identity identifier, matched case-insensitively on disk.
 	Name string `json:"name"`
@@ -40,6 +43,10 @@ type Identity struct {
 	Host string `json:"host"`
 	// Account is the GitHub login stored under the identity.
 	Account string `json:"account"`
+	// GitName is an optional per-identity Git commit author name (user.name).
+	GitName string `json:"gitName,omitempty"`
+	// GitEmail is an optional per-identity Git commit author email (user.email).
+	GitEmail string `json:"gitEmail,omitempty"`
 }
 
 // Binding associates a saved Identity with a canonical scope path for a
@@ -83,7 +90,10 @@ var (
 	ErrUnsupportedGitVersion = errors.New("Git 2.26 or newer is required")
 )
 
-const maxIdentityNameLen = 128
+const (
+	maxIdentityNameLen   = 128
+	maxGitAttributionLen = 512
+)
 
 var (
 	identityNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._@+-]*$`)
@@ -149,6 +159,40 @@ func ValidateAccount(account string) error {
 		return fmt.Errorf("account login %q contains invalid characters", account)
 	}
 	return nil
+}
+
+// NormalizeGitName validates and trims an optional Git user.name value.
+// Values must be valid UTF-8, contain no ASCII control characters (0x00-0x1f
+// or 0x7f, including tabs and newlines), and be non-empty after trimming.
+func NormalizeGitName(value string) (string, error) {
+	return normalizeGitAttributionValue("git name", value)
+}
+
+// NormalizeGitEmail validates and trims an optional Git user.email value.
+// Values must be valid UTF-8, contain no ASCII control characters (0x00-0x1f
+// or 0x7f, including tabs and newlines), and be non-empty after trimming.
+func NormalizeGitEmail(value string) (string, error) {
+	return normalizeGitAttributionValue("git email", value)
+}
+
+func normalizeGitAttributionValue(label, value string) (string, error) {
+	if !utf8.ValidString(value) {
+		return "", fmt.Errorf("%s must be valid UTF-8", label)
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c < 0x20 || c == 0x7f {
+			return "", fmt.Errorf("%s cannot contain control characters", label)
+		}
+	}
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return "", fmt.Errorf("%s cannot be empty", label)
+	}
+	if len(trimmed) > maxGitAttributionLen {
+		return "", fmt.Errorf("%s must be at most %d bytes", label, maxGitAttributionLen)
+	}
+	return trimmed, nil
 }
 
 // GistCredentialHost returns the separate gist hostname for host (such as
