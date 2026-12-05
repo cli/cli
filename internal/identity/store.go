@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -223,6 +224,65 @@ func (s *Store) LoadSnapshot(ctx context.Context) (StoreSnapshot, error) {
 		snap.Identities[b.Identity] = id
 	}
 	return snap, nil
+}
+
+// LoadSnapshotReadOnly reads auth.gitconfig and all referenced identities
+// without creating or opening identities.lock for writing, so read-only
+// resolution works on clean or read-only config directories. Because
+// auth.gitconfig and identities/*.gitconfig are published via atomic rename, it
+// re-reads auth.gitconfig after loading referenced identities and retries
+// briefly if auth.gitconfig changed concurrently.
+func (s *Store) LoadSnapshotReadOnly() (StoreSnapshot, error) {
+	const maxAttempts = 3
+	authPath := s.AuthConfigPath()
+	for range maxAttempts {
+		before, err := os.ReadFile(authPath)
+		if os.IsNotExist(err) {
+			return StoreSnapshot{}, nil
+		}
+		if err != nil {
+			return StoreSnapshot{}, fmt.Errorf("reading %s: %w", authConfigFile, err)
+		}
+
+		bindings, err := parseAuthConfigBindings(isWindowsPlatform, before)
+		if err != nil {
+			return StoreSnapshot{}, fmt.Errorf("parsing %s: %w", authConfigFile, err)
+		}
+		snap := StoreSnapshot{
+			Bindings:     bindings,
+			Identities:   make(map[string]Identity, len(bindings)),
+			IdentityErrs: map[string]error{},
+		}
+		for _, b := range bindings {
+			if _, loaded := snap.Identities[b.Identity]; loaded {
+				continue
+			}
+			if _, failed := snap.IdentityErrs[b.Identity]; failed {
+				continue
+			}
+			id, idErr := s.GetIdentity(b.Identity)
+			if idErr != nil {
+				snap.IdentityErrs[b.Identity] = idErr
+				continue
+			}
+			snap.Identities[b.Identity] = id
+		}
+
+		after, err := os.ReadFile(authPath)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return StoreSnapshot{}, fmt.Errorf("re-reading %s: %w", authConfigFile, err)
+		}
+		if bytes.Equal(before, after) {
+			if len(snap.Bindings) == 0 {
+				return StoreSnapshot{}, nil
+			}
+			return snap, nil
+		}
+	}
+	return StoreSnapshot{}, fmt.Errorf("reading %s: concurrent update did not stabilize", authConfigFile)
 }
 
 // ListIdentities returns all saved identities sorted by name.
@@ -667,7 +727,22 @@ func (s *Store) updateGlobalInclude(ctx context.Context, authPath string, presen
 		return nil, nil
 	}
 
-	var snaps []fileSnapshot
+	type globalUndoOp struct {
+		filePath      string
+		removeValues  []string
+		appendInclude bool
+	}
+	var undoOps []globalUndoOp
+	runUndo := func() error {
+		var errs []error
+		for _, op := range slices.Backward(undoOps) {
+
+			if err := s.rewriteGlobalConfigFileLocked(ctx, op.filePath, op.removeValues, authPath, op.appendInclude); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		return errors.Join(errs...)
+	}
 
 	// 1. Remove stale authPath includes from any OTHER global config file
 	// (for example $XDG_CONFIG_HOME/git/config when writing to ~/.gitconfig).
@@ -679,105 +754,136 @@ func (s *Store) updateGlobalInclude(ctx context.Context, authPath string, presen
 	}
 	sort.Strings(otherOrigins)
 	for _, origin := range otherOrigins {
-		snap, err := s.rewriteGlobalConfigFileAtomic(ctx, filepath.FromSlash(origin), state.matchedByOrigin[origin], authPath, false)
-		if err != nil {
-			return nil, errors.Join(err, restoreSnapshots(snaps))
+		originPath := filepath.FromSlash(origin)
+		if err := s.rewriteGlobalConfigFileLocked(ctx, originPath, state.matchedByOrigin[origin], authPath, false); err != nil {
+			return nil, errors.Join(err, runUndo())
 		}
-		snaps = append(snaps, snap)
+		undoOps = append(undoOps, globalUndoOp{
+			filePath:      originPath,
+			appendInclude: true,
+		})
 	}
 
 	// 2. Update the target global config file when present is true or it had matches.
 	targetMatches := state.matchesForOrigin(canonTarget)
 	if present || len(targetMatches) > 0 {
-		snap, err := s.rewriteGlobalConfigFileAtomic(ctx, targetPath, targetMatches, authPath, present)
-		if err != nil {
-			return nil, errors.Join(err, restoreSnapshots(snaps))
+		if err := s.rewriteGlobalConfigFileLocked(ctx, targetPath, targetMatches, authPath, present); err != nil {
+			return nil, errors.Join(err, runUndo())
 		}
-		snaps = append(snaps, snap)
+		if present {
+			undoOps = append(undoOps, globalUndoOp{
+				filePath:      targetPath,
+				removeValues:  []string{authPath},
+				appendInclude: len(targetMatches) > 0,
+			})
+		} else {
+			undoOps = append(undoOps, globalUndoOp{
+				filePath:      targetPath,
+				appendInclude: true,
+			})
+		}
 	}
 
-	return func() error {
-		return restoreSnapshots(snaps)
-	}, nil
+	return runUndo, nil
 }
 
-func (s *Store) rewriteGlobalConfigFileAtomic(ctx context.Context, filePath string, removeRawValues []string, authPath string, appendInclude bool) (fileSnapshot, error) {
+// rewriteGlobalConfigFileLocked updates a Git config file using Git's standard
+// `<target>.lock` exclusive lockfile protocol (`O_CREATE|O_EXCL`). It holds
+// `<target>.lock` from before reading the target file through writing and
+// atomically renaming `<target>.lock` over `<target>`, preserving symlinks and
+// preventing lost updates from concurrent `git config` processes.
+func (s *Store) rewriteGlobalConfigFileLocked(ctx context.Context, filePath string, removeRawValues []string, authPath string, appendInclude bool) error {
 	// Follow symlinks so dotfiles symlinks (~/.gitconfig -> ~/dotfiles/.gitconfig) stay intact.
 	writeTarget := filePath
 	if resolved, err := filepath.EvalSymlinks(filePath); err == nil {
 		writeTarget = resolved
 	}
 
-	snap, err := captureSnapshot(writeTarget)
-	if err != nil {
-		return fileSnapshot{}, err
-	}
-
-	perm := snap.perm
-	if !snap.existed || perm == 0 {
-		perm = 0o644
-	}
 	parentDir := filepath.Dir(writeTarget)
 	if err := os.MkdirAll(parentDir, 0o700); err != nil {
-		return fileSnapshot{}, err
+		return err
 	}
 	if resolvedDir, err := filepath.EvalSymlinks(parentDir); err == nil {
 		writeTarget = filepath.Join(resolvedDir, filepath.Base(writeTarget))
 		parentDir = resolvedDir
 	}
 
-	tmp, err := os.CreateTemp(parentDir, ".atomic-*")
-	if err != nil {
-		return fileSnapshot{}, err
+	perm := os.FileMode(0o644)
+	if info, err := os.Stat(writeTarget); err == nil && info.Mode().Perm() != 0 {
+		perm = info.Mode().Perm()
 	}
-	tmpPath := tmp.Name()
-	cleanup := true
+
+	lockPath := writeTarget + ".lock"
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, perm)
+	if err != nil {
+		if os.IsExist(err) {
+			return fmt.Errorf("unable to lock %s: %s already exists", writeTarget, lockPath)
+		}
+		return err
+	}
+	lockOpen := true
+	cleanupLock := true
 	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
+		if lockOpen {
+			_ = lockFile.Close()
+		}
+		if cleanupLock {
+			_ = os.Remove(lockPath)
 		}
 	}()
 
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return fileSnapshot{}, err
-	}
-	if len(snap.data) > 0 {
-		if _, err := tmp.Write(snap.data); err != nil {
-			_ = tmp.Close()
-			return fileSnapshot{}, err
-		}
-	}
-	if err := tmp.Close(); err != nil {
-		return fileSnapshot{}, err
+	// Read current target bytes AFTER acquiring `<writeTarget>.lock` so no
+	// concurrent edit between inspect and lock can be lost.
+	data, err := os.ReadFile(writeTarget)
+	if err != nil && !os.IsNotExist(err) {
+		return err
 	}
 
-	// Use Git's own config editor on the temp copy so single-line `[include] path = ...`,
-	// multiline continuations, and inline comments are edited accurately without data loss.
-	seenRaw := map[string]bool{}
-	for _, rawVal := range removeRawValues {
-		if seenRaw[rawVal] {
-			continue
-		}
-		seenRaw[rawVal] = true
-		pattern := "^" + regexp.QuoteMeta(rawVal) + "$"
-		unsetCmd, err := s.gitClient.Command(ctx, "config", "--file", tmpPath, "--unset-all", "include.path", pattern)
+	if len(removeRawValues) > 0 && len(data) > 0 {
+		scratch, err := os.CreateTemp(parentDir, ".gh-edit-*")
 		if err != nil {
-			return fileSnapshot{}, err
+			return err
 		}
-		setGitEnglishLocale(unsetCmd)
-		if _, err := unsetCmd.Output(); err != nil {
-			var gitErr *git.GitError
-			if !errors.As(err, &gitErr) || gitErr.ExitCode != 5 {
-				return fileSnapshot{}, err
+		scratchPath := scratch.Name()
+		defer func() {
+			_ = os.Remove(scratchPath)
+		}()
+		if _, err := scratch.Write(data); err != nil {
+			_ = scratch.Close()
+			return err
+		}
+		if err := scratch.Close(); err != nil {
+			return err
+		}
+
+		// Use Git's own config editor on the private scratch copy so single-line
+		// `[include] path = ...`, multiline continuations, and inline comments
+		// are edited accurately while we continue holding `<writeTarget>.lock`.
+		seenRaw := map[string]bool{}
+		for _, rawVal := range removeRawValues {
+			if seenRaw[rawVal] {
+				continue
+			}
+			seenRaw[rawVal] = true
+			pattern := "^" + regexp.QuoteMeta(rawVal) + "$"
+			unsetCmd, err := s.gitClient.Command(ctx, "config", "--file", scratchPath, "--unset-all", "include.path", pattern)
+			if err != nil {
+				return err
+			}
+			setGitEnglishLocale(unsetCmd)
+			if _, err := unsetCmd.Output(); err != nil {
+				var gitErr *git.GitError
+				if !errors.As(err, &gitErr) || gitErr.ExitCode != 5 {
+					return err
+				}
 			}
 		}
+		data, err = os.ReadFile(scratchPath)
+		if err != nil {
+			return err
+		}
 	}
 
-	data, err := os.ReadFile(tmpPath)
-	if err != nil {
-		return fileSnapshot{}, err
-	}
 	data = pruneEmptyTrailingIncludeHeader(data)
 	if appendInclude {
 		lineEnding := "\n"
@@ -799,26 +905,21 @@ func (s *Store) rewriteGlobalConfigFileAtomic(ctx context.Context, filePath stri
 		data = buf.Bytes()
 	}
 
-	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_TRUNC, perm)
-	if err != nil {
-		return fileSnapshot{}, err
+	if _, err := lockFile.Write(data); err != nil {
+		return err
 	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		return fileSnapshot{}, err
+	if err := lockFile.Sync(); err != nil {
+		return err
 	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return fileSnapshot{}, err
+	lockOpen = false
+	if err := lockFile.Close(); err != nil {
+		return err
 	}
-	if err := f.Close(); err != nil {
-		return fileSnapshot{}, err
+	if err := renameAtomic(lockPath, writeTarget); err != nil {
+		return err
 	}
-	if err := renameAtomic(tmpPath, writeTarget); err != nil {
-		return fileSnapshot{}, err
-	}
-	cleanup = false
-	return snap, nil
+	cleanupLock = false
+	return nil
 }
 
 // pruneEmptyTrailingIncludeHeader removes an empty `[include]` header left

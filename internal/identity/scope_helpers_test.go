@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/cli/cli/v2/git"
@@ -330,7 +331,7 @@ func TestRepoScopeValidationAndSSHRemoteDetection(t *testing.T) {
 	// SSH remote detection.
 	runGit(t, gitPath, repoDir, "remote", "add", "origin", "https://github.com/octo/repo.git")
 	runGit(t, gitPath, repoDir, "remote", "add", "other", "git@gitlab.com:octo/repo.git")
-	sshRemotes, err := DetectSSHRemotes(ctx, gc, repoDir, "github.com")
+	sshRemotes, err := DetectSSHRemotesWithTranslator(ctx, gc, repoDir, "github.com", mapSSHTranslator{})
 	require.NoError(t, err)
 	assert.Empty(t, sshRemotes, "HTTPS github.com and SSH gitlab.com must not trigger github.com SSH refusal")
 
@@ -535,4 +536,61 @@ func TestInspectCredentialHelpers(t *testing.T) {
 	assert.Equal(t, credMatchNone, classifyCredentialURLPattern("https://github.com:8443", "github.com"))
 	assert.Equal(t, credMatchHost, classifyCredentialURLPattern("https://github.com:443", "github.com"))
 	assert.Equal(t, credMatchHost, classifyCredentialURLPattern("https://github.com:0443", "github.com"))
+
+	// 12. A path-specific empty `helper =` reset does not clear host-wide non-gh helpers.
+	runGit(t, gitPath, repoDir, "config", "--local", "--unset-all", "credential.https://github.com.username")
+	require.NoError(t, os.WriteFile(globalGitCfg, []byte(
+		"[credential]\n\thelper = store\n"+
+			"[credential \"https://ghe.internal/org/special\"]\n\thelper =\n",
+	), 0o600))
+	report, err = InspectCredentialHelpers(ctx, store, gc, InspectOptions{
+		Host:      "ghe.internal",
+		Account:   "alice",
+		ScopeDirs: []string{repoDir},
+	})
+	require.NoError(t, err)
+	assert.Empty(t, report.Blocking)
+	require.Len(t, report.Overridable, 1)
+	assert.Equal(t, "store", report.Overridable[0].Value)
+
+	// 13. A compatible path-scoped `!gh auth git-credential` helper in local scope is not flagged as Blocking.
+	require.NoError(t, os.WriteFile(globalGitCfg, nil, 0o600))
+	runGit(t, gitPath, repoDir, "config", "--local", "credential.https://github.com/org/repo.helper", "!'/usr/local/bin/gh' auth git-credential")
+	report, err = InspectCredentialHelpers(ctx, store, gc, InspectOptions{
+		Host:      "github.com",
+		Account:   "alice",
+		ScopeDirs: []string{repoDir},
+	})
+	require.NoError(t, err)
+	assert.True(t, report.Clean())
+}
+
+func TestScopeProviderReadOnlyConfigDirWithLeftoverLock(t *testing.T) {
+	store, tmp, _ := newIsolatedTestStore(t)
+	ctx := context.Background()
+
+	// Creating an identity leaves identities.lock on disk without auth.gitconfig.
+	_, err := store.CreateIdentity(ctx, Identity{Name: "work", Host: "github.com", Account: "bob"})
+	require.NoError(t, err)
+	_, err = os.Stat(store.lockPath())
+	require.NoError(t, err)
+	_, err = os.Stat(store.AuthConfigPath())
+	require.True(t, os.IsNotExist(err))
+
+	cfgDir := filepath.Dir(store.AuthConfigPath())
+	if runtime.GOOS != "windows" {
+		require.NoError(t, os.Chmod(store.lockPath(), 0o400))
+		require.NoError(t, os.Chmod(cfgDir, 0o500))
+		t.Cleanup(func() {
+			_ = os.Chmod(cfgDir, 0o700)
+			_ = os.Chmod(store.lockPath(), 0o600)
+		})
+	}
+
+	badGC := &git.Client{GitPath: filepath.Join(tmp, "no-such-git")}
+	sp := NewScopeProvider(store, badGC, func() (string, error) { return tmp, nil })
+	match, ok, err := sp.ResolveScope(ctx, "github.com")
+	require.NoError(t, err)
+	assert.False(t, ok)
+	assert.Equal(t, authresolve.ScopeMatch{}, match)
 }

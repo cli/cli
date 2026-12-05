@@ -137,9 +137,9 @@ func (p *ScopeProvider) ResolveScope(ctx context.Context, host string) (authreso
 	}, true, nil
 }
 
-func (p *ScopeProvider) loadSnapshot(ctx context.Context) (StoreSnapshot, error) {
+func (p *ScopeProvider) loadSnapshot(_ context.Context) (StoreSnapshot, error) {
 	p.snapshotOnce.Do(func() {
-		p.snapshot, p.snapshotErr = p.store.LoadSnapshot(ctx)
+		p.snapshot, p.snapshotErr = p.store.LoadSnapshotReadOnly()
 	})
 	return p.snapshot, p.snapshotErr
 }

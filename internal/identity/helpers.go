@@ -340,9 +340,11 @@ func classifyCredentialEntriesForHost(isWindows bool, store *Store, host, accoun
 
 	sawManagedAuth := false
 
-	// Global/system helpers BEFORE auth.gitconfig (wildcard, host, or path-scoped)
-	// are neutralized inside bound scopes by credentials/<host>.gitconfig's `helper =`.
+	// Global/system helpers BEFORE auth.gitconfig are tracked separately by
+	// wildcard/host vs path-scoped URL context so a path-specific empty
+	// `helper =` reset never clears host-wide helpers for the rest of the host.
 	var preManagedGlobalHelpers []gitConfigListEntry
+	preManagedPathHelpers := map[string][]gitConfigListEntry{}
 
 	// Global/system helpers and usernames AFTER auth.gitconfig outrank gh's include.
 	var postManagedGlobalHelpers []gitConfigListEntry
@@ -383,13 +385,13 @@ func classifyCredentialEntriesForHost(isWindows bool, store *Store, host, accoun
 					pathUsernames[e.key] = e
 				}
 			} else if m.attr == "helper" {
-				// Pre-include global/system path-scoped helpers are cleared by
-				// gh's trailing auth.gitconfig `helper =` inside bound scopes,
-				// so non-gh entries are classified as overridable.
+				// Pre-include global/system path-scoped helpers are tracked
+				// independently from host-wide helpers so a path-specific
+				// empty reset only clears that path context.
 				if strings.TrimSpace(e.value) == "" {
-					preManagedGlobalHelpers = nil
+					preManagedPathHelpers[e.key] = nil
 				} else {
-					preManagedGlobalHelpers = append(preManagedGlobalHelpers, e)
+					preManagedPathHelpers[e.key] = append(preManagedPathHelpers[e.key], e)
 				}
 			}
 			continue
@@ -429,6 +431,7 @@ func classifyCredentialEntriesForHost(isWindows bool, store *Store, host, accoun
 		if m.attr == "helper" {
 			if strings.TrimSpace(e.value) == "" {
 				preManagedGlobalHelpers = nil
+				clear(preManagedPathHelpers)
 			} else {
 				preManagedGlobalHelpers = append(preManagedGlobalHelpers, e)
 			}
@@ -463,6 +466,9 @@ func classifyCredentialEntriesForHost(isWindows bool, store *Store, host, accoun
 			continue
 		}
 		for _, e := range pathHelpers[k] {
+			if isGHHelperValue(isWindows, e.value) {
+				continue
+			}
 			report.Blocking = append(report.Blocking, HelperConflict{
 				Scope:  e.scope,
 				Origin: e.origin,
@@ -599,6 +605,24 @@ func classifyCredentialEntriesForHost(isWindows bool, store *Store, host, accoun
 			Key:    e.key,
 			Value:  e.value,
 		})
+	}
+	prePathKeys := make([]string, 0, len(preManagedPathHelpers))
+	for k := range preManagedPathHelpers {
+		prePathKeys = append(prePathKeys, k)
+	}
+	slices.Sort(prePathKeys)
+	for _, k := range prePathKeys {
+		for _, e := range preManagedPathHelpers[k] {
+			if isGHHelperValue(isWindows, e.value) {
+				continue
+			}
+			report.Overridable = append(report.Overridable, HelperEntry{
+				Scope:  e.scope,
+				Origin: e.origin,
+				Key:    e.key,
+				Value:  e.value,
+			})
+		}
 	}
 
 	return report

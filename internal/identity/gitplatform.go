@@ -326,7 +326,10 @@ func resolveSymlinksPhysical(p string) (string, error) {
 	rest := strings.TrimPrefix(p, vol)
 	sep := string(filepath.Separator)
 	rawParts := strings.FieldsFunc(rest, func(r rune) bool {
-		return r == '/' || r == '\\'
+		if isWindowsPlatform {
+			return r == '/' || r == '\\'
+		}
+		return r == '/'
 	})
 
 	cur := vol + sep

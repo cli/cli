@@ -244,6 +244,12 @@ func TestCanonicalizeFSPathPhysicalAndCase(t *testing.T) {
 	_, err = CanonicalizeScopePath(bracketDir)
 	require.ErrorContains(t, err, "unsupported by Git includeIf")
 
+	// Missing Unix paths preserve literal backslashes rather than splitting them.
+	missingBackslash := filepath.Join(tmp, `work\team`, "newconfig")
+	gotMissing, err := CanonicalizeFSPath(missingBackslash)
+	require.NoError(t, err)
+	assert.Contains(t, gotMissing, `/work\team/newconfig`)
+
 	// On macOS, on-disk casing is resolved so "work" matches on-disk "Work".
 	if runtime.GOOS == "darwin" {
 		mixedDir := filepath.Join(tmp, "WorkCase")
@@ -426,6 +432,31 @@ func TestStoreGlobalIncludeOrderAndSymlinkPreservation(t *testing.T) {
 	idxLater := indexOf(t, string(relocated), filepath.ToSlash(laterInclude))
 	idxRelocAuth := indexOf(t, string(relocated), authCanon)
 	assert.Greater(t, idxRelocAuth, idxLater, "auth.gitconfig must relocate after a trailing [include]")
+
+	// A pre-existing `<target>.lock` blocks global config updates cleanly without
+	// overwriting concurrent content in the target config file.
+	lockPath := dotfilesCfg + ".lock"
+	require.NoError(t, os.WriteFile(lockPath, []byte("concurrent git lock"), 0o600))
+	t.Cleanup(func() { _ = os.Remove(lockPath) })
+
+	// Force a global config edit by placing a trailing [credential] entry after auth.gitconfig.
+	withTrailingCred := string(relocated) + "\n[credential]\n\thelper = concurrent-edit\n"
+	require.NoError(t, os.WriteFile(dotfilesCfg, []byte(withTrailingCred), 0o600))
+
+	workDir4 := filepath.Join(tmp, "work4")
+	require.NoError(t, os.MkdirAll(workDir4, 0o755))
+	err = store.SetBinding(ctx, Binding{Identity: "work", Host: "github.com", Kind: ScopeDirectory, Path: workDir4})
+	require.ErrorContains(t, err, ".lock already exists")
+
+	// Concurrent edits in dotfilesCfg remain untouched and store binding rolled back.
+	afterLockedErr, err := os.ReadFile(dotfilesCfg)
+	require.NoError(t, err)
+	assert.Equal(t, withTrailingCred, string(afterLockedErr))
+	bindings, err := store.ListBindings()
+	require.NoError(t, err)
+	for _, b := range bindings {
+		assert.NotEqual(t, filepath.Base(b.Path), "work4", "binding must roll back when global config lock is held")
+	}
 }
 
 func TestStoreRollbackOnGlobalGitConfigFailure(t *testing.T) {
