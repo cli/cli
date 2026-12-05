@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/cli/cli/v2/internal/ci"
 	"github.com/cli/cli/v2/internal/gh"
 	"github.com/cli/cli/v2/internal/ghinstance"
 	ghauth "github.com/cli/go-gh/v2/pkg/auth"
@@ -137,18 +138,7 @@ func EndpointURL(host, serverURLOverride string) (string, error) {
 // IsCI reports whether the environment indicates a CI/CD execution context
 // where remote feature flag lookups should be skipped.
 func IsCI(lookupEnv func(string) (string, bool)) bool {
-	if lookupEnv == nil {
-		lookupEnv = os.LookupEnv
-	}
-	for _, key := range []string{"CI", "BUILD_NUMBER", "RUN_ID"} {
-		if v, ok := lookupEnv(key); ok && v != "" {
-			return true
-		}
-	}
-	if v, ok := lookupEnv("GITHUB_ACTIONS"); ok && v == "true" {
-		return true
-	}
-	return false
+	return ci.IsCIWithEnv(lookupEnv) || ci.IsGitHubActionsWithEnv(lookupEnv)
 }
 
 // HasActiveEnvToken reports whether an environment variable supplies a token
@@ -168,9 +158,14 @@ func HasActiveEnvToken(lookupEnv func(string) (string, bool)) bool {
 // ResolvedAccounts describes eligible accounts discovered solely from in-memory
 // configuration and environment variables, without touching the OS keyring.
 type ResolvedAccounts struct {
-	ActiveHost    string
-	ActiveAccount *AccountKey
-	AnyAccounts   []AccountKey
+	ActiveHost string
+	// ActiveConfigHost is the exact hostname key used for host-scoped `gh`
+	// config lookups (for example, api.acme.ghe.com when hosts.yml is keyed
+	// under that hostname), avoiding bypass of host-level overrides when
+	// ActiveHost is normalized.
+	ActiveConfigHost string
+	ActiveAccount    *AccountKey
+	AnyAccounts      []AccountKey
 	// RawHosts maps each normalized AccountKey back to the exact hostname key
 	// stored in hosts.yml so background credential lookup matches non-normalized
 	// host entries as well as canonical ones.
@@ -198,14 +193,16 @@ func ResolveAccounts(cfg gh.Config, lookupEnv func(string) (string, bool)) Resol
 
 	authCfg := cfg.Authentication()
 	rawDefaultHost, _ := authCfg.DefaultHost()
-	activeHost := strings.ToLower(strings.TrimSpace(rawDefaultHost))
+	trimmedDefaultHost := strings.TrimSpace(rawDefaultHost)
+	activeHost := strings.ToLower(trimmedDefaultHost)
 	if normalizedDefault, ok := normalizeSupportedHost(rawDefaultHost); ok {
 		activeHost = normalizedDefault
 	}
 
 	result := ResolvedAccounts{
-		ActiveHost: activeHost,
-		RawHosts:   make(map[AccountKey]string),
+		ActiveHost:       activeHost,
+		ActiveConfigHost: trimmedDefaultHost,
+		RawHosts:         make(map[AccountKey]string),
 	}
 
 	seen := make(map[AccountKey]struct{})
@@ -227,17 +224,20 @@ func ResolveAccounts(cfg gh.Config, lookupEnv func(string) (string, bool)) Resol
 
 	if !HasActiveEnvToken(lookupEnv) {
 		if normalizedActive, ok := normalizeSupportedHost(rawDefaultHost); ok {
-			resolvedRawHost := normalizedActive
-			user, err := authCfg.ActiveUser(normalizedActive)
-			if (err != nil || strings.TrimSpace(user) == "") && rawDefaultHost != normalizedActive {
-				user, err = authCfg.ActiveUser(rawDefaultHost)
+			// Check the exact raw default host key first so non-normalized hosts.yml
+			// entries (such as api.acme.ghe.com) preserve their exact config key.
+			resolvedRawHost := trimmedDefaultHost
+			user, err := authCfg.ActiveUser(trimmedDefaultHost)
+			if (err != nil || strings.TrimSpace(user) == "") && trimmedDefaultHost != normalizedActive {
+				user, err = authCfg.ActiveUser(normalizedActive)
 				if err == nil && strings.TrimSpace(user) != "" {
-					resolvedRawHost = rawDefaultHost
+					resolvedRawHost = normalizedActive
 				}
 			}
 			if err == nil && strings.TrimSpace(user) != "" {
 				acct := AccountKey{Host: normalizedActive, User: strings.TrimSpace(user)}
 				result.ActiveAccount = &acct
+				result.ActiveConfigHost = resolvedRawHost
 				addAccount(acct.Host, resolvedRawHost, acct.User)
 			}
 		}

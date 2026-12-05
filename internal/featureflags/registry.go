@@ -134,6 +134,10 @@ type EvalInputs struct {
 	Config gh.Config
 	// ActiveHost is the normalized default host for ScopeActiveAccount config lookups.
 	ActiveHost string
+	// ActiveConfigHost is the exact raw hostname key in hosts.yml (for example,
+	// api.acme.ghe.com). When set, config lookups check ActiveConfigHost before
+	// falling back to ActiveHost.
+	ActiveConfigHost string
 	// ActiveAccount is the eligible active account for ScopeActiveAccount remote lookups.
 	ActiveAccount *AccountKey
 	// AnyAccounts lists all eligible logged-in accounts for ScopeAnyAccount remote lookups.
@@ -182,12 +186,19 @@ func (r *Registry) Evaluate(inputs EvalInputs) (Snapshot, EvalReport) {
 		}
 
 		if def.ConfigKey != "" && inputs.Config != nil {
-			cfgHost := inputs.ActiveHost
+			cfgHost := inputs.ActiveConfigHost
+			if cfgHost == "" {
+				cfgHost = inputs.ActiveHost
+			}
 			if def.Scope == ScopeAnyAccount {
 				cfgHost = ""
 			}
-			if entry, ok := inputs.Config.GetOrDefault(cfgHost, def.ConfigKey).Value(); ok &&
-				entry.Source == gh.ConfigUserProvided && strings.TrimSpace(entry.Value) != "" {
+			entry, ok := inputs.Config.GetOrDefault(cfgHost, def.ConfigKey).Value()
+			if (!ok || entry.Source != gh.ConfigUserProvided || strings.TrimSpace(entry.Value) == "") &&
+				def.Scope == ScopeActiveAccount && inputs.ActiveHost != "" && cfgHost != inputs.ActiveHost {
+				entry, ok = inputs.Config.GetOrDefault(inputs.ActiveHost, def.ConfigKey).Value()
+			}
+			if ok && entry.Source == gh.ConfigUserProvided && strings.TrimSpace(entry.Value) != "" {
 				if val, valid := parseBoolOverride(entry.Value); valid {
 					values[def.Name] = val
 					continue

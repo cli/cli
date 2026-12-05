@@ -18,6 +18,7 @@ import (
 	"github.com/cli/cli/v2/internal/config"
 	"github.com/cli/cli/v2/internal/flock"
 	"github.com/cli/cli/v2/internal/gh"
+	ghmock "github.com/cli/cli/v2/internal/gh/mock"
 	"github.com/cli/cli/v2/internal/keyring"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -413,7 +414,7 @@ func TestCacheMultiAccountAnyScopeAndLogoutPruning(t *testing.T) {
 		LookupEnv:         envLookup(nil),
 		Now:               nowFn,
 	}))
-	cached, err := readCache(CachePath(cacheDir, srv.URL))
+	cached, _, err := readCache(CachePath(cacheDir, srv.URL))
 	require.NoError(t, err)
 	assert.Len(t, cached, 1)
 	_, hasBob := cached[AccountKey{Host: "acme.ghe.com", User: "bob"}]
@@ -1145,6 +1146,250 @@ func (c *onCloseReadCloser) Close() error {
 	return err
 }
 
+func TestRawConfigHostOverrideNotBypassedByNormalizedCache(t *testing.T) {
+	cfg, _ := config.NewIsolatedTestConfig(t, `hosts:
+  api.acme.ghe.com:
+    user: bob
+    feature_x: disabled
+    users:
+      bob:
+        oauth_token: gho_bob
+`)
+	t.Setenv("GH_HOST", "api.acme.ghe.com")
+
+	reg, err := NewRegistry(Definition{
+		Name:      "feature_x",
+		Scope:     ScopeActiveAccount,
+		Remote:    true,
+		ConfigKey: "feature_x",
+	})
+	require.NoError(t, err)
+
+	now := time.Date(2026, 12, 4, 20, 0, 0, 0, time.UTC)
+	cacheDir := t.TempDir()
+	ep, err := EndpointURL("acme.ghe.com", "")
+	require.NoError(t, err)
+	require.NoError(t, writeCache(CachePath(cacheDir, ""), map[AccountKey]cachedAccountEntry{
+		{Host: "acme.ghe.com", User: "bob"}: {
+			Host:           "acme.ghe.com",
+			User:           "bob",
+			Endpoint:       ep,
+			FetchedAt:      now.Add(-5 * time.Minute),
+			RequestedFlags: []string{"feature_x"},
+			Status:         AccountStatusOK,
+			Flags:          map[string]bool{"feature_x": true},
+		},
+	}, nil))
+
+	res, loadErr := LoadFromCache(LoadOptions{
+		Registry:  reg,
+		Config:    cfg,
+		CacheDir:  cacheDir,
+		LookupEnv: envLookup(nil),
+		Now:       func() time.Time { return now },
+	})
+	require.NoError(t, loadErr)
+	assert.False(t, res.Snapshot.Enabled("feature_x"), "host-level disabled override under api.acme.ghe.com must win over cached acme.ghe.com true")
+	assert.False(t, res.NeedsRefresh)
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"feature_flags":[{"name":"feature_x","is_enabled":true}]}`))
+	}))
+	defer srv.Close()
+
+	require.NoError(t, Refresh(t.Context(), RefreshOptions{
+		Registry:          reg,
+		Config:            cfg,
+		CacheDir:          cacheDir,
+		ServerURLOverride: srv.URL,
+		HTTPClient:        srv.Client(),
+		LookupEnv:         envLookup(nil),
+		Now:               func() time.Time { return now },
+	}))
+	assert.Zero(t, hits.Load(), "Refresh must respect raw host config override and skip remote fetch")
+}
+
+func TestRefreshFairSchedulingPreventsStarvationAcrossAttempts(t *testing.T) {
+	cfg, _ := config.NewIsolatedTestConfig(t, `hosts:
+  github.com:
+    user: a-slow
+    users:
+      a-slow: {}
+      b-slow: {}
+      c-healthy: {}
+`)
+	reg, err := NewRegistry(Definition{Name: "machine_flag", Scope: ScopeAnyAccount, Remote: true})
+	require.NoError(t, err)
+
+	now, nowFn := testClock(time.Date(2026, 12, 4, 20, 0, 0, 0, time.UTC))
+	cacheDir := t.TempDir()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("Authorization") == "Bearer gho_c-healthy" {
+			_, _ = w.Write([]byte(`{"feature_flags":[{"name":"machine_flag","is_enabled":true}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"feature_flags":[{"name":"machine_flag","is_enabled":false}]}`))
+	}))
+	defer srv.Close()
+
+	// Run 1: a-slow and b-slow time out and exhaust the overall budget before c-healthy is reached.
+	ctx1, cancel1 := context.WithCancel(t.Context())
+	defer cancel1()
+	var run1Order []string
+	err1 := Refresh(ctx1, RefreshOptions{
+		Registry:          reg,
+		Config:            cfg,
+		CacheDir:          cacheDir,
+		ServerURLOverride: srv.URL,
+		HTTPClient:        srv.Client(),
+		LookupEnv:         envLookup(nil),
+		Now:               nowFn,
+		TokenLookup: func(_ context.Context, _, user string) (gh.Credential, error) {
+			run1Order = append(run1Order, user)
+			*now = now.Add(2 * time.Second)
+			if user == "b-slow" {
+				cancel1()
+			}
+			return gh.Credential{}, context.DeadlineExceeded
+		},
+	})
+	require.Error(t, err1)
+	assert.Equal(t, []string{"a-slow", "b-slow"}, run1Order)
+
+	// Run 2 (later): c-healthy has never been attempted so fair ordering runs it FIRST
+	// before the slow accounts can exhaust the budget again.
+	*now = now.Add(2 * time.Minute)
+	ctx2, cancel2 := context.WithCancel(t.Context())
+	defer cancel2()
+	var run2Order []string
+	err2 := Refresh(ctx2, RefreshOptions{
+		Registry:          reg,
+		Config:            cfg,
+		CacheDir:          cacheDir,
+		ServerURLOverride: srv.URL,
+		HTTPClient:        srv.Client(),
+		LookupEnv:         envLookup(nil),
+		Now:               nowFn,
+		TokenLookup: func(_ context.Context, _, user string) (gh.Credential, error) {
+			run2Order = append(run2Order, user)
+			if user == "c-healthy" {
+				return gh.Credential{Token: "gho_c-healthy"}, nil
+			}
+			*now = now.Add(2 * time.Second)
+			cancel2()
+			return gh.Credential{}, context.DeadlineExceeded
+		},
+	})
+	require.Error(t, err2)
+	require.NotEmpty(t, run2Order)
+	assert.Equal(t, "c-healthy", run2Order[0], "least-recently-attempted healthy account must run first on retry")
+
+	res, loadErr := LoadFromCache(LoadOptions{
+		Registry:          reg,
+		Config:            cfg,
+		CacheDir:          cacheDir,
+		ServerURLOverride: srv.URL,
+		LookupEnv:         envLookup(nil),
+		Now:               nowFn,
+	})
+	require.NoError(t, loadErr)
+	assert.True(t, res.Snapshot.Enabled("machine_flag"))
+}
+
+type blockingAuthConfig struct {
+	gh.AuthConfig
+	started chan struct{}
+	release chan struct{}
+	done    chan struct{}
+}
+
+func (b *blockingAuthConfig) TokenForUser(_, _ string) (gh.Credential, error) {
+	defer close(b.done)
+	close(b.started)
+	<-b.release
+	return gh.Credential{Token: "gho_late"}, nil
+}
+
+func TestLookupStoredTokenTimeoutAndCancellation(t *testing.T) {
+	t.Run("returns Canceled promptly while underlying lookup is blocked", func(t *testing.T) {
+		auth := &blockingAuthConfig{
+			started: make(chan struct{}),
+			release: make(chan struct{}),
+			done:    make(chan struct{}),
+		}
+		cfg := &ghmock.ConfigMock{
+			AuthenticationFunc: func() gh.AuthConfig { return auth },
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := lookupStoredToken(ctx, cfg, envLookup(nil), "github.com", "github.com", "alice")
+			errCh <- err
+		}()
+
+		select {
+		case <-auth.started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for TokenForUser goroutine to start")
+		}
+
+		cancel()
+
+		var lookupErr error
+		select {
+		case lookupErr = <-errCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("lookupStoredToken did not return promptly after cancellation")
+		}
+		require.ErrorIs(t, lookupErr, context.Canceled)
+
+		select {
+		case <-auth.done:
+			t.Fatal("expected underlying TokenForUser to still be blocked when lookupStoredToken returned")
+		default:
+		}
+
+		// Unblock and join the goroutine cleanly so -race finishes with zero leaks.
+		close(auth.release)
+		select {
+		case <-auth.done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("blocked TokenForUser goroutine did not exit after release")
+		}
+	})
+
+	t.Run("returns Canceled immediately without calling TokenForUser on canceled context", func(t *testing.T) {
+		auth := &blockingAuthConfig{
+			started: make(chan struct{}),
+			release: make(chan struct{}),
+			done:    make(chan struct{}),
+		}
+		cfg := &ghmock.ConfigMock{
+			AuthenticationFunc: func() gh.AuthConfig { return auth },
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		_, err := lookupStoredToken(ctx, cfg, envLookup(nil), "github.com", "github.com", "alice")
+		require.ErrorIs(t, err, context.Canceled)
+
+		select {
+		case <-auth.started:
+			t.Fatal("TokenForUser must not be invoked when context is already canceled")
+		default:
+		}
+	})
+}
+
 func TestRefreshSkipsInactiveAccountWhenAnyScopeFlagsAreLocallyOverridden(t *testing.T) {
 	cfg, _ := config.NewIsolatedTestConfig(t, `hosts:
   github.com:
@@ -1275,9 +1520,20 @@ func TestRefreshReChecksTokenExpiryAfterLookup(t *testing.T) {
 	require.ErrorContains(t, err, "is expired")
 	assert.Zero(t, hits.Load())
 
-	// Confirm no 1h auth_rejected entry was written.
-	_, statErr := os.Stat(CachePath(cacheDir, srv.URL))
-	require.ErrorIs(t, statErr, os.ErrNotExist)
+	// Confirm no 1h auth_rejected entry was written and startup still needs refresh.
+	cached, _, readErr := readCache(CachePath(cacheDir, srv.URL))
+	require.NoError(t, readErr)
+	assert.Empty(t, cached)
+	res, loadErr := LoadFromCache(LoadOptions{
+		Registry:          reg,
+		Config:            cfg,
+		CacheDir:          cacheDir,
+		ServerURLOverride: srv.URL,
+		LookupEnv:         envLookup(nil),
+		Now:               nowFn,
+	})
+	require.NoError(t, loadErr)
+	assert.True(t, res.NeedsRefresh)
 }
 
 func TestLoadFromCacheFutureTimestampMarksOnlyAffectedAccountStale(t *testing.T) {
@@ -1323,7 +1579,7 @@ func TestLoadFromCacheFutureTimestampMarksOnlyAffectedAccountStale(t *testing.T)
 			Status:         AccountStatusOK,
 			Flags:          map[string]bool{"active_flag": false, "machine_flag": true},
 		},
-	}))
+	}, nil))
 
 	// Valid account (alice) is still served with no cache error, while future-dated bob triggers NeedsRefresh.
 	res, loadErr := LoadFromCache(LoadOptions{

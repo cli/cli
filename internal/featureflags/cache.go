@@ -57,8 +57,13 @@ const (
 // negative caching, upgrade checks on requested_flags, and pruning of
 // logged-out accounts without storing any credentials.
 type cacheDocument struct {
-	Version  int                  `json:"version"`
-	Accounts []cachedAccountEntry `json:"accounts"`
+	Version         int                  `json:"version"`
+	Accounts        []cachedAccountEntry `json:"accounts"`
+	LastAttemptedAt map[string]time.Time `json:"last_attempted_at,omitempty"`
+}
+
+func accountAttemptKey(acct AccountKey) string {
+	return acct.Host + "/" + acct.User
 }
 
 type cachedAccountEntry struct {
@@ -163,7 +168,7 @@ func LoadFromCache(opts LoadOptions) (LoadResult, error) {
 	)
 	hasEligibleAccount := resolved.ActiveAccount != nil || len(resolved.AnyAccounts) > 0
 	if !isCI && overrideErr == nil && len(remoteFlagNames) > 0 && hasEligibleAccount && opts.CacheDir != "" {
-		cached, cacheErr = readCache(CachePath(opts.CacheDir, opts.ServerURLOverride))
+		cached, _, cacheErr = readCache(CachePath(opts.CacheDir, opts.ServerURLOverride))
 	}
 
 	// Capture now after reading the cache file so a concurrent refresh written
@@ -183,12 +188,13 @@ func LoadFromCache(opts LoadOptions) (LoadResult, error) {
 	}
 
 	snapshot, evalReport := opts.Registry.Evaluate(EvalInputs{
-		LookupEnv:     lookupEnv,
-		Config:        opts.Config,
-		ActiveHost:    resolved.ActiveHost,
-		ActiveAccount: resolved.ActiveAccount,
-		AnyAccounts:   resolved.AnyAccounts,
-		RemoteFlags:   remoteFlags,
+		LookupEnv:        lookupEnv,
+		Config:           opts.Config,
+		ActiveHost:       resolved.ActiveHost,
+		ActiveConfigHost: resolved.ActiveConfigHost,
+		ActiveAccount:    resolved.ActiveAccount,
+		AnyAccounts:      resolved.AnyAccounts,
+		RemoteFlags:      remoteFlags,
 	})
 
 	needsRefresh := false
@@ -491,24 +497,26 @@ func refresh(
 	// Apply the same local override rules as LoadFromCache so inactive accounts'
 	// credentials are never read when all ScopeAnyAccount flags are overridden.
 	_, evalReport := opts.Registry.Evaluate(EvalInputs{
-		LookupEnv:     lookupEnv,
-		Config:        opts.Config,
-		ActiveHost:    resolved.ActiveHost,
-		ActiveAccount: resolved.ActiveAccount,
-		AnyAccounts:   resolved.AnyAccounts,
+		LookupEnv:        lookupEnv,
+		Config:           opts.Config,
+		ActiveHost:       resolved.ActiveHost,
+		ActiveConfigHost: resolved.ActiveConfigHost,
+		ActiveAccount:    resolved.ActiveAccount,
+		AnyAccounts:      resolved.AnyAccounts,
 	})
 
 	var candidates []AccountKey
 	switch {
 	case evalReport.NeedsAnyRemote:
-		candidates = resolved.AnyAccounts
+		candidates = slices.Clone(resolved.AnyAccounts)
 	case evalReport.NeedsActiveRemote && resolved.ActiveAccount != nil:
 		candidates = []AccountKey{*resolved.ActiveAccount}
 	}
 
-	existing, readErr := readCache(cacheFile)
+	existing, existingAttempts, readErr := readCache(cacheFile)
 	now := nowFn()
 	next := make(map[AccountKey]cachedAccountEntry, len(existing))
+	lastAttempted := make(map[string]time.Time, len(existingAttempts))
 	dirty := false
 	if readErr == nil {
 		for key, entry := range existing {
@@ -518,6 +526,15 @@ func refresh(
 				dirty = true
 			}
 		}
+		for acct := range configuredSet {
+			ak := accountAttemptKey(acct)
+			if ts, ok := existingAttempts[ak]; ok && !ts.IsZero() && !ts.After(now) {
+				lastAttempted[ak] = ts
+			}
+		}
+		if len(lastAttempted) != len(existingAttempts) {
+			dirty = true
+		}
 	} else {
 		// Force replacement of a corrupt cache file once any valid entry is written.
 		dirty = len(candidates) > 0
@@ -526,6 +543,24 @@ func refresh(
 	if len(candidates) == 0 && !dirty {
 		return nil
 	}
+
+	// Order candidates least-recently-attempted first (never-attempted first) so
+	// earlier accounts that repeatedly time out and exhaust the overall budget
+	// rotate to the back instead of starving healthy later accounts.
+	slices.SortFunc(candidates, func(a, b AccountKey) int {
+		ta := lastAttempted[accountAttemptKey(a)]
+		tb := lastAttempted[accountAttemptKey(b)]
+		if ta.Before(tb) {
+			return -1
+		}
+		if tb.Before(ta) {
+			return 1
+		}
+		if c := cmp.Compare(a.Host, b.Host); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.User, b.User)
+	})
 
 	refreshCtx, cancel := context.WithTimeout(ctx, refreshTimeout)
 	defer cancel()
@@ -549,6 +584,9 @@ func refresh(
 		if entry, ok := next[acct]; ok && isAccountFresh(entry, endpoint, flagNames, now) {
 			continue
 		}
+
+		lastAttempted[accountAttemptKey(acct)] = nowFn()
+		dirty = true
 
 		rawHost := resolved.RawHostFor(acct)
 		lookupCtx, lookupCancel := context.WithTimeout(refreshCtx, tokenLookupTimeout)
@@ -609,8 +647,8 @@ func refresh(
 		errs = append(errs, sanitizeTokenError(fetchErr, cred.Token))
 	}
 
-	if dirty && (len(next) > 0 || readErr == nil) {
-		if writeErr := writeCache(cacheFile, next); writeErr != nil {
+	if dirty && (len(next) > 0 || len(lastAttempted) > 0 || readErr == nil) {
+		if writeErr := writeCache(cacheFile, next, lastAttempted); writeErr != nil {
 			errs = append(errs, writeErr)
 		}
 	}
@@ -771,50 +809,50 @@ func isAccountFresh(entry cachedAccountEntry, expectedEndpoint string, wantFlags
 	}
 }
 
-func readCache(path string) (map[AccountKey]cachedAccountEntry, error) {
+func readCache(path string) (map[AccountKey]cachedAccountEntry, map[string]time.Time, error) {
 	file, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read feature flag cache: %w", err)
+		return nil, nil, fmt.Errorf("read feature flag cache: %w", err)
 	}
 	defer file.Close()
 
 	data, err := readLimited(file, maxCacheSize)
 	if err != nil {
-		return nil, fmt.Errorf("read feature flag cache: %w", err)
+		return nil, nil, fmt.Errorf("read feature flag cache: %w", err)
 	}
 
 	var doc cacheDocument
 	if err := json.Unmarshal(data, &doc); err != nil {
-		return nil, fmt.Errorf("decode feature flag cache: %w", err)
+		return nil, nil, fmt.Errorf("decode feature flag cache: %w", err)
 	}
 	if doc.Version != cacheSchemaVersion {
-		return nil, fmt.Errorf("unsupported feature flag cache version %d", doc.Version)
+		return nil, nil, fmt.Errorf("unsupported feature flag cache version %d", doc.Version)
 	}
 
 	out := make(map[AccountKey]cachedAccountEntry, len(doc.Accounts))
 	for _, entry := range doc.Accounts {
 		if entry.Host == "" || entry.User == "" || entry.Endpoint == "" {
-			return nil, errors.New("feature flag cache entry is missing host, user, or endpoint")
+			return nil, nil, errors.New("feature flag cache entry is missing host, user, or endpoint")
 		}
 		if entry.FetchedAt.IsZero() {
-			return nil, errors.New("feature flag cache entry has an invalid fetch time")
+			return nil, nil, errors.New("feature flag cache entry has an invalid fetch time")
 		}
 		if entry.Status != AccountStatusOK && entry.Status != AccountStatusAuthRejected {
-			return nil, fmt.Errorf("feature flag cache entry has unknown status %q", entry.Status)
+			return nil, nil, fmt.Errorf("feature flag cache entry has unknown status %q", entry.Status)
 		}
 		key := AccountKey{Host: entry.Host, User: entry.User}
 		if _, dup := out[key]; dup {
-			return nil, fmt.Errorf("duplicate feature flag cache entry for %s/%s", entry.Host, entry.User)
+			return nil, nil, fmt.Errorf("duplicate feature flag cache entry for %s/%s", entry.Host, entry.User)
 		}
 		out[key] = entry
 	}
-	return out, nil
+	return out, doc.LastAttemptedAt, nil
 }
 
-func writeCache(path string, entries map[AccountKey]cachedAccountEntry) error {
+func writeCache(path string, entries map[AccountKey]cachedAccountEntry, lastAttempted map[string]time.Time) error {
 	accounts := make([]cachedAccountEntry, 0, len(entries))
 	for _, entry := range entries {
 		accounts = append(accounts, entry)
@@ -827,8 +865,9 @@ func writeCache(path string, entries map[AccountKey]cachedAccountEntry) error {
 	})
 
 	data, err := json.Marshal(cacheDocument{
-		Version:  cacheSchemaVersion,
-		Accounts: accounts,
+		Version:         cacheSchemaVersion,
+		Accounts:        accounts,
+		LastAttemptedAt: lastAttempted,
 	})
 	if err != nil {
 		return fmt.Errorf("encode feature flag cache: %w", err)

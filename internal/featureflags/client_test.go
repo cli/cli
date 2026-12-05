@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -270,7 +271,7 @@ func TestNewHTTPClientIsolationAndHTTP11(t *testing.T) {
 		assert.Equal(t, map[string]bool{"flag_a": true}, flags)
 	})
 
-	t.Run("bypasses HTTP_PROXY for mixed-case plaintext loopback override URL", func(t *testing.T) {
+	t.Run("bypasses configured HTTP proxy for mixed-case plaintext loopback override URL", func(t *testing.T) {
 		var proxyHits atomic.Int32
 		proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			proxyHits.Add(1)
@@ -284,10 +285,16 @@ func TestNewHTTPClientIsolationAndHTTP11(t *testing.T) {
 		}))
 		defer flagSrv.Close()
 
-		t.Setenv("HTTP_PROXY", proxySrv.URL)
-		t.Setenv("http_proxy", proxySrv.URL)
-		t.Setenv("NO_PROXY", "")
-		t.Setenv("no_proxy", "")
+		proxyURL, err := url.Parse(proxySrv.URL)
+		require.NoError(t, err)
+
+		// Install an explicit proxy function on http.DefaultTransport so the test
+		// proves loopback bypass deterministically regardless of envProxyOnce order.
+		orig := http.DefaultTransport
+		cloned := orig.(*http.Transport).Clone()
+		cloned.Proxy = http.ProxyURL(proxyURL)
+		http.DefaultTransport = cloned
+		t.Cleanup(func() { http.DefaultTransport = orig })
 
 		mixedCaseLoopback := strings.Replace(flagSrv.URL, "127.0.0.1", "LOCALHOST", 1)
 		endpoint, err := EndpointURL("github.com", mixedCaseLoopback)
@@ -297,7 +304,7 @@ func TestNewHTTPClientIsolationAndHTTP11(t *testing.T) {
 		flags, err := FetchFlags(t.Context(), client, endpoint, "gho_secret_token", []string{"flag_a"})
 		require.NoError(t, err)
 		assert.Equal(t, map[string]bool{"flag_a": true}, flags)
-		assert.Zero(t, proxyHits.Load(), "loopback plaintext request must never route through HTTP_PROXY")
+		assert.Zero(t, proxyHits.Load(), "loopback plaintext request must never route through configured proxy")
 	})
 
 	t.Run("builds clean transport when http.DefaultTransport is wrapped", func(t *testing.T) {
