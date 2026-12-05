@@ -14,6 +14,7 @@ import (
 	"github.com/cli/cli/v2/internal/authflow"
 	"github.com/cli/cli/v2/internal/gh"
 	"github.com/cli/cli/v2/internal/ghinstance"
+	"github.com/cli/cli/v2/internal/identity"
 	"github.com/cli/cli/v2/pkg/cmd/auth/shared"
 	"github.com/cli/cli/v2/pkg/cmd/auth/shared/gitcredentials"
 	"github.com/cli/cli/v2/pkg/cmdutil"
@@ -29,6 +30,7 @@ type LogoutOptions struct {
 	Prompter           shared.Prompt
 	Context            context.Context
 	OAuthAppHttpClient func() (*http.Client, error)
+	IdentityStore      func() *identity.Store
 	Hostname           string
 	Username           string
 	NoRevoke           bool
@@ -86,6 +88,14 @@ func NewCmdLogout(f *cmdutil.Factory, runF func(*LogoutOptions) error) *cobra.Co
 			opts.Context = cmd.Context()
 			if runF != nil {
 				return runF(opts)
+			}
+			if opts.IdentityStore == nil {
+				opts.IdentityStore = func() *identity.Store {
+					return identity.NewStore(identity.StoreOptions{
+						GhPath:    f.ExecutablePath,
+						GitClient: f.GitClient,
+					})
+				}
 			}
 
 			return logoutRun(opts)
@@ -212,7 +222,42 @@ func logoutRun(opts *LogoutOptions) error {
 			cs.SuccessIcon(), hostname, cs.Bold(postLogoutActiveUser))
 	}
 
+	if opts.IdentityStore != nil {
+		warnReferencedIdentities(opts.IO, opts.IdentityStore(), hostname, username)
+	}
+
 	return nil
+}
+
+func warnReferencedIdentities(ios *iostreams.IOStreams, store *identity.Store, hostname, username string) {
+	if store == nil {
+		return
+	}
+	ids, err := store.ListIdentities()
+	if err != nil {
+		return
+	}
+	var names []string
+	for _, id := range ids {
+		if strings.EqualFold(id.Host, hostname) && strings.EqualFold(id.Account, username) {
+			names = append(names, id.Name)
+		}
+	}
+	if len(names) == 0 {
+		return
+	}
+	cs := ios.ColorScheme()
+	if len(names) == 1 {
+		fmt.Fprintf(ios.ErrOut, "%s Saved identity %s still references %s account %s.\n",
+			cs.WarningIcon(), cs.Bold(names[0]), hostname, cs.Bold(username))
+		fmt.Fprintf(ios.ErrOut, "  Bound scopes using it will fail until you run `gh auth login --hostname %s` or `gh auth identity delete %s`.\n",
+			hostname, names[0])
+		return
+	}
+	fmt.Fprintf(ios.ErrOut, "%s Saved identities still reference %s account %s: %s.\n",
+		cs.WarningIcon(), hostname, cs.Bold(username), strings.Join(names, ", "))
+	fmt.Fprintf(ios.ErrOut, "  Bound scopes using them will fail until you run `gh auth login --hostname %s` or remove the identities with `gh auth identity delete <name>`.\n",
+		hostname)
 }
 
 type logoutResult struct {
