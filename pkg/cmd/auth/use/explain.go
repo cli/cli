@@ -137,6 +137,15 @@ func renderExplainHuman(ios *iostreams.IOStreams, report idstore.ExplainReport) 
 			fmt.Fprintln(w, "  Username:  none")
 		}
 
+		if report.Git.UserName != nil {
+			u := report.Git.UserName
+			fmt.Fprintf(w, "  Git name:  %s [%s] (%s)\n", formatExplainGitAttributionValue(cs, u), u.Scope, u.Origin)
+		}
+		if report.Git.UserEmail != nil {
+			u := report.Git.UserEmail
+			fmt.Fprintf(w, "  Git email: %s [%s] (%s)\n", formatExplainGitAttributionValue(cs, u), u.Scope, u.Origin)
+		}
+
 		if len(report.Git.CredentialHelpers) == 0 {
 			fmt.Fprintln(w, "  Helpers:   none")
 		} else {
@@ -286,4 +295,14 @@ func colorExplainStatus(cs *iostreams.ColorScheme, status string) string {
 
 func isHealthyStatus(status string) bool {
 	return status == idstore.ExplainStatusLoggedIn || status == idstore.ExplainStatusEnvToken
+}
+
+func formatExplainGitAttributionValue(cs *iostreams.ColorScheme, u *idstore.ExplainGitEntry) string {
+	if u.Scope == "command" {
+		return cs.Yellow("(redacted)")
+	}
+	if strings.TrimSpace(u.Value) == "" {
+		return cs.Yellow("(empty)")
+	}
+	return cs.Bold(u.Value)
 }
