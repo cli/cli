@@ -535,6 +535,93 @@ func TestAddAuthTokenHeaderWithRefreshBehavior(t *testing.T) {
 		assert.Empty(t, gotAuth)
 		assert.False(t, resolverCalled)
 	})
+
+	t.Run("prefers requestRefreshingConfig when implemented by refreshingConfig", func(t *testing.T) {
+		var gotAuth, gotPath string
+		base := &funcTripper{roundTrip: func(req *http.Request) (*http.Response, error) {
+			gotAuth = req.Header.Get(authorization)
+			return &http.Response{StatusCode: http.StatusNoContent, Body: io.NopCloser(strings.NewReader(""))}, nil
+		}}
+
+		tr := AddAuthTokenHeaderWithRefresh(base, funcRequestRefreshingConfig{
+			reqTokenFn: func(_ context.Context, host string, req *http.Request) (auth.Credential, auth.RefreshStatus, error) {
+				assert.Equal(t, "github.com", host)
+				gotPath = req.URL.Path
+				return auth.Credential{Token: "OWNER-SCOPED-TOKEN"}, auth.RefreshStatusUnnecessary, nil
+			},
+		})
+
+		client := &http.Client{Transport: tr}
+		req, err := http.NewRequest("GET", "https://api.github.com/repos/acme/app", nil)
+		require.NoError(t, err)
+
+		res, err := client.Do(req)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusNoContent, res.StatusCode)
+		assert.Equal(t, "/repos/acme/app", gotPath)
+		assert.Equal(t, "token OWNER-SCOPED-TOKEN", gotAuth)
+	})
+
+	t.Run("same-host redirect carries forward previous Authorization without re-resolving ownerless path", func(t *testing.T) {
+		var hop2Auth string
+		resolveCalls := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/repos/acme/app" {
+				http.Redirect(w, r, "/repositories/12345", http.StatusMovedPermanently)
+				return
+			}
+			hop2Auth = r.Header.Get(authorization)
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer srv.Close()
+
+		tr := AddAuthTokenHeaderWithRefresh(http.DefaultTransport, funcRequestRefreshingConfig{
+			reqTokenFn: func(_ context.Context, _ string, req *http.Request) (auth.Credential, auth.RefreshStatus, error) {
+				resolveCalls++
+				if strings.HasPrefix(req.URL.Path, "/repos/acme/") {
+					return auth.Credential{Token: "BOB-OWNER-TOKEN"}, auth.RefreshStatusUnnecessary, nil
+				}
+				return auth.Credential{Token: "ALICE-ACTIVE-TOKEN"}, auth.RefreshStatusUnnecessary, nil
+			},
+		})
+
+		client := &http.Client{
+			Transport: tr,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				// Simulate stripping Authorization before transport runs so our roundTripper carry-forward is exercised.
+				req.Header.Del(authorization)
+				return nil
+			},
+		}
+		req, err := http.NewRequest("GET", srv.URL+"/repos/acme/app", nil)
+		require.NoError(t, err)
+
+		res, err := client.Do(req)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusNoContent, res.StatusCode)
+		assert.Equal(t, "token BOB-OWNER-TOKEN", hop2Auth)
+		assert.Equal(t, 1, resolveCalls, "same-host redirect should carry forward Authorization instead of re-resolving")
+	})
+}
+
+type funcRequestRefreshingConfig struct {
+	reqTokenFn func(ctx context.Context, host string, req *http.Request) (auth.Credential, auth.RefreshStatus, error)
+	apiHostFn  func(host string) (string, bool)
+}
+
+func (f funcRequestRefreshingConfig) ActiveTokenWithRefresh(_ string) (auth.Credential, auth.RefreshStatus, error) {
+	return auth.Credential{}, auth.RefreshStatusInapplicable, fmt.Errorf("unexpected fallback to ActiveTokenWithRefresh: %w", auth.ErrMustAbort)
+}
+
+func (f funcRequestRefreshingConfig) HostForAPIHost(host string) (string, bool) {
+	if f.apiHostFn == nil {
+		return "", false
+	}
+	return f.apiHostFn(host)
+}
+
+func (f funcRequestRefreshingConfig) ActiveTokenWithRefreshForRequest(ctx context.Context, host string, req *http.Request) (auth.Credential, auth.RefreshStatus, error) {
+	return f.reqTokenFn(ctx, host, req)
 }
 
 func TestAddAuthTokenHeaderLegacyConfig(t *testing.T) {

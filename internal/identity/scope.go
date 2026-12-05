@@ -17,10 +17,10 @@ type cachedRemoteOwners struct {
 	err    error
 }
 
-// ScopeProvider implements authresolve.ScopeProvider and
-// authresolve.OwnerScopeProvider using `gh`'s Git-config-only binding store.
-// When auth.gitconfig does not exist (or has no binding for the requested
-// host), it returns immediately without spawning any git subprocess.
+// ScopeProvider implements authresolve.ScopeProvider using `gh`'s
+// Git-config-only binding store. When auth.gitconfig does not exist (or has no
+// binding for the requested host), it returns immediately without spawning any
+// git subprocess.
 type ScopeProvider struct {
 	store     *Store
 	gitClient *git.Client

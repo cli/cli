@@ -55,6 +55,11 @@ func New(appVersion string, invokingAgent string, cfgFunc func() (gh.Config, err
 		GitClient: f.GitClient,
 	})
 	f.AccountResolver.SetScopeProvider(identity.NewScopeProvider(f.IdentityStore, f.GitClient, os.Getwd))
+	if envRepo := os.Getenv("GH_REPO"); envRepo != "" {
+		if repo, err := ghrepo.FromFullName(envRepo); err == nil {
+			f.AccountResolver.SetDefaultOwner(repo.RepoHost(), repo.RepoOwner())
+		}
+	}
 	f.Remotes = remotesFunc(f) // Depends on Config, and GitClient
 	f.BaseRepo = BaseRepoFunc(f.Remotes)
 	f.Prompter = newPrompter(f)              // Depends on Config and IOStreams

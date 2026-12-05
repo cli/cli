@@ -1644,6 +1644,134 @@ func Test_helperRun(t *testing.T) {
 			wantStderr: "",
 		},
 		{
+			name: "owner binding resolves via wants[path] and leaves other owners on active account",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "alice", "ALICE_TOKEN", "", false)
+				require.NoError(t, err)
+				_, err = cfg.Authentication().Login("github.com", "bob", "BOB_TOKEN", "", false)
+				require.NoError(t, err)
+				require.NoError(t, cfg.Authentication().SwitchUser("github.com", "alice"))
+
+				tmp := t.TempDir()
+				globalCfg := filepath.Join(tmp, "global.gitconfig")
+				t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+				t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+				gc := &git.Client{}
+				store := identity.NewStore(identity.StoreOptions{
+					ConfigDir:       filepath.Join(tmp, "gh-config"),
+					GitClient:       gc,
+					GlobalGitConfig: globalCfg,
+				})
+				_, err = store.CreateIdentity(t.Context(), identity.Identity{Name: "acme-bob", Host: "github.com", Account: "bob"})
+				require.NoError(t, err)
+				require.NoError(t, store.SetBinding(t.Context(), identity.Binding{
+					Identity: "acme-bob",
+					Host:     "github.com",
+					Kind:     identity.ScopeOwner,
+					Path:     "acme",
+				}))
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				r := authresolve.New(cfgFunc)
+				r.SetScopeProvider(identity.NewScopeProvider(store, gc, func() (string, error) { return tmp, nil }))
+				return r, cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=github.com
+				path=AcMe/app.git
+			`),
+			wantStdout: heredoc.Doc(`
+				protocol=https
+				host=github.com
+				username=bob
+				password=BOB_TOKEN
+			`),
+		},
+		{
+			name: "logged-out owner binding via wants[path] fails closed with quit=true and --owner unset hint",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "alice", "ALICE_TOKEN", "", false)
+				require.NoError(t, err)
+
+				tmp := t.TempDir()
+				globalCfg := filepath.Join(tmp, "global.gitconfig")
+				t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+				t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+				gc := &git.Client{}
+				store := identity.NewStore(identity.StoreOptions{
+					ConfigDir:       filepath.Join(tmp, "gh-config"),
+					GitClient:       gc,
+					GlobalGitConfig: globalCfg,
+				})
+				_, err = store.CreateIdentity(t.Context(), identity.Identity{Name: "acme-bob", Host: "github.com", Account: "bob"})
+				require.NoError(t, err)
+				require.NoError(t, store.SetBinding(t.Context(), identity.Binding{
+					Identity: "acme-bob",
+					Host:     "github.com",
+					Kind:     identity.ScopeOwner,
+					Path:     "acme",
+				}))
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				r := authresolve.New(cfgFunc)
+				r.SetScopeProvider(identity.NewScopeProvider(store, gc, func() (string, error) { return tmp, nil }))
+				return r, cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=github.com
+				path=acme/app.git
+			`),
+			wantErr:    true,
+			wantStdout: "quit=true\n",
+			wantStderr: "identity \"acme-bob\" binds this owner to github.com account \"bob\", which is not logged in; run `gh auth login --hostname github.com` or `gh auth use --unset --owner acme --hostname github.com`\n",
+		},
+		{
+			name: "pathless request inside owner-bound repo fails closed with quit=true and useHttpPath diagnostic",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "alice", "ALICE_TOKEN", "", false)
+				require.NoError(t, err)
+				_, err = cfg.Authentication().Login("github.com", "bob", "BOB_TOKEN", "", false)
+				require.NoError(t, err)
+				require.NoError(t, cfg.Authentication().SwitchUser("github.com", "alice"))
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				r := authresolve.New(cfgFunc)
+				r.SetScopeProvider(&stubScopeProvider{
+					matches: map[string]authresolve.ScopeMatch{
+						"github.com": {
+							Identity:  "acme-bob",
+							Host:      "github.com",
+							Account:   "bob",
+							Source:    authresolve.SourceBindingOwner,
+							ScopePath: "acme",
+						},
+					},
+				})
+				return r, cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=github.com
+			`),
+			wantErr:    true,
+			wantStdout: "quit=true\n",
+			wantStderr: "owner binding for github.com requires Git credential path (`credential.useHttpPath = true`), but Git omitted `path`; check whether `credential.useHttpPath` is disabled in your Git config, or bind this repository directly with `gh auth use <identity>`\n",
+		},
+		{
 			name: "bound logged-in account resolves via ScopeProvider without git username",
 			opts: CredentialOptions{
 				Operation: "get",
@@ -1848,6 +1976,216 @@ func TestGitCredentialFillQuitStopsFallback(t *testing.T) {
 		require.Error(t, err)
 		assert.NotContains(t, stdout.String(), "FALLBACK_TOKEN")
 		assert.Contains(t, stderr.String(), `identity "loggedout-work" binds this directory to github.com account "bob", which is not logged in`)
+	})
+
+	t.Run("multi-remote fork with owner bindings routes each remote accurately via real git credential fill", func(t *testing.T) {
+		gitPath, err := exec.LookPath("git")
+		if err != nil {
+			t.Skip("git not found in PATH")
+		}
+		git.IsolateConfig(t)
+
+		tmp := t.TempDir()
+		cfgDir := filepath.Join(tmp, "gh-config")
+		globalGitCfg := filepath.Join(tmp, "global.gitconfig")
+		t.Setenv("GIT_CONFIG_GLOBAL", globalGitCfg)
+		require.NoError(t, os.MkdirAll(cfgDir, 0o700))
+
+		hostsYAML := heredoc.Doc(`
+			github.com:
+			    git_protocol: https
+			    user: alice
+			    users:
+			        alice:
+			            oauth_token: ALICE_TOK
+			        bob:
+			            oauth_token: BOB_TOK
+			        carol:
+			            oauth_token: CAROL_TOK
+		`)
+		require.NoError(t, os.WriteFile(filepath.Join(cfgDir, "hosts.yml"), []byte(hostsYAML), 0o600))
+
+		testBin, err := os.Executable()
+		require.NoError(t, err)
+		wrapper := filepath.Join(tmp, "fake-gh")
+		if runtime.GOOS == "windows" {
+			wrapper += ".bat"
+			script := fmt.Sprintf("@echo off\r\n\"%s\" -test.run=^TestHelperProcess$ -- %%3\r\n", testBin)
+			require.NoError(t, os.WriteFile(wrapper, []byte(script), 0o700))
+		} else {
+			script := fmt.Sprintf("#!/bin/sh\nexec '%s' -test.run='^TestHelperProcess$' -- \"$3\"\n", testBin)
+			require.NoError(t, os.WriteFile(wrapper, []byte(script), 0o700))
+		}
+
+		// Configure global fallback helper AND pre-include global usernames (both wildcard
+		// and host-scoped) to verify credentials/owners/<host>.gitconfig clears them with username =.
+		globalInit := fmt.Sprintf("[credential]\n\tusername = globaluser\n[credential \"https://github.com\"]\n\thelper =\n\thelper = \"!'%s' auth git-credential\"\n\tusername = alice\n", filepath.ToSlash(wrapper))
+		require.NoError(t, os.WriteFile(globalGitCfg, []byte(globalInit), 0o600))
+
+		gc := &git.Client{GitPath: gitPath, GhPath: wrapper}
+		store := identity.NewStore(identity.StoreOptions{
+			ConfigDir: cfgDir,
+			GhPath:    wrapper,
+			GitClient: gc,
+		})
+		_, err = store.CreateIdentity(t.Context(), identity.Identity{Name: "acme-bob", Host: "github.com", Account: "bob"})
+		require.NoError(t, err)
+		_, err = store.CreateIdentity(t.Context(), identity.Identity{Name: "beta-carol", Host: "github.com", Account: "carol"})
+		require.NoError(t, err)
+		require.NoError(t, store.SetBinding(t.Context(), identity.Binding{Identity: "acme-bob", Host: "github.com", Kind: identity.ScopeOwner, Path: "acme"}))
+		require.NoError(t, store.SetBinding(t.Context(), identity.Binding{Identity: "beta-carol", Host: "github.com", Kind: identity.ScopeOwner, Path: "beta"}))
+
+		fillInRepo := func(repoDir, stdin string) (string, string, error) {
+			cmd := exec.Command(gitPath, "credential", "fill")
+			cmd.Dir = repoDir
+			cmd.Stdin = strings.NewReader(stdin)
+			var outBuf, errBuf bytes.Buffer
+			cmd.Stdout = &outBuf
+			cmd.Stderr = &errBuf
+			env := []string{
+				"GIT_TERMINAL_PROMPT=0",
+				"GIT_CONFIG_NOSYSTEM=1",
+				"GIT_CONFIG_GLOBAL=" + globalGitCfg,
+				"GH_WANT_HELPER_PROCESS=1",
+				"GH_CONFIG_DIR=" + cfgDir,
+				"GH_ACCOUNT=",
+				"GH_HOST=",
+				"GH_TOKEN=",
+				"GITHUB_TOKEN=",
+				"GH_ENTERPRISE_TOKEN=",
+				"GITHUB_ENTERPRISE_TOKEN=",
+			}
+			for _, kv := range os.Environ() {
+				k, _, _ := strings.Cut(kv, "=")
+				switch strings.ToUpper(k) {
+				case "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+					"GH_HOST", "GH_ACCOUNT", "GH_CONFIG_DIR",
+					"GIT_TERMINAL_PROMPT", "GH_WANT_HELPER_PROCESS",
+					"GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM":
+					continue
+				}
+				env = append(env, kv)
+			}
+			cmd.Env = env
+			err := cmd.Run()
+			return outBuf.String(), errBuf.String(), err
+		}
+
+		// Scenario A: fork with bound origin (acme -> bob) and unbound upstream (other -> alice).
+		forkUnbound := filepath.Join(tmp, "fork-unbound")
+		require.NoError(t, os.MkdirAll(forkUnbound, 0o755))
+		require.NoError(t, exec.Command(gitPath, "-C", forkUnbound, "init", "-q").Run())
+		require.NoError(t, exec.Command(gitPath, "-C", forkUnbound, "remote", "add", "origin", "https://github.com/acme/app.git").Run())
+		require.NoError(t, exec.Command(gitPath, "-C", forkUnbound, "remote", "add", "upstream", "https://github.com/other/app.git").Run())
+
+		out, errOut, err := fillInRepo(forkUnbound, "url=https://github.com/acme/app.git\n\n")
+		require.NoError(t, err, errOut)
+		assert.Contains(t, out, "username=bob\n")
+		assert.Contains(t, out, "password=BOB_TOK\n")
+
+		out, errOut, err = fillInRepo(forkUnbound, "url=https://github.com/other/app.git\n\n")
+		require.NoError(t, err, errOut)
+		assert.Contains(t, out, "username=alice\n")
+		assert.Contains(t, out, "password=ALICE_TOK\n")
+
+		// Scenario B: multi-remote repo with two different bound owners (acme -> bob, beta -> carol).
+		forkTwoBound := filepath.Join(tmp, "fork-two-bound")
+		require.NoError(t, os.MkdirAll(forkTwoBound, 0o755))
+		require.NoError(t, exec.Command(gitPath, "-C", forkTwoBound, "init", "-q").Run())
+		require.NoError(t, exec.Command(gitPath, "-C", forkTwoBound, "remote", "add", "origin", "https://github.com/acme/app.git").Run())
+		require.NoError(t, exec.Command(gitPath, "-C", forkTwoBound, "remote", "add", "upstream", "https://github.com/beta/app.git").Run())
+
+		out, errOut, err = fillInRepo(forkTwoBound, "url=https://github.com/acme/app.git\n\n")
+		require.NoError(t, err, errOut)
+		assert.Contains(t, out, "username=bob\n")
+		assert.Contains(t, out, "password=BOB_TOK\n")
+
+		out, errOut, err = fillInRepo(forkTwoBound, "url=https://github.com/beta/app.git\n\n")
+		require.NoError(t, err, errOut)
+		assert.Contains(t, out, "username=carol\n")
+		assert.Contains(t, out, "password=CAROL_TOK\n")
+
+		// Scenario C: real embedded conflicting URL username still fails closed with quit=true.
+		out, errOut, err = fillInRepo(forkTwoBound, "url=https://wronguser@github.com/acme/app.git\n\n")
+		require.Error(t, err)
+		assert.NotContains(t, out, "BOB_TOK")
+		assert.Contains(t, errOut, "remote URL username conflicts with bound identity")
+
+		// Scenario D: local useHttpPath = false strips path=; helper must fail closed.
+		require.NoError(t, exec.Command(gitPath, "-C", forkUnbound, "config", "--local", "credential.https://github.com.useHttpPath", "false").Run())
+		out, errOut, err = fillInRepo(forkUnbound, "url=https://github.com/other/app.git\n\n")
+		require.Error(t, err)
+		assert.NotContains(t, out, "BOB_TOK")
+		assert.NotContains(t, out, "ALICE_TOK")
+		assert.Contains(t, errOut, "credential.useHttpPath")
+	})
+
+	t.Run("pathless gist.github.com and gist.<ghes> fallback skip parent owner bindings including broken owner identities", func(t *testing.T) {
+		cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+		_, err := cfg.Authentication().Login("github.com", "alice", "ALICE_TOK", "https", false)
+		require.NoError(t, err)
+		_, err = cfg.Authentication().Login("github.com", "bob", "BOB_TOK", "https", false)
+		require.NoError(t, err)
+		require.NoError(t, cfg.Authentication().SwitchUser("github.com", "alice"))
+
+		_, err = cfg.Authentication().Login("ghe.internal", "alice-ghe", "ALICE_GHE_TOK", "https", false)
+		require.NoError(t, err)
+		_, err = cfg.Authentication().Login("ghe.internal", "bob-ghe", "BOB_GHE_TOK", "https", false)
+		require.NoError(t, err)
+		require.NoError(t, cfg.Authentication().SwitchUser("ghe.internal", "alice-ghe"))
+
+		tmpDir := t.TempDir()
+		gc := &git.Client{GitPath: gitPath, GhPath: "gh"}
+		store := identity.NewStore(identity.StoreOptions{
+			ConfigDir:       filepath.Join(tmpDir, "gh-config"),
+			GhPath:          "gh",
+			GitClient:       gc,
+			GlobalGitConfig: filepath.Join(tmpDir, "global.gitconfig"),
+		})
+		repoDir := filepath.Join(tmpDir, "acme-repo")
+		require.NoError(t, os.MkdirAll(repoDir, 0o755))
+		require.NoError(t, exec.Command(gitPath, "-C", repoDir, "init", "-q").Run())
+		require.NoError(t, exec.Command(gitPath, "-C", repoDir, "remote", "add", "origin", "https://github.com/acme/app.git").Run())
+		require.NoError(t, exec.Command(gitPath, "-C", repoDir, "remote", "add", "corp", "https://ghe.internal/acme/app.git").Run())
+
+		_, err = store.CreateIdentity(t.Context(), identity.Identity{Name: "acme-bob", Host: "github.com", Account: "bob"})
+		require.NoError(t, err)
+		require.NoError(t, store.SetBinding(t.Context(), identity.Binding{
+			Identity: "acme-bob", Host: "github.com", Kind: identity.ScopeOwner, Path: "acme",
+		}))
+
+		// Broken owner identity on ghe.internal (delete its identity file on disk
+		// after binding so loading that owner identity would fail if evaluated).
+		_, err = store.CreateIdentity(t.Context(), identity.Identity{Name: "broken-ghe", Host: "ghe.internal", Account: "bob-ghe"})
+		require.NoError(t, err)
+		require.NoError(t, store.SetBinding(t.Context(), identity.Binding{
+			Identity: "broken-ghe", Host: "ghe.internal", Kind: identity.ScopeOwner, Path: "acme",
+		}))
+		require.NoError(t, os.Remove(store.IdentityPath("broken-ghe")))
+
+		cfgFunc := func() (gh.Config, error) { return cfg, nil }
+		resolver := authresolve.New(cfgFunc)
+		resolver.SetScopeProvider(identity.NewScopeProvider(store, gc, func() (string, error) { return repoDir, nil }))
+
+		// 1. Pathless gist.github.com normalizes to github.com; must use active
+		// user alice and NOT infer github.com owner binding acme-bob from cwd.
+		ios1, stdin1, stdout1, stderr1 := iostreams.Test()
+		fmt.Fprint(stdin1, "protocol=https\nhost=gist.github.com\n\n")
+		require.NoError(t, helperRun(&CredentialOptions{
+			IO: ios1, Config: cfgFunc, Resolver: resolver, Operation: "get",
+		}))
+		assert.Contains(t, stdout1.String(), "username=alice\npassword=ALICE_TOK\n")
+		assert.Empty(t, stderr1.String())
+
+		// 2. Pathless gist.ghe.internal falls back to ghe.internal; must skip
+		// the broken owner identity on ghe.internal and resolve active alice-ghe.
+		ios2, stdin2, stdout2, stderr2 := iostreams.Test()
+		fmt.Fprint(stdin2, "protocol=https\nhost=gist.ghe.internal\n\n")
+		require.NoError(t, helperRun(&CredentialOptions{
+			IO: ios2, Config: cfgFunc, Resolver: resolver, Operation: "get",
+		}))
+		assert.Contains(t, stdout2.String(), "username=alice-ghe\npassword=ALICE_GHE_TOK\n")
+		assert.Empty(t, stderr2.String())
 	})
 }
 

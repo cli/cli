@@ -14,6 +14,7 @@ import (
 
 	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/cli/cli/v2/internal/gh"
+	"github.com/cli/cli/v2/internal/identity"
 	pkgauth "github.com/cli/cli/v2/pkg/auth"
 	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/cli/cli/v2/pkg/iostreams"
@@ -112,6 +113,7 @@ func helperRun(opts *CredentialOptions) error {
 	}
 
 	lookupHost := normalizeHTTPSLookupHost(wants["host"])
+	reqOwner, _ := identity.ExtractGitPathOwner(wants["path"])
 	ctx := context.Background()
 	var (
 		res      authresolve.Resolution
@@ -127,9 +129,21 @@ func helperRun(opts *CredentialOptions) error {
 		boundErr   error
 	)
 	if !explicitOverride && !hasEnvToken {
-		boundMatch, hasBound, boundErr = resolveBoundScopeForGitHost(ctx, opts.Resolver.ScopeProvider(), opts.Config, lookupHost)
+		boundMatch, hasBound, boundErr = resolveBoundScopeForGitHost(ctx, opts.Resolver.ScopeProvider(), opts.Config, lookupHost, reqOwner)
 		if boundErr != nil {
+			if _, isAmbig := errors.AsType[*authresolve.AmbiguousOwnerBindingError](boundErr); isAmbig && reqOwner == "" {
+				return failClosedError(opts.IO, fmt.Errorf(
+					"owner bindings for %s require Git credential path (`credential.useHttpPath = true`), but Git omitted `path`; check whether `credential.useHttpPath` is disabled in your Git config, or bind this repository directly with `gh auth use <identity>`",
+					lookupHost,
+				))
+			}
 			return failClosedError(opts.IO, boundErr)
+		}
+		if hasBound && reqOwner == "" && boundMatch.Source == authresolve.SourceBindingOwner {
+			return failClosedError(opts.IO, fmt.Errorf(
+				"owner binding for %s requires Git credential path (`credential.useHttpPath = true`), but Git omitted `path`; check whether `credential.useHttpPath` is disabled in your Git config, or bind this repository directly with `gh auth use <identity>`",
+				boundMatch.Host,
+			))
 		}
 	}
 
@@ -155,7 +169,7 @@ func helperRun(opts *CredentialOptions) error {
 
 		// Resolve directly against boundMatch.Host so a subdomain binding
 		// (such as gist.github.com) never falls back to a parent host's credentials.
-		res, err = resolveDirectGitHost(ctx, opts.Resolver, boundMatch.Host)
+		res, err = resolveDirectGitHost(ctx, opts.Resolver, boundMatch.Host, reqOwner, false)
 		if err != nil {
 			if expiredErr, ok := errors.AsType[*authresolve.ExpiredTokenError](err); ok {
 				return reportExpiredToken(opts.IO, expiredErr.Host, true)
@@ -187,7 +201,7 @@ func helperRun(opts *CredentialOptions) error {
 			Account: wants["username"],
 			Source:  authresolve.SourceFlag,
 		})
-		res, err = resolveGitHost(ctx, userResolver, opts.Config, lookupHost)
+		res, err = resolveGitHost(ctx, userResolver, opts.Config, lookupHost, reqOwner)
 		if err != nil {
 			if expiredErr, ok := errors.AsType[*authresolve.ExpiredTokenError](err); ok {
 				return reportExpiredToken(opts.IO, expiredErr.Host, false)
@@ -197,7 +211,7 @@ func helperRun(opts *CredentialOptions) error {
 				// without a users map, so UsersForHost is empty. If ActiveUser
 				// matches wants["username"], fall back to the active resolver.
 				if matchesLegacySingleAccount(opts.Config, notFound.Host, wants["username"]) {
-					res, err = resolveGitHost(ctx, opts.Resolver, opts.Config, lookupHost)
+					res, err = resolveGitHost(ctx, opts.Resolver, opts.Config, lookupHost, reqOwner)
 					if err != nil {
 						if expiredErr, ok := errors.AsType[*authresolve.ExpiredTokenError](err); ok {
 							return reportExpiredToken(opts.IO, expiredErr.Host, false)
@@ -214,7 +228,7 @@ func helperRun(opts *CredentialOptions) error {
 			}
 		}
 	} else {
-		res, err = resolveGitHost(ctx, opts.Resolver, opts.Config, lookupHost)
+		res, err = resolveGitHost(ctx, opts.Resolver, opts.Config, lookupHost, reqOwner)
 		if err != nil {
 			_, isBoundMissing := errors.AsType[*authresolve.BoundAccountMissingError](err)
 			failClosed := explicitOverride || isBoundMissing
@@ -231,7 +245,7 @@ func helperRun(opts *CredentialOptions) error {
 		// all accounts on a bound GHES host were logged out, fail closed.
 		overrideFoundNoCredential := explicitOverride && !hasEnvToken && res.Credential.Token == "" && res.RefreshStatus != gh.RefreshStatusExpired
 		if overrideFoundNoCredential {
-			boundForOverride, hasBoundForOverride, overrideBoundErr := resolveBoundScopeForGitHost(ctx, opts.Resolver.ScopeProvider(), opts.Config, lookupHost)
+			boundForOverride, hasBoundForOverride, overrideBoundErr := resolveBoundScopeForGitHost(ctx, opts.Resolver.ScopeProvider(), opts.Config, lookupHost, reqOwner)
 			if overrideBoundErr != nil {
 				return failClosedError(opts.IO, overrideBoundErr)
 			}
@@ -400,14 +414,28 @@ func gitCredentialHostCandidates(fullConfig func() (gh.Config, error), lookupHos
 }
 
 // resolveBoundScopeForGitHost checks whether sp binds the current working
-// directory for lookupHost (or its parent host when gist.<host> is not directly
-// configured in hosts.yml/keyring).
-func resolveBoundScopeForGitHost(ctx context.Context, sp authresolve.ScopeProvider, fullConfig func() (gh.Config, error), lookupHost string) (authresolve.ScopeMatch, bool, error) {
+// directory or owner for lookupHost (or its parent host when gist.<host> is not
+// directly configured in hosts.yml/keyring). Owner bindings on a parent host do
+// not apply to gist.<host>.
+func resolveBoundScopeForGitHost(ctx context.Context, sp authresolve.ScopeProvider, fullConfig func() (gh.Config, error), lookupHost, owner string) (authresolve.ScopeMatch, bool, error) {
 	if lookupHost == "" {
 		return authresolve.ScopeMatch{}, false, nil
 	}
 	for _, h := range gitCredentialHostCandidates(fullConfig, lookupHost) {
-		match, ok, err := sp.ResolveScope(ctx, h)
+		isGistParentFallback := strings.HasPrefix(strings.ToLower(lookupHost), "gist.") && !strings.EqualFold(h, lookupHost)
+		var (
+			match authresolve.ScopeMatch
+			ok    bool
+			err   error
+		)
+		switch {
+		case isGistParentFallback:
+			match, ok, err = sp.ResolvePathScope(ctx, h)
+		case owner != "":
+			match, ok, err = sp.ResolveScopeForOwner(ctx, h, owner)
+		default:
+			match, ok, err = sp.ResolveScope(ctx, h)
+		}
 		if err != nil {
 			return authresolve.ScopeMatch{}, false, err
 		}
@@ -459,10 +487,11 @@ func hasDirectConfiguredHost(fullConfig func() (gh.Config, error), host string) 
 // "gist." prefix stripped only when a gist host genuinely has no direct
 // authentication configured. It disables api_host reverse mapping because
 // api_host applies only to API requests.
-func resolveGitHost(ctx context.Context, resolver *authresolve.Resolver, fullConfig func() (gh.Config, error), host string) (authresolve.Resolution, error) {
-	res, err := resolveDirectGitHost(ctx, resolver, host)
-	stripped, isGist := authresolve.GistParentHost(host)
-	if !isGist {
+func resolveGitHost(ctx context.Context, resolver *authresolve.Resolver, fullConfig func() (gh.Config, error), host, owner string) (authresolve.Resolution, error) {
+	stripped, isGistHost := authresolve.GistParentHost(host)
+	disableOwnerScope := isGistHost && (owner == "" || !strings.EqualFold(ghauth.NormalizeHostname(host), host))
+	res, err := resolveDirectGitHost(ctx, resolver, host, owner, disableOwnerScope)
+	if !isGistHost {
 		return res, err
 	}
 	// Do not fall back to the parent host on errors (such as expired tokens,
@@ -484,19 +513,33 @@ func resolveGitHost(ctx context.Context, resolver *authresolve.Resolver, fullCon
 		return res, nil
 	}
 	if sp := resolver.ScopeProvider(); sp != nil {
-		if _, hasExactBinding, scopeErr := sp.ResolveScope(ctx, host); scopeErr != nil {
+		var (
+			hasExactBinding bool
+			scopeErr        error
+		)
+		if owner != "" {
+			_, hasExactBinding, scopeErr = sp.ResolveScopeForOwner(ctx, host, owner)
+		} else {
+			_, hasExactBinding, scopeErr = sp.ResolveScope(ctx, host)
+		}
+		if scopeErr != nil {
 			return authresolve.Resolution{}, scopeErr
-		} else if hasExactBinding {
+		}
+		if hasExactBinding {
 			return res, nil
 		}
 	}
-	return resolveDirectGitHost(ctx, resolver, stripped)
+	// Owner bindings on a parent host do not apply to gist.<host>; skip owner
+	// scope inference when falling back to the parent host.
+	return resolveDirectGitHost(ctx, resolver, stripped, "", true)
 }
 
-func resolveDirectGitHost(ctx context.Context, resolver *authresolve.Resolver, host string) (authresolve.Resolution, error) {
+func resolveDirectGitHost(ctx context.Context, resolver *authresolve.Resolver, host, owner string, disableOwnerScope bool) (authresolve.Resolution, error) {
 	res, err := resolver.ResolveWithRefresh(ctx, authresolve.Target{
-		Host:           host,
-		DisableAPIHost: true,
+		Host:              host,
+		Owner:             owner,
+		DisableAPIHost:    true,
+		DisableOwnerScope: disableOwnerScope,
 	})
 	if err != nil && !errors.Is(err, pkgauth.ErrMustAbort) {
 		return res, nil

@@ -739,6 +739,11 @@ func TestScopeProviderOwnerResolutionAndPrecedence(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "beta-id", match.Identity)
 
+	// ResolvePathScope skips ambiguous owner bindings while still resolving directory/repo bindings.
+	_, ok, err = spAmbig.ResolvePathScope(ctx, "github.com")
+	require.NoError(t, err)
+	assert.False(t, ok)
+
 	// Directory binding beats owner binding.
 	spDir := NewScopeProvider(store, gc, func() (string, error) { return dirChildRepo, nil })
 	match, ok, err = spDir.ResolveScope(ctx, "github.com")
