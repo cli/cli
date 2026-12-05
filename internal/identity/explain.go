@@ -139,6 +139,7 @@ type ExplainGitProvenance struct {
 	AuthConfigPath         string               `json:"authConfigPath,omitempty"`
 	EffectiveUsername      *ExplainGitEntry     `json:"effectiveUsername,omitempty"`
 	CredentialHelpers      []ExplainGitEntry    `json:"credentialHelpers,omitempty"`
+	ConditionalHelpers     []ExplainGitEntry    `json:"conditionalHelpers,omitempty"`
 	BlockingConflicts      []ExplainGitConflict `json:"blockingConflicts,omitempty"`
 	SSHRemotes             []ExplainSSHRemote   `json:"sshRemotes,omitempty"`
 }
@@ -193,9 +194,10 @@ func Explain(ctx context.Context, opts ExplainOptions) (ExplainReport, error) {
 	probe, probeErr := probeGitRepo(ctx, gitClient, cwdCanon)
 	scope := buildExplainScope(cwdCanon, probe, probeErr == nil)
 
-	// Load bindings without aborting early so higher-precedence env_token and
-	// GH_ACCOUNT overrides still resolve even if auth.gitconfig is unreadable.
-	snap, snapErr := store.LoadSnapshot(ctx)
+	// Load bindings lock-free without creating identities.lock and without
+	// aborting early so higher-precedence env_token and GH_ACCOUNT overrides
+	// still resolve even if auth.gitconfig is unreadable or on read-only dirs.
+	snap, snapErr := store.LoadSnapshotReadOnly()
 
 	host, err := resolveExplainHost(ctx, opts, gitClient, cwdCanon, scope, snap, probe, probeErr == nil)
 	if err != nil {
@@ -670,8 +672,54 @@ func evalActiveAccountLevel(authCfg gh.AuthConfig, host string) ExplainPrecedenc
 		level.Present = true
 		level.Account = activeUser
 		level.Status = ExplainStatusLoggedIn
+		return level
+	}
+	// Legacy host-level oauth_token or unkeyed keyring tokens can authenticate
+	// without a saved username.
+	if _, ok := readStoredActiveTokenReadOnly(authCfg, host); ok {
+		level.Present = true
+		level.Status = ExplainStatusLoggedIn
+		level.Detail = "stored token (username unknown)"
 	}
 	return level
+}
+
+// readStoredActiveTokenReadOnly reads a stored (non-environment) active
+// credential for host using the same exact-host rules as authresolve's active
+// tier, without triggering OAuth token refresh.
+func readStoredActiveTokenReadOnly(authCfg gh.AuthConfig, host string) (gh.Credential, bool) {
+	if !strings.EqualFold(ghauth.NormalizeHostname(host), host) {
+		if reader, ok := authCfg.(exactHostTokenReader); ok {
+			if tok, found := reader.HostOAuthToken(host); found && tok != "" {
+				return gh.Credential{Token: tok, Source: gh.TokenSourceOAuthToken}, true
+			}
+		}
+		if tok, err := authCfg.TokenFromKeyring(host); err == nil && tok != "" {
+			return gh.Credential{Token: tok, Source: gh.TokenSourceKeyring}, true
+		}
+		return gh.Credential{}, false
+	}
+
+	// If an env token is set for host, ActiveToken would return the env token
+	// instead of stored credentials; check direct host-level and keyring storage
+	// first so env vars never masquerade as a stored active token.
+	if _, hasEnv := authCfg.EnvToken(host); hasEnv {
+		if reader, ok := authCfg.(exactHostTokenReader); ok {
+			if tok, found := reader.HostOAuthToken(host); found && tok != "" {
+				return gh.Credential{Token: tok, Source: gh.TokenSourceOAuthToken}, true
+			}
+		}
+		if tok, err := authCfg.TokenFromKeyring(host); err == nil && tok != "" {
+			return gh.Credential{Token: tok, Source: gh.TokenSourceKeyring}, true
+		}
+		return gh.Credential{}, false
+	}
+
+	cred := authCfg.ActiveToken(host)
+	if cred.Token == "" || strings.HasSuffix(cred.Source, "_TOKEN") {
+		return gh.Credential{}, false
+	}
+	return cred, true
 }
 
 func resolveBindingAccountState(store *Store, authCfg gh.AuthConfig, snap StoreSnapshot, b Binding) (status, account, warning string) {
@@ -715,6 +763,7 @@ func verifyEffectiveCredentialReadOnly(authCfg gh.AuthConfig, host string, effec
 	if effective.Status != ExplainStatusLoggedIn {
 		return ""
 	}
+	now := time.Now()
 	switch effective.Source {
 	case ExplainLevelInvocationOverride, ExplainLevelRepositoryBinding, ExplainLevelDirectoryBinding:
 		if effective.Account != "" {
@@ -723,52 +772,60 @@ func verifyEffectiveCredentialReadOnly(authCfg gh.AuthConfig, host string, effec
 				if err != nil || cred.Token == "" {
 					return fmt.Sprintf("stored token for %s account %q could not be read; run `gh auth login --hostname %s`", host, matched, host)
 				}
-				if isRefreshTokenExpired(cred) {
-					return (&authresolve.ExpiredTokenError{Host: host, Account: matched}).Error()
-				}
+				return checkCredentialExpiryWarning(host, matched, cred, now)
 			}
 		}
 		return ""
 	case ExplainLevelActiveAccount:
 		// Match authresolve's active-account tier: exact-key storage for
 		// subdomain hosts that go-gh would normalize away, otherwise ActiveToken
-		// (which covers both users.<active> and host-level oauth_token).
+		// (which covers users.<active>, refreshable slots, and host-level oauth_token).
 		if !strings.EqualFold(ghauth.NormalizeHostname(host), host) {
 			if effective.Account != "" {
 				if storedHost, matched, found := findSavedUserWithHost(authCfg, host, effective.Account); found {
 					if cred, err := authCfg.TokenForUser(storedHost, matched); err == nil && cred.Token != "" {
-						if isRefreshTokenExpired(cred) {
-							return (&authresolve.ExpiredTokenError{Host: host, Account: matched}).Error()
-						}
-						return ""
+						return checkCredentialExpiryWarning(host, matched, cred, now)
 					}
 				}
 			}
-			if reader, ok := authCfg.(exactHostTokenReader); ok {
-				if tok, found := reader.HostOAuthToken(host); found && tok != "" {
-					return ""
-				}
-			}
-			if tok, err := authCfg.TokenFromKeyring(host); err == nil && tok != "" {
-				return ""
+			if cred, ok := readStoredActiveTokenReadOnly(authCfg, host); ok {
+				return checkCredentialExpiryWarning(host, effective.Account, cred, now)
 			}
 			return fmt.Sprintf("stored token for %s could not be read; run `gh auth login --hostname %s`", host, host)
 		}
-		cred := authCfg.ActiveToken(host)
-		if cred.Token == "" {
+		cred, ok := readStoredActiveTokenReadOnly(authCfg, host)
+		if !ok {
 			return fmt.Sprintf("stored token for %s could not be read; run `gh auth login --hostname %s`", host, host)
 		}
-		if isRefreshTokenExpired(cred) {
-			return (&authresolve.ExpiredTokenError{Host: host, Account: effective.Account}).Error()
-		}
-		return ""
+		return checkCredentialExpiryWarning(host, effective.Account, cred, now)
 	default:
 		return ""
 	}
 }
 
-func isRefreshTokenExpired(cred gh.Credential) bool {
-	return cred.IsRefreshable() && cred.RefreshTokenExpiresAt != nil && !cred.RefreshTokenExpiresAt.After(time.Now())
+// checkCredentialExpiryWarning distinguishes an already-expired credential
+// (access token expired with no valid refresh token) from a refresh token that
+// has expired while the current access token is still valid.
+func checkCredentialExpiryWarning(host, account string, cred gh.Credential, now time.Time) string {
+	accessExpired := cred.ExpiresAt != nil && !cred.ExpiresAt.After(now)
+	refreshExpired := cred.IsRefreshable() && cred.RefreshTokenExpiresAt != nil && !cred.RefreshTokenExpiresAt.After(now)
+
+	if accessExpired && (!cred.IsRefreshable() || refreshExpired) {
+		return (&authresolve.ExpiredTokenError{Host: host, Account: account}).Error()
+	}
+	if refreshExpired {
+		if account != "" {
+			return fmt.Sprintf(
+				"refresh token for %s account %s has expired; the current access token is still valid, but future automatic renewal will require `gh auth login --hostname %s`",
+				host, account, host,
+			)
+		}
+		return fmt.Sprintf(
+			"refresh token for %s has expired; the current access token is still valid, but future automatic renewal will require `gh auth login --hostname %s`",
+			host, host,
+		)
+	}
+	return ""
 }
 
 type orderedExplainHelper struct {
@@ -826,11 +883,12 @@ func inspectLiveGitProvenance(
 	}
 
 	// Inspect global auth.gitconfig inclusion, host-wide effective username
-	// (declaration-order last-value-wins, with empty value clearing), and
-	// sanitized active credential helper chain in exact declaration order.
+	// (declaration-order last-value-wins, with empty value clearing), active
+	// host/wildcard credential helpers, and path/user-scoped conditional helpers.
 	var (
-		effectiveUser    *ExplainGitEntry
-		survivingHelpers []orderedExplainHelper
+		effectiveUser      *ExplainGitEntry
+		hostHelpers        []ExplainGitEntry
+		conditionalHelpers []orderedExplainHelper
 	)
 
 	for _, e := range entries {
@@ -864,11 +922,11 @@ func inspectLiveGitProvenance(
 		if m.attr == "helper" {
 			if m.kind == credMatchPath {
 				if strings.TrimSpace(e.value) == "" {
-					survivingHelpers = slices.DeleteFunc(survivingHelpers, func(h orderedExplainHelper) bool {
+					conditionalHelpers = slices.DeleteFunc(conditionalHelpers, func(h orderedExplainHelper) bool {
 						return h.rawKey == e.key
 					})
 				} else {
-					survivingHelpers = append(survivingHelpers, orderedExplainHelper{
+					conditionalHelpers = append(conditionalHelpers, orderedExplainHelper{
 						rawKey: e.key,
 						entry: ExplainGitEntry{
 							Scope:  e.scope,
@@ -882,27 +940,26 @@ func inspectLiveGitProvenance(
 				continue
 			}
 			if strings.TrimSpace(e.value) == "" {
-				survivingHelpers = nil
+				hostHelpers = nil
+				conditionalHelpers = nil
 			} else {
-				survivingHelpers = append(survivingHelpers, orderedExplainHelper{
-					rawKey: e.key,
-					entry: ExplainGitEntry{
-						Scope:  e.scope,
-						Origin: e.origin,
-						Key:    safeKey,
-						Value:  sanitizedExplainHelperValue(isWindowsPlatform, e.value),
-						IsGH:   isGHHelperValue(isWindowsPlatform, e.value),
-					},
+				hostHelpers = append(hostHelpers, ExplainGitEntry{
+					Scope:  e.scope,
+					Origin: e.origin,
+					Key:    safeKey,
+					Value:  sanitizedExplainHelperValue(isWindowsPlatform, e.value),
+					IsGH:   isGHHelperValue(isWindowsPlatform, e.value),
 				})
 			}
 		}
 	}
 
 	prov.EffectiveUsername = effectiveUser
-	if len(survivingHelpers) > 0 {
-		prov.CredentialHelpers = make([]ExplainGitEntry, len(survivingHelpers))
-		for i, h := range survivingHelpers {
-			prov.CredentialHelpers[i] = h.entry
+	prov.CredentialHelpers = hostHelpers
+	if len(conditionalHelpers) > 0 {
+		prov.ConditionalHelpers = make([]ExplainGitEntry, len(conditionalHelpers))
+		for i, h := range conditionalHelpers {
+			prov.ConditionalHelpers[i] = h.entry
 		}
 	}
 
