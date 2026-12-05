@@ -14,6 +14,7 @@ import (
 
 	"github.com/cli/cli/v2/internal/config"
 	"github.com/cli/cli/v2/internal/featureflags"
+	ghConfig "github.com/cli/go-gh/v2/pkg/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -416,6 +417,42 @@ hosts:
 		assert.Equal(t, exitError, runFeatureFlagRefreshWorkerMain(&debugStderr))
 		assert.Contains(t, debugStderr.String(), "must use https for non-loopback hosts")
 	})
+
+	t.Run("worker main records attempt failure and logs only under GH_DEBUG when config load fails", func(t *testing.T) {
+		cacheRoot := t.TempDir()
+		t.Setenv("XDG_CACHE_HOME", cacheRoot)
+		t.Setenv("LOCALAPPDATA", cacheRoot)
+		t.Setenv(featureflags.ServerURLEnvVar, "")
+
+		cacheDir := ghConfig.CacheDir()
+		req, beginErr := featureflags.BeginRefresh(cacheDir, "")
+		require.NoError(t, beginErr)
+		require.NotNil(t, req)
+		t.Setenv(featureFlagAttemptEnvVar, req.AttemptID())
+
+		origRead := ghConfig.Read
+		ghConfig.Read = func(_ *ghConfig.Config) (*ghConfig.Config, error) {
+			return nil, errors.New("malformed config.yml")
+		}
+		t.Cleanup(func() { ghConfig.Read = origRead })
+
+		t.Setenv("GH_DEBUG", "")
+		t.Setenv("DEBUG", "1")
+		var quietStderr bytes.Buffer
+		assert.Equal(t, exitError, runFeatureFlagRefreshWorkerMain(&quietStderr))
+		assert.Empty(t, quietStderr.String())
+
+		// Cooldown marker now holds the recorded config-load failure for this attempt.
+		nextReq, nextErr := featureflags.BeginRefresh(cacheDir, "")
+		assert.Nil(t, nextReq)
+		require.ErrorContains(t, nextErr, "malformed config.yml")
+
+		t.Setenv("GH_DEBUG", "1")
+		var debugStderr bytes.Buffer
+		assert.Equal(t, exitError, runFeatureFlagRefreshWorkerMain(&debugStderr))
+		assert.Contains(t, debugStderr.String(), "feature flag refresh failed to load config")
+		assert.Contains(t, debugStderr.String(), "malformed config.yml")
+	})
 }
 
 func TestResolveWorkerExecutable(t *testing.T) {
@@ -468,6 +505,16 @@ func TestPrepareFeatureFlagWorkerEnv(t *testing.T) {
 	physicalCWD, err := filepath.EvalSymlinks(cwdDir)
 	require.NoError(t, err)
 
+	wantAbs := func(t *testing.T, rel string) string {
+		t.Helper()
+		if runtime.GOOS == "windows" {
+			abs, absErr := filepath.Abs(rel)
+			require.NoError(t, absErr)
+			return abs
+		}
+		return filepath.Join(physicalCWD, rel)
+	}
+
 	toMap := func(t *testing.T, entries []string) map[string]string {
 		t.Helper()
 		m := make(map[string]string, len(entries))
@@ -490,6 +537,7 @@ func TestPrepareFeatureFlagWorkerEnv(t *testing.T) {
 			"XDG_CONFIG_HOME=./rel-xdg-cfg",
 			"XDG_CACHE_HOME=rel-cache",
 			"HOME=rel-home",
+			"TMPDIR=rel-tmp",
 			featureFlagAttemptEnvVar + "=stale-attempt",
 		}
 
@@ -504,11 +552,12 @@ func TestPrepareFeatureFlagWorkerEnv(t *testing.T) {
 		assert.Equal(t, "new-attempt-42", envMap[featureFlagAttemptEnvVar])
 		assert.Equal(t, "1", envMap[featureFlagEnvTokenMarker])
 
-		assert.Equal(t, filepath.Join(physicalCWD, "rel-config"), envMap["GH_CONFIG_DIR"])
-		assert.Equal(t, filepath.Join(physicalCWD, "rel-xdg-cfg"), envMap["XDG_CONFIG_HOME"])
-		assert.Equal(t, filepath.Join(physicalCWD, "rel-cache"), envMap["XDG_CACHE_HOME"])
+		assert.Equal(t, wantAbs(t, "rel-config"), envMap["GH_CONFIG_DIR"])
+		assert.Equal(t, wantAbs(t, "./rel-xdg-cfg"), envMap["XDG_CONFIG_HOME"])
+		assert.Equal(t, wantAbs(t, "rel-cache"), envMap["XDG_CACHE_HOME"])
 		if runtime.GOOS != "windows" {
-			assert.Equal(t, filepath.Join(physicalCWD, "rel-home"), envMap["HOME"])
+			assert.Equal(t, wantAbs(t, "rel-home"), envMap["HOME"])
+			assert.Equal(t, wantAbs(t, "rel-tmp"), envMap["TMPDIR"])
 		}
 
 		// Verify workerLookupEnv preserves active-account env-token exclusion without any secret.
@@ -559,6 +608,7 @@ func TestPrepareFeatureFlagWorkerEnv(t *testing.T) {
 		got, prepErr := prepareFeatureFlagWorkerEnv([]string{
 			"GH_CONFIG_DIR=../valid",
 			"HOME=../valid",
+			"TMPDIR=../valid",
 		}, "attempt-sym")
 		require.NoError(t, prepErr)
 		envMap := toMap(t, got)
@@ -567,6 +617,7 @@ func TestPrepareFeatureFlagWorkerEnv(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, wantSibling, envMap["GH_CONFIG_DIR"])
 		assert.Equal(t, wantSibling, envMap["HOME"])
+		assert.Equal(t, wantSibling, envMap["TMPDIR"])
 	})
 }
 

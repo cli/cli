@@ -229,7 +229,7 @@ func isWorkerPathEnvVar(key string) bool {
 			envKeyEqual(key, "AppData") ||
 			envKeyEqual(key, "LocalAppData")
 	}
-	return envKeyEqual(key, "HOME")
+	return envKeyEqual(key, "HOME") || envKeyEqual(key, "TMPDIR")
 }
 
 // prepareFeatureFlagWorkerEnv strips raw GitHub auth token variables, records a
