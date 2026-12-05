@@ -537,6 +537,36 @@ func TestNewGitClient(t *testing.T) {
 			assert.Equal(t, ios.ErrOut, c.Stderr)
 		})
 	}
+
+	t.Run("AuthEnv propagates selected account only when multi-account is enabled", func(t *testing.T) {
+		ios, _, _, _ := iostreams.Test()
+		cfgFunc := func() (gh.Config, error) { return config.NewMockConfig(), nil }
+		resolver := authresolve.New(cfgFunc)
+		resolver.SetSelection(authresolve.Selection{Account: "bob", Source: authresolve.SourceFlag})
+		f := &cmdutil.Factory{
+			IOStreams:       ios,
+			Config:          cfgFunc,
+			AccountResolver: resolver,
+			ExecutablePath:  "gh",
+		}
+		c := newGitClient(f)
+		require.NotNil(t, c.AuthEnv)
+
+		t.Setenv(cmdutil.EnvExperimentalMultiAccount, "")
+		env, err := c.AuthEnv()
+		require.NoError(t, err)
+		assert.Nil(t, env)
+
+		t.Setenv(cmdutil.EnvExperimentalMultiAccount, "1")
+		env, err = c.AuthEnv()
+		require.NoError(t, err)
+		assert.Equal(t, []string{"GH_ACCOUNT=bob"}, env)
+
+		resolver.SetSelection(authresolve.Selection{})
+		env, err = c.AuthEnv()
+		require.NoError(t, err)
+		assert.Nil(t, env)
+	})
 }
 
 func defaultConfig() *ghmock.ConfigMock {

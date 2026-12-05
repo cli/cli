@@ -106,9 +106,17 @@ func TestNewCmdCopilot(t *testing.T) {
 				CopilotArgs: []string{"--help"},
 			},
 		},
+		{
+			name: "preserves --account passed after copilot subcommand",
+			args: "--account prod -p hello",
+			wantOpts: CopilotOptions{
+				CopilotArgs: []string{"--account", "prod", "-p", "hello"},
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(cmdutil.EnvExperimentalMultiAccount, "1")
 			f := &cmdutil.Factory{}
 
 			argv, err := shlex.Split(tt.args)
@@ -143,6 +151,37 @@ func TestNewCmdCopilot(t *testing.T) {
 			assert.Equal(t, tt.wantOpts.Remove, gotOpts.Remove, "opts.Remove not as expected")
 		})
 	}
+}
+
+func TestRunCopilotPropagatesAccountEnv(t *testing.T) {
+	t.Setenv("GH_ACCOUNT", "ambient-alice")
+
+	origFind := findCopilotBinaryFunc
+	origRun := runExternalCmdFunc
+	t.Cleanup(func() {
+		findCopilotBinaryFunc = origFind
+		runExternalCmdFunc = origRun
+	})
+
+	var capturedCmd *exec.Cmd
+	findCopilotBinaryFunc = func() string { return "/usr/local/bin/copilot" }
+	runExternalCmdFunc = func(cmd *exec.Cmd) error {
+		capturedCmd = cmd
+		return nil
+	}
+
+	ios, _, _, _ := iostreams.Test()
+	err := runCopilot(&CopilotOptions{
+		IO:          ios,
+		CopilotArgs: []string{"-p", "hi"},
+		AccountEnv:  func() []string { return []string{"GH_ACCOUNT=bob"} },
+	})
+	require.NoError(t, err)
+	require.NotNil(t, capturedCmd)
+	assert.Contains(t, capturedCmd.Env, "COPILOT_GH=true")
+	assert.Contains(t, capturedCmd.Env, "GH_ACCOUNT=bob")
+	assert.NotContains(t, capturedCmd.Env, "GH_ACCOUNT=ambient-alice")
+	assert.Equal(t, "ambient-alice", os.Getenv("GH_ACCOUNT"))
 }
 
 func TestRemoveCopilot(t *testing.T) {

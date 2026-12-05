@@ -192,6 +192,13 @@ func Main() exitCode {
 		expandedArgs = append(expandedArgs, "--help")
 	}
 
+	if preparedArgs, targetCmd, err := cmdutil.PrepareAccountArgs(rootCmd, cmdFactory, expandedArgs); err != nil {
+		printError(stderr, ioStreams.ColorScheme(), err, targetCmd, hasDebug, invokingAgent != "")
+		return exitError
+	} else {
+		expandedArgs = preparedArgs
+	}
+
 	if cfgErr == nil {
 		cfg.Authentication().SetTelemetryCommand(telemetryCommandPath(rootCmd, expandedArgs))
 	}
