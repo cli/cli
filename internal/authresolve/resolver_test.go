@@ -952,4 +952,44 @@ func TestResolverAPIHostPreservesSubdomainStorageKeyOnActivePath(t *testing.T) {
 		assert.Equal(t, "alice", res.Account)
 		assert.Equal(t, "TOK_GITHUB", res.Credential.Token)
 	})
+
+	t.Run("DisableAPIHost fails closed on logged-out subdomain binding without leaking github.com token", func(t *testing.T) {
+		for _, subHost := range []string{"garage.github.com", "gist.github.com"} {
+			t.Run(subHost, func(t *testing.T) {
+				cfg, _ := config.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "bob", "TOK_GITHUB_BOB", "", false)
+				require.NoError(t, err)
+
+				r := New(func() (gh.Config, error) { return cfg, nil })
+				r.SetScopeProvider(&stubScopeProvider{
+					matches: map[string]ScopeMatch{
+						subHost: {
+							Identity:  "sub-bob",
+							Host:      subHost,
+							Account:   "bob",
+							Source:    SourceRepository,
+							ScopePath: "/sub/repo/.git",
+						},
+					},
+				})
+
+				_, err = r.Resolve(context.Background(), Target{Host: subHost, DisableAPIHost: true})
+				var missingErr *BoundAccountMissingError
+				require.ErrorAs(t, err, &missingErr)
+				assert.Equal(t, subHost, missingErr.Host)
+				assert.Equal(t, "bob", missingErr.Account)
+			})
+		}
+	})
+}
+
+func TestFormatUnsetCommandForOS(t *testing.T) {
+	assert.Equal(t, "gh auth use --unset --hostname github.com",
+		formatUnsetCommandForOS(false, SourceRepository, "/repo/.git", "github.com"))
+	assert.Equal(t, "gh auth use --unset --directory '/tmp/my work' --hostname github.com",
+		formatUnsetCommandForOS(false, SourceDirectory, "/tmp/my work", "github.com"))
+	assert.Equal(t, `gh auth use --unset --directory "C:\My Work" --hostname github.com`,
+		formatUnsetCommandForOS(true, SourceDirectory, `C:\My Work`, "github.com"))
+	assert.Equal(t, `gh auth use --unset --directory C:\work --hostname github.com`,
+		formatUnsetCommandForOS(true, SourceDirectory, `C:\work`, "github.com"))
 }

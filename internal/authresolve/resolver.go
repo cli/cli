@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"github.com/cli/cli/v2/internal/keyring"
 	ghauth "github.com/cli/go-gh/v2/pkg/auth"
 	ghconfig "github.com/cli/go-gh/v2/pkg/config"
+	shellquote "github.com/kballard/go-shellquote"
 )
 
 // Source describes how an account or credential was chosen for a host.
@@ -140,9 +142,44 @@ func (e *BoundAccountMissingError) Error() string {
 		scopeLabel = "directory"
 	}
 	return fmt.Sprintf(
-		"identity %q binds this %s to %s account %q, which is not logged in; run `gh auth login --hostname %s` or `gh auth use --unset`",
-		e.Identity, scopeLabel, e.Host, e.Account, e.Host,
+		"identity %q binds this %s to %s account %q, which is not logged in; run `gh auth login --hostname %s` or `%s`",
+		e.Identity, scopeLabel, e.Host, e.Account, e.Host, FormatUnsetCommand(e.Source, e.ScopePath, e.Host),
 	)
+}
+
+// FormatUnsetCommand returns the shell-quoted `gh auth use --unset` command
+// targeting the given binding scope and host.
+func FormatUnsetCommand(src Source, scopePath, host string) string {
+	return formatUnsetCommandForOS(runtime.GOOS == "windows", src, scopePath, host)
+}
+
+func formatUnsetCommandForOS(isWindows bool, src Source, scopePath, host string) string {
+	args := []string{"gh", "auth", "use", "--unset"}
+	if src == SourceDirectory && scopePath != "" {
+		args = append(args, "--directory", scopePath)
+	}
+	if host != "" {
+		args = append(args, "--hostname", host)
+	}
+	if !isWindows {
+		return shellquote.Join(args...)
+	}
+	quoted := make([]string, len(args))
+	for i, arg := range args {
+		quoted[i] = quoteWindowsArg(arg)
+	}
+	return strings.Join(quoted, " ")
+}
+
+func quoteWindowsArg(arg string) string {
+	if arg == "" {
+		return `""`
+	}
+	if !strings.ContainsAny(arg, " \t\n\r&|<>^%\"'()") {
+		return arg
+	}
+	escaped := strings.ReplaceAll(arg, `"`, `\"`)
+	return `"` + escaped + `"`
 }
 
 // ExpiredTokenError is returned when a selected or bound account's refresh
@@ -474,11 +511,27 @@ func resolveCanonicalHost(ctx context.Context, auth AuthProvider, host string, d
 	normalized := ghauth.NormalizeHostname(host)
 	if disableAPIHost {
 		// Preserve exact subdomain host storage keys (for example
-		// "garage.github.com") when credentials or accounts are configured
-		// directly under that host rather than collapsing to "github.com".
+		// "garage.github.com" or "gist.github.com") when credentials, accounts,
+		// or a persistent binding exist directly under that host rather than
+		// collapsing to "github.com". Check EnvToken first so GH_TOKEN-only
+		// invocations never touch the OS keyring.
 		lower := strings.ToLower(host)
-		if lower != normalized && hasExactStoredHostConfig(auth, lower) {
-			return lower, true, nil, nil
+		if lower != normalized {
+			if _, hasEnv := auth.EnvToken(lower); hasEnv {
+				return normalized, false, nil, nil
+			}
+			if hasExactStoredHostConfig(auth, lower) {
+				return lower, true, nil, nil
+			}
+			if scopeProvider != nil {
+				scopeMatch, matchedScope, scopeErr := scopeProvider.ResolveScope(ctx, lower)
+				if scopeErr != nil {
+					return "", false, nil, scopeErr
+				}
+				if matchedScope && scopeMatchesHost(scopeMatch.Host, lower) {
+					return lower, true, &scopeMatch, nil
+				}
+			}
 		}
 		return normalized, false, nil, nil
 	}

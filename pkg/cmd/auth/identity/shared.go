@@ -1,11 +1,9 @@
 package identity
 
 import (
-	"slices"
-	"strings"
-
 	"github.com/cli/cli/v2/internal/gh"
 	idstore "github.com/cli/cli/v2/internal/identity"
+	authshared "github.com/cli/cli/v2/pkg/cmd/auth/shared"
 	"github.com/cli/cli/v2/pkg/cmdutil"
 )
 
@@ -68,70 +66,20 @@ func buildIdentityExport(store *idstore.Store, id idstore.Identity, bindings []i
 	}
 }
 
-// matchingHostKeys returns host followed by any distinct known host keys in
-// authCfg that match host case-insensitively, sorted deterministically.
-func matchingHostKeys(authCfg gh.AuthConfig, host string) []string {
-	var extras []string
-	seen := map[string]struct{}{host: {}}
-	for _, known := range authCfg.Hosts() {
-		if _, exists := seen[known]; exists {
-			continue
-		}
-		if strings.EqualFold(known, host) {
-			seen[known] = struct{}{}
-			extras = append(extras, known)
-		}
-	}
-	slices.Sort(extras)
-	return append([]string{host}, extras...)
-}
-
-// loggedInUsersForHost returns all saved account logins across host and any
-// case-equivalent host keys in authCfg, deduplicated case-insensitively
-// (preferring the normalized host key's entries first) and sorted
-// alphabetically.
 func loggedInUsersForHost(authCfg gh.AuthConfig, host string) []string {
-	seen := map[string]struct{}{}
-	var merged []string
-	for _, key := range matchingHostKeys(authCfg, host) {
-		users := slices.Clone(authCfg.UsersForHost(key))
-		slices.Sort(users)
-		for _, u := range users {
-			lower := strings.ToLower(u)
-			if _, exists := seen[lower]; exists {
-				continue
-			}
-			seen[lower] = struct{}{}
-			merged = append(merged, u)
-		}
-	}
-	slices.Sort(merged)
-	return merged
+	return authshared.LoggedInUsersForHost(authCfg, host)
 }
 
-// activeUserForHost returns the active user for host or its first matching
-// case-equivalent host key.
 func activeUserForHost(authCfg gh.AuthConfig, host string) string {
-	for _, key := range matchingHostKeys(authCfg, host) {
-		if activeUser, err := authCfg.ActiveUser(key); err == nil && activeUser != "" {
-			return activeUser
-		}
-	}
-	return ""
+	return authshared.ActiveUserForHost(authCfg, host)
 }
 
 func matchLoggedInUser(users []string, candidate string) (string, bool) {
-	for _, u := range users {
-		if strings.EqualFold(u, candidate) {
-			return u, true
-		}
-	}
-	return "", false
+	return authshared.MatchLoggedInUser(users, candidate)
 }
 
 func isAccountLoggedIn(authCfg gh.AuthConfig, host, account string) bool {
-	_, ok := matchLoggedInUser(loggedInUsersForHost(authCfg, host), account)
-	return ok
+	return authshared.IsAccountLoggedIn(authCfg, host, account)
 }
 
 func pluralize(n int, singular, plural string) string {
