@@ -5,6 +5,7 @@ package identity
 import (
 	"errors"
 	"os"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -52,4 +53,11 @@ func isTransientWindowsRenameErr(err error) bool {
 		return false
 	}
 	return errno == errSharingViolation || errno == errAccessDenied
+}
+
+// formatGitSSHCommandForOS converts Windows backslashes to forward slashes
+// before POSIX single-quoting because Git for Windows runs core.sshCommand
+// and GIT_SSH_COMMAND through sh.exe.
+func formatGitSSHCommandForOS(ghPath string) string {
+	return posixSingleQuote(strings.ReplaceAll(ghPath, `\`, "/")) + " auth git-ssh"
 }

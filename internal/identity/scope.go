@@ -36,8 +36,9 @@ type ScopeProvider struct {
 	probe    rawRepoRevParse
 	repoErr  error
 
-	remoteOwnersMu sync.Mutex
-	remoteOwners   map[string]cachedRemoteOwners
+	remoteOwnersMu  sync.Mutex
+	remoteOwners    map[string]cachedRemoteOwners
+	sshRemoteOwners map[string]cachedRemoteOwners
 }
 
 // NewScopeProvider creates a ScopeProvider backed by store and gitClient.
@@ -207,21 +208,55 @@ func (p *ScopeProvider) ResolveScopeForOwner(ctx context.Context, host, owner st
 				matchedOwnerNames    []string
 				matchedIdentities    []string
 			)
+			addOwnerMatch := func(b *Binding) {
+				matchedOwnerBindings = append(matchedOwnerBindings, b)
+				if !slices.Contains(matchedOwnerNames, b.Path) {
+					matchedOwnerNames = append(matchedOwnerNames, b.Path)
+				}
+				if !slices.Contains(matchedIdentities, b.Identity) {
+					matchedIdentities = append(matchedIdentities, b.Identity)
+				}
+			}
 			for _, ro := range remoteOwners {
 				for i := range ownerBindings {
 					b := &ownerBindings[i]
-					if !strings.EqualFold(b.Path, ro) {
-						continue
-					}
-					matchedOwnerBindings = append(matchedOwnerBindings, b)
-					if !slices.Contains(matchedOwnerNames, b.Path) {
-						matchedOwnerNames = append(matchedOwnerNames, b.Path)
-					}
-					if !slices.Contains(matchedIdentities, b.Identity) {
-						matchedIdentities = append(matchedIdentities, b.Identity)
+					if strings.EqualFold(b.Path, ro) {
+						addOwnerMatch(b)
 					}
 				}
 			}
+
+			// For owner bindings whose identity opts into scoped SSH (SSHHost != ""),
+			// also match SSH fetch remotes so `gh` matches Git's SSH hasconfig rules.
+			var sshAliases []string
+			hasSSHOwnerBinding := false
+			for i := range ownerBindings {
+				if id, ok := snap.Identities[ownerBindings[i].Identity]; ok && id.SSHHost != "" {
+					hasSSHOwnerBinding = true
+					if !slices.Contains(sshAliases, id.SSHHost) {
+						sshAliases = append(sshAliases, id.SSHHost)
+					}
+				}
+			}
+			if hasSSHOwnerBinding {
+				sshOwners, sshErr := p.repoSSHRemoteOwners(ctx, cwdCanon, normHost, sshAliases)
+				if sshErr != nil {
+					return authresolve.ScopeMatch{}, false, sshErr
+				}
+				for _, ro := range sshOwners {
+					for i := range ownerBindings {
+						b := &ownerBindings[i]
+						id, ok := snap.Identities[b.Identity]
+						if !ok || id.SSHHost == "" {
+							continue
+						}
+						if strings.EqualFold(b.Path, ro) {
+							addOwnerMatch(b)
+						}
+					}
+				}
+			}
+
 			if len(matchedIdentities) > 1 {
 				slices.Sort(matchedOwnerNames)
 				slices.Sort(matchedIdentities)
@@ -274,6 +309,27 @@ func (p *ScopeProvider) repoHTTPSRemoteOwners(ctx context.Context, cwdCanon, nor
 		p.remoteOwners = map[string]cachedRemoteOwners{}
 	}
 	p.remoteOwners[normHost] = cachedRemoteOwners{owners: owners, err: err}
+	p.remoteOwnersMu.Unlock()
+
+	return owners, err
+}
+
+func (p *ScopeProvider) repoSSHRemoteOwners(ctx context.Context, cwdCanon, normHost string, extraAliases []string) ([]string, error) {
+	cacheKey := normHost + "\x00" + strings.Join(extraAliases, "\x00")
+	p.remoteOwnersMu.Lock()
+	if cached, ok := p.sshRemoteOwners[cacheKey]; ok {
+		p.remoteOwnersMu.Unlock()
+		return cached.owners, cached.err
+	}
+	p.remoteOwnersMu.Unlock()
+
+	owners, err := RepoSSHRemoteOwners(ctx, p.gitClient, cwdCanon, normHost, extraAliases, nil)
+
+	p.remoteOwnersMu.Lock()
+	if p.sshRemoteOwners == nil {
+		p.sshRemoteOwners = map[string]cachedRemoteOwners{}
+	}
+	p.sshRemoteOwners[cacheKey] = cachedRemoteOwners{owners: owners, err: err}
 	p.remoteOwnersMu.Unlock()
 
 	return owners, err

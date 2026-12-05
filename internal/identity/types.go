@@ -26,16 +26,18 @@ const (
 	ScopeRepository ScopeKind = "repository"
 )
 
-// Identity represents a reusable Core HTTPS identity backed by
+// Identity represents a reusable GitHub account identity backed by
 // identities/<name>.gitconfig under the `gh` configuration directory.
 // Name, Host, and Account are immutable after creation; optional Git commit
-// attribution fields (GitName, GitEmail) can be updated in place.
+// attribution fields (GitName, GitEmail) and optional SSH host alias (SSHHost)
+// can be updated in place.
 type Identity struct {
 	Name     string `json:"name"`
 	Host     string `json:"host"`
 	Account  string `json:"account"`
 	GitName  string `json:"gitName,omitempty"`
 	GitEmail string `json:"gitEmail,omitempty"`
+	SSHHost  string `json:"sshHost,omitempty"`
 }
 
 // Binding associates a saved Identity with either a directory tree or a
@@ -82,6 +84,7 @@ const (
 	maxIdentityNameLen   = 128
 	maxGitAttributionLen = 512
 	maxOwnerLen          = 64
+	maxSSHHostLen        = 255
 )
 
 // windowsReservedNames cannot be used as file stems on Windows regardless of
@@ -222,6 +225,31 @@ func NormalizeOwner(owner string) (string, error) {
 		}
 	}
 	return strings.ToLower(owner), nil
+}
+
+// ValidateSSHHost verifies that alias is a safe SSH host alias or hostname
+// (`^[A-Za-z0-9][A-Za-z0-9._-]*$`, max 255 bytes) with no leading hyphen,
+// whitespace, path separators, control characters, or shell metacharacters.
+func ValidateSSHHost(alias string) error {
+	if alias == "" {
+		return errors.New("SSH host alias cannot be empty")
+	}
+	if len(alias) > maxSSHHostLen {
+		return fmt.Errorf("SSH host alias must be at most %d characters", maxSSHHostLen)
+	}
+	isASCIIAlphaNum := func(c byte) bool {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+	}
+	if !isASCIIAlphaNum(alias[0]) {
+		return fmt.Errorf("invalid SSH host alias %q: must start with an ASCII letter or digit", alias)
+	}
+	for i := 0; i < len(alias); i++ {
+		c := alias[i]
+		if !isASCIIAlphaNum(c) && c != '.' && c != '_' && c != '-' {
+			return fmt.Errorf("invalid SSH host alias %q: may contain only ASCII letters, digits, '.', '_', and '-'", alias)
+		}
+	}
+	return nil
 }
 
 // GistCredentialHost returns the separate gist hostname for host (such as
