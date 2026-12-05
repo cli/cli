@@ -586,9 +586,6 @@ func (s *Store) UpdateIdentity(ctx context.Context, name string, mutate func(*Id
 	if err := ValidateName(name); err != nil {
 		return Identity{}, err
 	}
-	if mutate == nil {
-		return Identity{}, errors.New("mutate function is required")
-	}
 	unlock, err := acquireLock(ctx, s.lockPath())
 	if err != nil {
 		return Identity{}, err
@@ -694,18 +691,13 @@ func (s *Store) InspectReset(ctx context.Context) (ResetInspectResult, error) {
 		res.BindingsParseable = true
 	}
 
-	if s.globalIncludeUpdater == nil {
-		authCanon := s.canonicalManagedPath(s.AuthConfigPath())
-		state, err := s.inspectGlobalIncludeState(ctx, authCanon)
-		if err != nil {
-			res.GlobalIncludeCheckErr = err
-		} else if state.matchCount > 0 {
-			res.GlobalIncludePresent = true
-			for origin := range state.matchedByOrigin {
-				res.GlobalIncludeOrigins = append(res.GlobalIncludeOrigins, origin)
-			}
-			sort.Strings(res.GlobalIncludeOrigins)
-		}
+	authCanon := s.canonicalManagedPath(s.AuthConfigPath())
+	state, err := s.inspectGlobalIncludeState(ctx, authCanon)
+	if err != nil {
+		res.GlobalIncludeCheckErr = err
+	} else if state.matchCount > 0 {
+		res.GlobalIncludePresent = true
+		res.GlobalIncludeOrigins = slices.Sorted(maps.Keys(state.matchedByOrigin))
 	}
 
 	return res, nil
@@ -723,16 +715,14 @@ func (s *Store) Reset(ctx context.Context) (ResetResult, error) {
 
 	// Keep the lock-free fast path ONLY for a true no-op: no managed artifacts,
 	// no managed global include, and no empty managed directories to clean up.
-	if s.globalIncludeUpdater == nil {
-		inspect, err := s.InspectReset(ctx)
-		if err != nil {
-			return ResetResult{}, err
-		}
-		if !inspect.HasAnything() && inspect.GlobalIncludeCheckErr == nil {
-			if _, idErr := os.Lstat(filepath.Join(s.configDir, identitiesSubdir)); os.IsNotExist(idErr) {
-				if _, credErr := os.Lstat(filepath.Join(s.configDir, credentialsSubdir)); os.IsNotExist(credErr) {
-					return ResetResult{}, nil
-				}
+	inspect, err := s.InspectReset(ctx)
+	if err != nil {
+		return ResetResult{}, err
+	}
+	if !inspect.HasAnything() && inspect.GlobalIncludeCheckErr == nil {
+		if _, idErr := os.Lstat(filepath.Join(s.configDir, identitiesSubdir)); os.IsNotExist(idErr) {
+			if _, credErr := os.Lstat(filepath.Join(s.configDir, credentialsSubdir)); os.IsNotExist(credErr) {
+				return ResetResult{}, nil
 			}
 		}
 	}
@@ -748,13 +738,11 @@ func (s *Store) Reset(ctx context.Context) (ResetResult, error) {
 	// 1. Remove the managed global Git config include FIRST under identities.lock
 	// so concurrent `gh auth use` processes serialize cleanly and concurrent Git
 	// commands stop reading auth.gitconfig before managed files are removed.
-	undoGlobal, err := s.updateGlobalInclude(ctx, authCanon, false)
+	_, globalChanged, err := s.updateGlobalInclude(ctx, authCanon, false)
 	if err != nil {
 		return ResetResult{}, fmt.Errorf("updating global Git configuration: %w", err)
 	}
-	if undoGlobal != nil {
-		result.GlobalIncludeRemoved = true
-	}
+	result.GlobalIncludeRemoved = globalChanged
 
 	// 2. Remove auth.gitconfig (recording parseable binding count best-effort).
 	if _, statErr := os.Lstat(s.AuthConfigPath()); statErr == nil {
@@ -1083,24 +1071,94 @@ func (s *Store) NestedAttributionWarnings(target Identity, targetBindings []Bind
 		return "directory"
 	}
 
+	ordered := sortBindings(isWindowsPlatform, snap.Bindings)
+
+	// Resolve the exact winning managed identity for user.name and user.email
+	// at (kind, scopePath) using Git's renderer precedence order (shallowest
+	// directory -> deepest directory -> repository).
+	winningManagedAttribution := func(scopePath string, kind ScopeKind) (nameOwner *Binding, nameID Identity, emailOwner *Binding, emailID Identity) {
+		for i := range ordered {
+			b := ordered[i]
+			covers := false
+			switch b.Kind {
+			case ScopeDirectory:
+				covers = pathIsWithin(isWindowsPlatform, scopePath, b.Path)
+			case ScopeRepository:
+				covers = kind == ScopeRepository && pathsEqual(isWindowsPlatform, scopePath, b.Path)
+			}
+			if !covers {
+				continue
+			}
+			id, ok := snap.Identities[b.Identity]
+			if !ok {
+				continue
+			}
+			if id.GitName != "" {
+				bCopy := b
+				nameOwner = &bCopy
+				nameID = id
+			}
+			if id.GitEmail != "" {
+				bCopy := b
+				emailOwner = &bCopy
+				emailID = id
+			}
+		}
+		return nameOwner, nameID, emailOwner, emailID
+	}
+
+	isTargetBinding := func(owner *Binding, tb Binding, tbPath string) bool {
+		return owner != nil &&
+			owner.Identity == target.Name &&
+			owner.Kind == tb.Kind &&
+			owner.Host == tb.Host &&
+			pathsEqual(isWindowsPlatform, owner.Path, tbPath)
+	}
+
 	for _, tb := range targetBindings {
 		tbPath := tb.Path
 		if canon, cErr := CanonicalizeFSPath(tbPath); cErr == nil {
 			tbPath = canon
 		}
 
-		// Track deepest ancestor directory binding setting each field.
-		var (
-			deepestAncName       *Binding
-			deepestAncNameID     Identity
-			deepestAncNameDepth  = -1
-			deepestAncEmail      *Binding
-			deepestAncEmailID    Identity
-			deepestAncEmailDepth = -1
-		)
+		// 1. Check whether tb itself inherits user.name or user.email from
+		// another managed binding (cross-host same scope or ancestor directory).
+		tbNameOwner, tbNameID, tbEmailOwner, tbEmailID := winningManagedAttribution(tbPath, tb.Kind)
+		if target.GitName == "" && tbNameOwner != nil && tbNameOwner.Identity != target.Name {
+			if tbNameOwner.Kind == tb.Kind && pathsEqual(isWindowsPlatform, tbNameOwner.Path, tbPath) {
+				addWarn(fmt.Sprintf(
+					"Nested Git attribution: this %s (%s) will inherit user.name %q from %s binding to identity %q; set `--git-name` on %q to override it.",
+					scopeLabel(tb.Kind), tbPath, tbNameID.GitName, tbNameOwner.Host, tbNameID.Name, target.Name,
+				))
+			} else {
+				addWarn(fmt.Sprintf(
+					"Nested Git attribution: this %s (%s) will inherit user.name %q from ancestor directory binding %s (identity %q); set `--git-name` on %q to override it.",
+					scopeLabel(tb.Kind), tbPath, tbNameID.GitName, tbNameOwner.Path, tbNameID.Name, target.Name,
+				))
+			}
+		}
+		if target.GitEmail == "" && tbEmailOwner != nil && tbEmailOwner.Identity != target.Name {
+			if tbEmailOwner.Kind == tb.Kind && pathsEqual(isWindowsPlatform, tbEmailOwner.Path, tbPath) {
+				addWarn(fmt.Sprintf(
+					"Nested Git attribution: this %s (%s) will inherit user.email %q from %s binding to identity %q; set `--git-email` on %q to override it.",
+					scopeLabel(tb.Kind), tbPath, tbEmailID.GitEmail, tbEmailOwner.Host, tbEmailID.Name, target.Name,
+				))
+			} else {
+				addWarn(fmt.Sprintf(
+					"Nested Git attribution: this %s (%s) will inherit user.email %q from ancestor directory binding %s (identity %q); set `--git-email` on %q to override it.",
+					scopeLabel(tb.Kind), tbPath, tbEmailID.GitEmail, tbEmailOwner.Path, tbEmailID.Name, target.Name,
+				))
+			}
+		}
 
-		for i := range snap.Bindings {
-			other := snap.Bindings[i]
+		if target.GitName == "" && target.GitEmail == "" {
+			continue
+		}
+
+		// 2. Check cross-host same-scope and strict descendant bindings where
+		// target's GitName or GitEmail actually wins in Git precedence order.
+		for i := range ordered {
+			other := ordered[i]
 			if other.Identity == target.Name && other.Kind == tb.Kind && other.Host == tb.Host && pathsEqual(isWindowsPlatform, other.Path, tbPath) {
 				continue
 			}
@@ -1109,81 +1167,39 @@ func (s *Store) NestedAttributionWarnings(target Identity, targetBindings []Bind
 				continue
 			}
 
-			// 1. Cross-host binding on the exact same scope.
-			if other.Kind == tb.Kind && other.Host != tb.Host && pathsEqual(isWindowsPlatform, other.Path, tbPath) {
-				if otherID.GitName != "" && target.GitName == "" {
-					addWarn(fmt.Sprintf(
-						"Nested Git attribution: this %s (%s) will inherit user.name %q from %s binding to identity %q; set `--git-name` on %q to override it.",
-						scopeLabel(tb.Kind), tbPath, otherID.GitName, other.Host, otherID.Name, target.Name,
-					))
-				}
-				if target.GitName != "" && otherID.GitName == "" {
+			sameScopeOtherHost := other.Kind == tb.Kind && other.Host != tb.Host && pathsEqual(isWindowsPlatform, other.Path, tbPath)
+			strictDescendant := tb.Kind == ScopeDirectory && pathIsWithin(isWindowsPlatform, other.Path, tbPath) && !pathsEqual(isWindowsPlatform, other.Path, tbPath)
+			if !sameScopeOtherHost && !strictDescendant {
+				continue
+			}
+
+			winNameOwner, _, winEmailOwner, _ := winningManagedAttribution(other.Path, other.Kind)
+			if target.GitName != "" && otherID.GitName == "" && isTargetBinding(winNameOwner, tb, tbPath) {
+				if sameScopeOtherHost {
 					addWarn(fmt.Sprintf(
 						"Nested Git attribution: %s binding on %s (%s, identity %q) does not set user.name and will inherit %q from %q.",
 						other.Host, scopeLabel(other.Kind), other.Path, otherID.Name, target.GitName, target.Name,
 					))
-				}
-				if otherID.GitEmail != "" && target.GitEmail == "" {
-					addWarn(fmt.Sprintf(
-						"Nested Git attribution: this %s (%s) will inherit user.email %q from %s binding to identity %q; set `--git-email` on %q to override it.",
-						scopeLabel(tb.Kind), tbPath, otherID.GitEmail, other.Host, otherID.Name, target.Name,
-					))
-				}
-				if target.GitEmail != "" && otherID.GitEmail == "" {
-					addWarn(fmt.Sprintf(
-						"Nested Git attribution: %s binding on %s (%s, identity %q) does not set user.email and will inherit %q from %q.",
-						other.Host, scopeLabel(other.Kind), other.Path, otherID.Name, target.GitEmail, target.Name,
-					))
-				}
-				continue
-			}
-
-			// 2. Strict ancestor directory binding covering tb.
-			if other.Kind == ScopeDirectory && pathIsWithin(isWindowsPlatform, tbPath, other.Path) && !pathsEqual(isWindowsPlatform, tbPath, other.Path) {
-				d := pathDepth(isWindowsPlatform, other.Path)
-				if otherID.GitName != "" && d > deepestAncNameDepth {
-					bCopy := other
-					deepestAncName = &bCopy
-					deepestAncNameID = otherID
-					deepestAncNameDepth = d
-				}
-				if otherID.GitEmail != "" && d > deepestAncEmailDepth {
-					bCopy := other
-					deepestAncEmail = &bCopy
-					deepestAncEmailID = otherID
-					deepestAncEmailDepth = d
-				}
-				continue
-			}
-
-			// 3. Strict descendant binding under directory binding tb.
-			if tb.Kind == ScopeDirectory && pathIsWithin(isWindowsPlatform, other.Path, tbPath) && !pathsEqual(isWindowsPlatform, other.Path, tbPath) {
-				if target.GitName != "" && otherID.GitName == "" {
+				} else {
 					addWarn(fmt.Sprintf(
 						"Nested Git attribution: descendant %s (%s, identity %q) does not set user.name and will inherit %q from %q; set `--git-name` on %q to override it.",
 						scopeLabel(other.Kind), other.Path, otherID.Name, target.GitName, target.Name, otherID.Name,
 					))
 				}
-				if target.GitEmail != "" && otherID.GitEmail == "" {
+			}
+			if target.GitEmail != "" && otherID.GitEmail == "" && isTargetBinding(winEmailOwner, tb, tbPath) {
+				if sameScopeOtherHost {
+					addWarn(fmt.Sprintf(
+						"Nested Git attribution: %s binding on %s (%s, identity %q) does not set user.email and will inherit %q from %q.",
+						other.Host, scopeLabel(other.Kind), other.Path, otherID.Name, target.GitEmail, target.Name,
+					))
+				} else {
 					addWarn(fmt.Sprintf(
 						"Nested Git attribution: descendant %s (%s, identity %q) does not set user.email and will inherit %q from %q; set `--git-email` on %q to override it.",
 						scopeLabel(other.Kind), other.Path, otherID.Name, target.GitEmail, target.Name, otherID.Name,
 					))
 				}
 			}
-		}
-
-		if deepestAncName != nil && target.GitName == "" {
-			addWarn(fmt.Sprintf(
-				"Nested Git attribution: this %s (%s) will inherit user.name %q from ancestor directory binding %s (identity %q); set `--git-name` on %q to override it.",
-				scopeLabel(tb.Kind), tbPath, deepestAncNameID.GitName, deepestAncName.Path, deepestAncNameID.Name, target.Name,
-			))
-		}
-		if deepestAncEmail != nil && target.GitEmail == "" {
-			addWarn(fmt.Sprintf(
-				"Nested Git attribution: this %s (%s) will inherit user.email %q from ancestor directory binding %s (identity %q); set `--git-email` on %q to override it.",
-				scopeLabel(tb.Kind), tbPath, deepestAncEmailID.GitEmail, deepestAncEmail.Path, deepestAncEmailID.Name, target.Name,
-			))
 		}
 	}
 
@@ -1412,7 +1428,7 @@ func (s *Store) commitBindingsWithRollbackLocked(ctx context.Context, next []Bin
 	if err != nil {
 		return nil, nil, errors.Join(err, restoreSnapshots(snaps))
 	}
-	restoreGlobal, err := s.updateGlobalInclude(ctx, authCanon, len(next) > 0)
+	restoreGlobal, _, err := s.updateGlobalInclude(ctx, authCanon, len(next) > 0)
 	if err != nil {
 		return nil, nil, errors.Join(fmt.Errorf("updating global Git configuration: %w", err), restoreSnapshots(snaps))
 	}
@@ -1442,31 +1458,31 @@ func (s *Store) commitBindingsWithRollbackLocked(ctx context.Context, next []Bin
 // concurrent Git commands observe zero gap. Rewrites run via Git on a temp copy
 // (handling single-line [include] sections safely) and atomically rename over
 // the symlink-resolved target file so dotfiles symlinks remain intact.
-func (s *Store) updateGlobalInclude(ctx context.Context, authPath string, present bool) (func() error, error) {
+func (s *Store) updateGlobalInclude(ctx context.Context, authPath string, present bool) (func() error, bool, error) {
 	if s.globalIncludeUpdater != nil {
 		if err := s.globalIncludeUpdater(ctx, authPath, present); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		return func() error {
 			return s.globalIncludeUpdater(ctx, authPath, !present)
-		}, nil
+		}, true, nil
 	}
 
 	state, err := s.inspectGlobalIncludeState(ctx, authPath)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if !present && state.matchCount == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 
 	targetPath, err := s.resolveWritableGlobalConfigPath()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	canonTarget, err := CanonicalizeFSPath(targetPath)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	includeAlreadyLast := state.matchCount == 1 &&
@@ -1474,7 +1490,7 @@ func (s *Store) updateGlobalInclude(ctx context.Context, authPath string, presen
 		pathsEqual(isWindowsPlatform, state.singleMatchOrigin, canonTarget) &&
 		state.lastMatchIdx > state.lastTrailingOverrideIdx
 	if present && includeAlreadyLast {
-		return nil, nil
+		return nil, false, nil
 	}
 
 	type globalUndoOp struct {
@@ -1502,7 +1518,7 @@ func (s *Store) updateGlobalInclude(ctx context.Context, authPath string, presen
 		}
 		originPath := filepath.FromSlash(origin)
 		if err := s.rewriteGlobalConfigFileLocked(ctx, originPath, state.matchedByOrigin[origin], authPath, false); err != nil {
-			return nil, errors.Join(err, runUndo())
+			return nil, false, errors.Join(err, runUndo())
 		}
 		undoOps = append(undoOps, globalUndoOp{
 			filePath:      originPath,
@@ -1514,7 +1530,7 @@ func (s *Store) updateGlobalInclude(ctx context.Context, authPath string, presen
 	targetMatches := state.matchesForOrigin(canonTarget)
 	if present || len(targetMatches) > 0 {
 		if err := s.rewriteGlobalConfigFileLocked(ctx, targetPath, targetMatches, authPath, present); err != nil {
-			return nil, errors.Join(err, runUndo())
+			return nil, false, errors.Join(err, runUndo())
 		}
 		if present {
 			undoOps = append(undoOps, globalUndoOp{
@@ -1530,7 +1546,7 @@ func (s *Store) updateGlobalInclude(ctx context.Context, authPath string, presen
 		}
 	}
 
-	return runUndo, nil
+	return runUndo, len(undoOps) > 0, nil
 }
 
 // rewriteGlobalConfigFileLocked updates a Git config file using Git's standard
@@ -1862,7 +1878,7 @@ func gitUserHomeDirFor(isWindows bool, lookupEnv func(string) (string, bool), is
 		if drive, okD := lookupEnv("HOMEDRIVE"); okD && drive != "" {
 			if homePath, okP := lookupEnv("HOMEPATH"); okP && homePath != "" {
 				candidate := drive + homePath
-				if !isWindowsSystem32Path(candidate, lookupEnv) && isDir != nil && isDir(candidate) {
+				if !isWindowsSystem32Path(candidate, lookupEnv) && isDir(candidate) {
 					return candidate, nil
 				}
 			}
@@ -1888,8 +1904,7 @@ func isWindowsSystem32Path(p string, lookupEnv func(string) (string, bool)) bool
 		}
 	}
 	lower := strings.ToLower(norm)
-	if idx := strings.Index(lower, "/windows/system32"); idx >= 0 {
-		rest := lower[idx+len("/windows/system32"):]
+	if _, rest, ok := strings.Cut(lower, "/windows/system32"); ok {
 		if rest == "" || strings.HasPrefix(rest, "/") {
 			return true
 		}

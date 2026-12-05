@@ -1801,4 +1801,62 @@ func TestCrossHostAttributionConflictsAndNestedWarnings(t *testing.T) {
 	require.Len(t, childWarnings, 2)
 	assert.Contains(t, childWarnings[0], `will inherit user.email "parent@corp.example"`)
 	assert.Contains(t, childWarnings[1], `will inherit user.name "Parent Corp"`)
+
+	// 3-level hierarchy: /work (top) -> /work/team (mid, name only) -> /work/team/leaf (unattributed).
+	// Top only wins user.email in leaf because mid overrides user.name.
+	midDir := filepath.Join(parentDir, "team")
+	leafRepo := filepath.Join(midDir, "leaf")
+	require.NoError(t, os.MkdirAll(leafRepo, 0o755))
+	runGit(t, gitPath, leafRepo, "init")
+
+	_, err = store.CreateIdentity(t.Context(), Identity{
+		Name:    "mid-id",
+		Host:    "github.com",
+		Account: "alice",
+		GitName: "Team Author",
+	})
+	require.NoError(t, err)
+	_, err = store.CreateIdentity(t.Context(), Identity{
+		Name:    "leaf-id",
+		Host:    "github.com",
+		Account: "bob",
+	})
+	require.NoError(t, err)
+	midBinding := Binding{Identity: "mid-id", Host: "github.com", Kind: ScopeDirectory, Path: midDir}
+	leafBinding := Binding{Identity: "leaf-id", Host: "github.com", Kind: ScopeRepository, Path: filepath.Join(leafRepo, ".git")}
+	require.NoError(t, store.SetBinding(t.Context(), midBinding))
+	require.NoError(t, store.SetBinding(t.Context(), leafBinding))
+
+	parentID, err := store.GetIdentity("parent-id")
+	require.NoError(t, err)
+	parentBinding := Binding{Identity: "parent-id", Host: "github.com", Kind: ScopeDirectory, Path: parentDir}
+	topWarnings := store.NestedAttributionWarnings(parentID, []Binding{parentBinding})
+	joinedTop := strings.Join(topWarnings, "\n")
+	// leaf-id should only warn for user.email (mid-id wins user.name in leaf-id).
+	assert.Contains(t, joinedTop, `identity "leaf-id") does not set user.email and will inherit "parent@corp.example"`)
+	assert.NotContains(t, joinedTop, `identity "leaf-id") does not set user.name`)
+	assert.Contains(t, joinedTop, `identity "mid-id") does not set user.email and will inherit "parent@corp.example"`)
+
+	// leaf-id itself sees user.name from mid-id and user.email from parent-id.
+	leafWarnings := store.NestedAttributionWarnings(
+		Identity{Name: "leaf-id", Host: "github.com", Account: "bob"},
+		[]Binding{leafBinding},
+	)
+	require.Len(t, leafWarnings, 2)
+	joinedLeaf := strings.Join(leafWarnings, "\n")
+	assert.Contains(t, joinedLeaf, `will inherit user.name "Team Author" from ancestor directory binding`)
+	assert.Contains(t, joinedLeaf, `identity "mid-id"`)
+	assert.Contains(t, joinedLeaf, `will inherit user.email "parent@corp.example" from ancestor directory binding`)
+	assert.Contains(t, joinedLeaf, `identity "parent-id"`)
+
+	// Once mid-id also sets GitEmail, parent-id emits no warnings for mid-id or leaf-id.
+	_, err = store.UpdateIdentity(t.Context(), "mid-id", func(id *Identity) error {
+		id.GitEmail = "team@corp.example"
+		return nil
+	})
+	require.NoError(t, err)
+	topWarningsAfter := store.NestedAttributionWarnings(parentID, []Binding{parentBinding})
+	joinedTopAfter := strings.Join(topWarningsAfter, "\n")
+	assert.NotContains(t, joinedTopAfter, `identity "mid-id"`)
+	assert.NotContains(t, joinedTopAfter, `identity "leaf-id"`)
 }

@@ -117,9 +117,6 @@ func editRun(opts *EditOptions) error {
 	if err := idstore.ValidateName(opts.Name); err != nil {
 		return cmdutil.FlagErrorWrap(err)
 	}
-	if err := validateEditFlags(opts); err != nil {
-		return err
-	}
 
 	store := opts.Store
 	updated, err := store.UpdateIdentity(opts.Context, opts.Name, func(id *idstore.Identity) error {

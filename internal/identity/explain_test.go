@@ -928,6 +928,79 @@ func TestExplainGitAttributionProvenance(t *testing.T) {
 		assert.Contains(t, joined, "Git user.name is inherited from managed identity config")
 		assert.Contains(t, joined, "Git user.email is inherited from managed identity config")
 		assert.Contains(t, joined, "work.gitconfig")
+
+		// Inherited attribution overridden by local user.email, author.email, and GIT_AUTHOR_EMAIL.
+		runGit(t, gitPath, nestedRepo, "config", "--local", "user.email", "local@override.example")
+		runGit(t, gitPath, nestedRepo, "config", "--local", "author.email", "author@override.example")
+		t.Cleanup(func() {
+			runGit(t, gitPath, nestedRepo, "config", "--local", "--unset", "user.email")
+			runGit(t, gitPath, nestedRepo, "config", "--local", "--unset", "author.email")
+		})
+
+		overridden, err := Explain(ctx, makeOpts(nestedRepo, map[string]string{
+			"GIT_AUTHOR_EMAIL": "SECRET_INHERITED_ENV@example.com",
+		}))
+		require.NoError(t, err)
+		require.NotNil(t, overridden.Git.UserName)
+		assert.Equal(t, "Ada Lovelace", overridden.Git.UserName.Value)
+		require.NotNil(t, overridden.Git.UserEmail)
+		assert.Equal(t, "local@override.example", overridden.Git.UserEmail.Value)
+		assert.Equal(t, "local", overridden.Git.UserEmail.Scope)
+		assert.False(t, overridden.Git.UserEmail.IsGH)
+
+		ovWarnings := strings.Join(overridden.Warnings, "\n")
+		assert.Contains(t, ovWarnings, "Git user.email from [local]")
+		assert.Contains(t, ovWarnings, "overrides inherited managed identity config")
+		assert.Contains(t, ovWarnings, "Git author.email from [local]")
+		assert.Contains(t, ovWarnings, "GIT_AUTHOR_EMAIL is set in the environment and overrides inherited managed identity config")
+		assert.Contains(t, ovWarnings, "work.gitconfig")
+		assert.NotContains(t, ovWarnings, "SECRET_INHERITED_ENV")
+	})
+
+	t.Run("identical cross-host attribution on same repo emits no override warning", func(t *testing.T) {
+		crossRepo := filepath.Join(root, "cross-host-repo")
+		require.NoError(t, os.MkdirAll(crossRepo, 0o755))
+		runGit(t, gitPath, crossRepo, "init", "-q")
+		runGit(t, gitPath, crossRepo, "remote", "add", "origin", "https://github.com/octo/shared.git")
+
+		_, err := cfg.Authentication().Login("z-enterprise.internal", "bob-corp", "gho_bob_corp", "https", false)
+		require.NoError(t, err)
+		_, err = store.CreateIdentity(ctx, Identity{
+			Name:     "z-corp-same",
+			Host:     "z-enterprise.internal",
+			Account:  "bob-corp",
+			GitName:  "Ada Lovelace",
+			GitEmail: "ada@corp.example",
+		})
+		require.NoError(t, err)
+
+		crossScope, err := ResolveRepoScope(ctx, gc, crossRepo)
+		require.NoError(t, err)
+		require.NoError(t, store.SetBinding(ctx, Binding{
+			Identity: "work",
+			Host:     "github.com",
+			Kind:     ScopeRepository,
+			Path:     crossScope.CommonDir,
+		}))
+		require.NoError(t, store.SetBinding(ctx, Binding{
+			Identity: "z-corp-same",
+			Host:     "z-enterprise.internal",
+			Kind:     ScopeRepository,
+			Path:     crossScope.CommonDir,
+		}))
+
+		// z-enterprise.internal sorts after github.com, so z-corp-same.gitconfig is included last.
+		// Explain for github.com keeps the actual origin (z-corp-same.gitconfig) and emits no warning.
+		report, err := Explain(ctx, makeOpts(crossRepo, nil))
+		require.NoError(t, err)
+		assert.Equal(t, "work", report.Effective.Identity)
+		require.NotNil(t, report.Git.UserName)
+		require.NotNil(t, report.Git.UserEmail)
+		assert.Equal(t, "Ada Lovelace", report.Git.UserName.Value)
+		assert.Equal(t, "ada@corp.example", report.Git.UserEmail.Value)
+		assert.True(t, report.Git.UserName.IsGH)
+		assert.Contains(t, report.Git.UserName.Origin, "z-corp-same.gitconfig")
+		assert.Empty(t, report.Warnings)
 	})
 
 	t.Run("local config, author/committer keys, explicit empty value, and env presence overrides warn without leaking values", func(t *testing.T) {
