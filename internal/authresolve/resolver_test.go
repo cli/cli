@@ -638,6 +638,57 @@ func TestResolverPrecedence(t *testing.T) {
 			wantSource:  SourceFlag,
 			wantToken:   "tok-bob-usable",
 		},
+		{
+			name: "account override resolves user stored under case-equivalent host key",
+			auth: &fakeAuthProvider{
+				activeUsers: map[string]string{"enterprise.internal": "bob"},
+				users: map[string][]string{
+					"Enterprise.Internal": {"alice"},
+					"enterprise.internal": {"bob"},
+				},
+				userTokens: map[string]map[string]gh.Credential{
+					"Enterprise.Internal": {"alice": {Token: "tok-alice", Source: gh.TokenSourceOAuthToken}},
+					"enterprise.internal": {"bob": {Token: "tok-bob", Source: gh.TokenSourceOAuthToken}},
+				},
+			},
+			selection:   Selection{Account: "alice", Source: SourceFlag},
+			host:        "enterprise.internal",
+			wantHost:    "enterprise.internal",
+			wantAccount: "alice",
+			wantSource:  SourceFlag,
+			wantToken:   "tok-alice",
+		},
+		{
+			name: "persistent scope binding resolves user stored under case-equivalent host key",
+			auth: &fakeAuthProvider{
+				activeUsers: map[string]string{"enterprise.internal": "bob"},
+				users: map[string][]string{
+					"Enterprise.Internal": {"alice"},
+					"enterprise.internal": {"bob"},
+				},
+				userTokens: map[string]map[string]gh.Credential{
+					"Enterprise.Internal": {"alice": {Token: "tok-alice", Source: gh.TokenSourceOAuthToken}},
+					"enterprise.internal": {"bob": {Token: "tok-bob", Source: gh.TokenSourceOAuthToken}},
+				},
+			},
+			scope: &stubScopeProvider{
+				matches: map[string]ScopeMatch{
+					"enterprise.internal": {
+						Identity:  "corp-alice",
+						Host:      "enterprise.internal",
+						Account:   "alice",
+						Source:    SourceDirectory,
+						ScopePath: "/work",
+					},
+				},
+			},
+			host:         "enterprise.internal",
+			wantHost:     "enterprise.internal",
+			wantAccount:  "alice",
+			wantSource:   SourceDirectory,
+			wantIdentity: "corp-alice",
+			wantToken:    "tok-alice",
+		},
 	}
 
 	for _, tt := range tests {

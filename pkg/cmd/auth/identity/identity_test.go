@@ -1,11 +1,13 @@
 package identity
 
 import (
+	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
 
 	"github.com/cli/cli/v2/git"
+	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/cli/cli/v2/internal/config"
 	"github.com/cli/cli/v2/internal/gh"
 	idstore "github.com/cli/cli/v2/internal/identity"
@@ -81,4 +83,48 @@ func TestLoggedInUsersForHostMergesCaseEquivalentKeys(t *testing.T) {
 	assert.True(t, isAccountLoggedIn(cfg.Authentication(), "enterprise.internal", "alice"))
 	assert.True(t, isAccountLoggedIn(cfg.Authentication(), "enterprise.internal", "bob"))
 	assert.Equal(t, "bob", activeUserForHost(cfg.Authentication(), "enterprise.internal"))
+}
+
+func TestCreateBindAndResolveMixedCaseHostKey(t *testing.T) {
+	store, _ := newTestStore(t)
+	cfg := newTestConfigWithAccounts(t,
+		testAccount{host: "Enterprise.Internal", user: "alice"},
+		testAccount{host: "enterprise.internal", user: "bob", active: true},
+	)
+
+	ios, _, _, _ := iostreams.Test()
+	require.NoError(t, createRun(&CreateOptions{
+		IO:       ios,
+		Config:   func() (gh.Config, error) { return cfg, nil },
+		Store:    func() *idstore.Store { return store },
+		Context:  t.Context(),
+		Name:     "corp-alice",
+		Hostname: "enterprise.internal",
+		Account:  "alice",
+	}))
+
+	workDir := filepath.Join(t.TempDir(), "corp-work")
+	require.NoError(t, os.MkdirAll(workDir, 0o755))
+	require.NoError(t, store.SetBinding(t.Context(), idstore.Binding{
+		Identity: "corp-alice",
+		Host:     "enterprise.internal",
+		Kind:     idstore.ScopeDirectory,
+		Path:     workDir,
+	}))
+
+	gitPath, err := exec.LookPath("git")
+	require.NoError(t, err)
+	gc := &git.Client{GitPath: gitPath, GhPath: "/usr/local/bin/gh"}
+	sp := idstore.NewScopeProvider(store, gc, func() (string, error) { return workDir, nil })
+
+	resolver := authresolve.New(func() (gh.Config, error) { return cfg, nil })
+	resolver.SetScopeProvider(sp)
+
+	res, err := resolver.Resolve(t.Context(), authresolve.Target{Host: "enterprise.internal"})
+	require.NoError(t, err)
+	assert.Equal(t, "enterprise.internal", res.Host)
+	assert.Equal(t, "alice", res.Account)
+	assert.Equal(t, "corp-alice", res.Identity)
+	assert.Equal(t, authresolve.SourceDirectory, res.Source)
+	assert.Equal(t, "gho_token_alice", res.Credential.Token)
 }
