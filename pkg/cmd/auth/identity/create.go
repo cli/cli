@@ -1,0 +1,181 @@
+package identity
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/MakeNowJust/heredoc"
+	"github.com/cli/cli/v2/internal/gh"
+	"github.com/cli/cli/v2/internal/ghinstance"
+	idstore "github.com/cli/cli/v2/internal/identity"
+	"github.com/cli/cli/v2/pkg/cmdutil"
+	"github.com/cli/cli/v2/pkg/iostreams"
+	"github.com/spf13/cobra"
+)
+
+type createPrompter interface {
+	Select(string, string, []string) (int, error)
+}
+
+// CreateOptions holds flags and dependencies for `gh auth identity create`.
+type CreateOptions struct {
+	IO       *iostreams.IOStreams
+	Config   func() (gh.Config, error)
+	Store    func() *idstore.Store
+	Prompter createPrompter
+	Context  context.Context
+
+	Name     string
+	Hostname string
+	Account  string
+}
+
+// NewCmdCreate returns the `gh auth identity create` command.
+func NewCmdCreate(f *cmdutil.Factory, runF func(*CreateOptions) error) *cobra.Command {
+	opts := &CreateOptions{
+		IO:       f.IOStreams,
+		Config:   f.Config,
+		Store:    defaultStoreFunc(f),
+		Prompter: f.Prompter,
+	}
+
+	cmd := &cobra.Command{
+		Use:   "create <name>",
+		Short: "Create a reusable GitHub account identity",
+		Long: heredoc.Docf(`
+			Create a reusable identity referencing a saved GitHub account.
+
+			An identity stores a host and account reference under %[1]sgh%[1]s's configuration
+			directory without modifying your global Git configuration or storing tokens.
+			Creating an identity does not bind it to a repository or directory.
+
+			Without %[1]s--hostname%[1]s, the default authenticated host is used (or %[1]sgithub.com%[1]s
+			if none is configured). Without %[1]s--account%[1]s, an interactive prompt selects
+			from saved accounts on that host; %[1]s--account%[1]s is required non-interactively.
+
+			Both host and account are immutable after creation.
+		`, "`"),
+		Example: heredoc.Doc(`
+			# Create an identity for a saved account on the default host
+			$ gh auth identity create work --account monalisa
+
+			# Create an identity for an enterprise host
+			$ gh auth identity create corp --hostname enterprise.internal --account octocat
+
+			# Choose the saved account interactively in a terminal
+			$ gh auth identity create personal
+		`),
+		Args: cmdutil.ExactArgs(1, "cannot create identity: name argument required"),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			opts.Context = cmd.Context()
+			opts.Name = args[0]
+
+			if cmd.Flags().Changed("hostname") && strings.TrimSpace(opts.Hostname) == "" {
+				return cmdutil.FlagErrorf("`--hostname` cannot be empty")
+			}
+			if cmd.Flags().Changed("account") && strings.TrimSpace(opts.Account) == "" {
+				return cmdutil.FlagErrorf("`--account` cannot be empty")
+			}
+			if !opts.IO.CanPrompt() && strings.TrimSpace(opts.Account) == "" {
+				return cmdutil.FlagErrorf("`--account` is required when not running interactively")
+			}
+
+			if runF != nil {
+				return runF(opts)
+			}
+			return createRun(opts)
+		},
+	}
+
+	cmd.Flags().StringVarP(&opts.Hostname, "hostname", "h", "", "The hostname of the GitHub instance")
+	cmd.Flags().StringVar(&opts.Account, "account", "", "Saved GitHub account login to associate with the identity")
+
+	return cmd
+}
+
+func createRun(opts *CreateOptions) error {
+	if err := idstore.ValidateName(opts.Name); err != nil {
+		return cmdutil.FlagErrorWrap(err)
+	}
+
+	cfg, err := opts.Config()
+	if err != nil {
+		return err
+	}
+	authCfg := cfg.Authentication()
+
+	rawHost := opts.Hostname
+	hostFromFlag := rawHost != ""
+	if !hostFromFlag {
+		rawHost, _ = authCfg.DefaultHost()
+		if rawHost == "" {
+			rawHost = ghinstance.Default()
+		}
+	}
+	host, err := idstore.NormalizeHost(rawHost)
+	if err != nil {
+		if hostFromFlag {
+			return cmdutil.FlagErrorWrap(err)
+		}
+		return fmt.Errorf("invalid default hostname %q: %w", rawHost, err)
+	}
+
+	users := loggedInUsersForHost(authCfg, host)
+
+	var account string
+	if opts.Account != "" {
+		if err := idstore.ValidateAccount(opts.Account); err != nil {
+			return cmdutil.FlagErrorWrap(err)
+		}
+		matched, ok := matchLoggedInUser(users, opts.Account)
+		if !ok {
+			return fmt.Errorf("account %q is not logged in on %s; run `gh auth login --hostname %s` first", opts.Account, host, host)
+		}
+		account = matched
+	} else {
+		if !opts.IO.CanPrompt() {
+			return cmdutil.FlagErrorf("`--account` is required when not running interactively")
+		}
+		if len(users) == 0 {
+			return fmt.Errorf("not logged in to %s; run `gh auth login --hostname %s` first", host, host)
+		}
+		defaultUser := ""
+		if activeUser := activeUserForHost(authCfg, host); activeUser != "" {
+			if matched, ok := matchLoggedInUser(users, activeUser); ok {
+				defaultUser = matched
+			}
+		}
+		selected, err := opts.Prompter.Select(
+			fmt.Sprintf("Which %s account should identity %q use?", host, opts.Name),
+			defaultUser,
+			users,
+		)
+		if err != nil {
+			return fmt.Errorf("could not prompt: %w", err)
+		}
+		account = users[selected]
+	}
+
+	ctx := opts.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	store := opts.Store()
+	created, err := store.CreateIdentity(ctx, idstore.Identity{
+		Name:    opts.Name,
+		Host:    host,
+		Account: account,
+	})
+	if err != nil {
+		return err
+	}
+
+	cs := opts.IO.ColorScheme()
+	fmt.Fprintf(opts.IO.ErrOut, "%s Created identity %s for %s account %s\n",
+		cs.SuccessIcon(), cs.Bold(created.Name), created.Host, cs.Bold(created.Account))
+	fmt.Fprintf(opts.IO.ErrOut, "  Config file: %s\n", store.IdentityPath(created.Name))
+
+	return nil
+}

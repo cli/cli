@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -556,5 +557,218 @@ func TestAccountFlagWiring(t *testing.T) {
 		require.NoError(t, err)
 		err = executeWithAccountArgs(rootCmd2, f2, []string{"--account", "bob", "search", "repos"})
 		require.ErrorContains(t, err, "specify search keywords or flags")
+	})
+
+	t.Run("auth identity create uses local --account while sibling subcommands reject global --account", func(t *testing.T) {
+		t.Run("create shows local --account in help and accepts local flag positions only", func(t *testing.T) {
+			for _, tc := range []struct {
+				name    string
+				args    []string
+				idName  string
+				wantAcc string
+			}{
+				{
+					name:    "local --account after name",
+					args:    []string{"auth", "identity", "create", "work", "--account", "bob"},
+					idName:  "work",
+					wantAcc: "bob",
+				},
+				{
+					name:    "local --account before name",
+					args:    []string{"auth", "identity", "create", "--account", "bob", "work"},
+					idName:  "work",
+					wantAcc: "bob",
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					cfg, _ := config.NewIsolatedTestConfig(t, "")
+					_, err := cfg.Authentication().Login("github.com", "bob", "gho_BOB", "https", false)
+					require.NoError(t, err)
+
+					f := newTestRootFactory(t, cfg)
+					rootCmd, err := NewCmdRoot(f, &telemetry.NoOpService{}, "1.0.0", "")
+					require.NoError(t, err)
+
+					createCmd, _, err := rootCmd.Find([]string{"auth", "identity", "create"})
+					require.NoError(t, err)
+					var helpBuf bytes.Buffer
+					WriteHelp(&helpBuf, f.IOStreams.ColorScheme(), createCmd)
+					assert.Contains(t, helpBuf.String(), "--account")
+
+					require.NoError(t, executeWithAccountArgs(rootCmd, f, tc.args))
+					assert.Equal(t, authresolve.Selection{}, f.AccountResolver.Selection())
+
+					data, readErr := os.ReadFile(filepath.Join(os.Getenv("GH_CONFIG_DIR"), "identities", tc.idName+".gitconfig"))
+					require.NoError(t, readErr)
+					assert.Contains(t, string(data), `account = "`+tc.wantAcc+`"`)
+				})
+			}
+
+			cfg, _ := config.NewIsolatedTestConfig(t, "")
+			f := newTestRootFactory(t, cfg)
+			compRootCmd, err := NewCmdRoot(f, &telemetry.NoOpService{}, "1.0.0", "")
+			require.NoError(t, err)
+			var compOut, compErr bytes.Buffer
+			compRootCmd.SetOut(&compOut)
+			compRootCmd.SetErr(&compErr)
+			require.NoError(t, executeWithAccountArgs(compRootCmd, f, []string{cobra.ShellCompRequestCmd, "auth", "identity", "create", "--"}))
+			assert.Contains(t, compOut.String(), "--account")
+		})
+
+		t.Run("rejects pre-command, intermediate, and alias --account before auth identity create without creating identity", func(t *testing.T) {
+			for _, tc := range []struct {
+				name  string
+				alias bool
+				args  []string
+			}{
+				{
+					name: "leading --account space before auth identity create",
+					args: []string{"--account", "alice", "auth", "identity", "create", "work"},
+				},
+				{
+					name: "leading --account=val before auth identity create",
+					args: []string{"--account=alice", "auth", "identity", "create", "work"},
+				},
+				{
+					name: "leading --account combined with local --account",
+					args: []string{"--account", "alice", "auth", "identity", "create", "work", "--account", "bob"},
+				},
+				{
+					name: "intermediate --account on auth before identity create",
+					args: []string{"auth", "--account", "alice", "identity", "create", "work"},
+				},
+				{
+					name: "intermediate --account on auth identity before create",
+					args: []string{"auth", "identity", "--account", "alice", "create", "work"},
+				},
+				{
+					name: "leading --hostname=val followed by --account=val before auth identity create",
+					args: []string{"--hostname=github.com", "--account=alice", "auth", "identity", "create", "work"},
+				},
+				{
+					name: "leading -h val followed by --account before auth identity create",
+					args: []string{"-h", "github.com", "--account", "alice", "auth", "identity", "create", "work"},
+				},
+				{
+					name: "intermediate -h val followed by --account on auth before identity create",
+					args: []string{"auth", "-h", "github.com", "--account", "alice", "identity", "create", "work"},
+				},
+				{
+					name: "intermediate -h val followed by --account on auth identity before create",
+					args: []string{"auth", "identity", "-h", "github.com", "--account", "alice", "create", "work"},
+				},
+				{
+					name: "intermediate --hostname val followed by --account on auth identity before create",
+					args: []string{"auth", "identity", "--hostname", "github.com", "--account", "alice", "create", "work"},
+				},
+				{
+					name:  "leading --account before alias to auth identity create",
+					alias: true,
+					args:  []string{"--account", "alice", "id-create", "work"},
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					cfg, _ := config.NewIsolatedTestConfig(t, "")
+					_, err := cfg.Authentication().Login("github.com", "alice", "gho_ALICE", "https", false)
+					require.NoError(t, err)
+					_, err = cfg.Authentication().Login("github.com", "bob", "gho_BOB", "https", false)
+					require.NoError(t, err)
+					if tc.alias {
+						cfg.Aliases().Add("id-create", "auth identity create")
+					}
+
+					f := newTestRootFactory(t, cfg)
+					rootCmd, err := NewCmdRoot(f, &telemetry.NoOpService{}, "1.0.0", "")
+					require.NoError(t, err)
+
+					err = executeWithAccountArgs(rootCmd, f, tc.args)
+					require.ErrorContains(t, err, "`--account` is not supported for `gh auth identity create`")
+
+					_, statErr := os.Stat(filepath.Join(os.Getenv("GH_CONFIG_DIR"), "identities", "work.gitconfig"))
+					require.ErrorIs(t, statErr, os.ErrNotExist)
+				})
+			}
+
+			t.Run("hostname value looking like --account=foo before create is not rejected as unsupported flag", func(t *testing.T) {
+				cfg, _ := config.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "bob", "gho_BOB", "https", false)
+				require.NoError(t, err)
+
+				f := newTestRootFactory(t, cfg)
+				rootCmd, err := NewCmdRoot(f, &telemetry.NoOpService{}, "1.0.0", "")
+				require.NoError(t, err)
+
+				err = executeWithAccountArgs(rootCmd, f, []string{"auth", "identity", "--hostname", "--account=foo", "create", "work", "--account", "bob"})
+				require.Error(t, err)
+				assert.NotContains(t, err.Error(), "`--account` is not supported")
+			})
+
+			t.Run("auth --template '--account=demo' status --json hosts succeeds", func(t *testing.T) {
+				cfg, _ := config.NewIsolatedTestConfig(t, "")
+				ios, _, stdout, _ := iostreams.Test()
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				f := &cmdutil.Factory{
+					IOStreams:       ios,
+					Config:          cfgFunc,
+					AccountResolver: authresolve.New(cfgFunc),
+					Browser:         &browser.Stub{},
+					ExtensionManager: &extensions.ExtensionManagerMock{
+						ListFunc: func() []extensions.Extension { return nil },
+					},
+				}
+				rootCmd, err := NewCmdRoot(f, &telemetry.NoOpService{}, "1.0.0", "")
+				require.NoError(t, err)
+
+				require.NoError(t, executeWithAccountArgs(rootCmd, f, []string{"auth", "--template", "--account=demo", "status", "--json", "hosts"}))
+				assert.Equal(t, "--account=demo", stdout.String())
+			})
+		})
+
+		t.Run("list, view, and delete hide and reject --account", func(t *testing.T) {
+			for _, tc := range []struct {
+				path    []string
+				args    []string
+				wantErr string
+			}{
+				{
+					path:    []string{"auth", "identity", "list"},
+					args:    []string{"auth", "identity", "list", "--account", "bob"},
+					wantErr: "`--account` is not supported for `gh auth identity list`",
+				},
+				{
+					path:    []string{"auth", "identity", "view"},
+					args:    []string{"auth", "identity", "view", "work", "--account", "bob"},
+					wantErr: "`--account` is not supported for `gh auth identity view`",
+				},
+				{
+					path:    []string{"auth", "identity", "delete"},
+					args:    []string{"auth", "identity", "delete", "work", "--account", "bob"},
+					wantErr: "`--account` is not supported for `gh auth identity delete`",
+				},
+			} {
+				f := newTestRootFactory(t, nil)
+				rootCmd, err := NewCmdRoot(f, &telemetry.NoOpService{}, "1.0.0", "")
+				require.NoError(t, err)
+
+				subCmd, _, err := rootCmd.Find(tc.path)
+				require.NoError(t, err)
+				var helpBuf bytes.Buffer
+				WriteHelp(&helpBuf, f.IOStreams.ColorScheme(), subCmd)
+				assert.NotContains(t, helpBuf.String(), "--account")
+
+				rootCmd.SetArgs(tc.args)
+				err = rootCmd.Execute()
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+
+			f := newTestRootFactory(t, nil)
+			rootCmd, err := NewCmdRoot(f, &telemetry.NoOpService{}, "1.0.0", "")
+			require.NoError(t, err)
+			var compOut, compErr bytes.Buffer
+			rootCmd.SetOut(&compOut)
+			rootCmd.SetErr(&compErr)
+			require.NoError(t, executeWithAccountArgs(rootCmd, f, []string{cobra.ShellCompRequestCmd, "auth", "identity", "list", "--"}))
+			assert.NotContains(t, compOut.String(), "--account")
+		})
 	})
 }

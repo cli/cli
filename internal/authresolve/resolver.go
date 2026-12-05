@@ -318,7 +318,7 @@ func (r *Resolver) resolve(ctx context.Context, target Target, refresh bool) (Re
 				RefreshStatus: gh.RefreshStatusInapplicable,
 			}, nil
 		}
-		matched, ok := matchSavedUser(auth.UsersForHost(canonicalHost), sel.Account)
+		storedHost, matched, ok := findSavedUser(auth, canonicalHost, sel.Account)
 		if !ok {
 			return Resolution{}, &AccountNotFoundError{
 				Host:    canonicalHost,
@@ -326,7 +326,7 @@ func (r *Resolver) resolve(ctx context.Context, target Target, refresh bool) (Re
 				Source:  sel.Source,
 			}
 		}
-		cred, status, err := lookupUserTokenStrict(auth, canonicalHost, matched, refresh)
+		cred, status, err := lookupUserTokenStrict(auth, canonicalHost, storedHost, matched, refresh)
 		if err != nil {
 			return Resolution{}, err
 		}
@@ -359,7 +359,7 @@ func (r *Resolver) resolve(ctx context.Context, target Target, refresh bool) (Re
 			}
 		}
 		if hasScope && scopeMatchesHost(scopeMatch.Host, canonicalHost) && (scopeMatch.Host != "" || isKnownHost(auth, canonicalHost, mappedViaAPIHost)) {
-			matched, ok := matchSavedUser(auth.UsersForHost(canonicalHost), scopeMatch.Account)
+			storedHost, matched, ok := findSavedUser(auth, canonicalHost, scopeMatch.Account)
 			if !ok {
 				return Resolution{}, &BoundAccountMissingError{
 					Host:      canonicalHost,
@@ -369,7 +369,7 @@ func (r *Resolver) resolve(ctx context.Context, target Target, refresh bool) (Re
 					ScopePath: scopeMatch.ScopePath,
 				}
 			}
-			cred, status, err := lookupUserTokenStrict(auth, canonicalHost, matched, refresh)
+			cred, status, err := lookupUserTokenStrict(auth, canonicalHost, storedHost, matched, refresh)
 			if err != nil {
 				return Resolution{}, err
 			}
@@ -495,8 +495,8 @@ func resolveCanonicalHost(ctx context.Context, auth AuthProvider, host string, d
 		return normalized, false, nil, nil
 	}
 	if sel.Account != "" {
-		if matched, found := matchSavedUser(auth.UsersForHost(normalized), sel.Account); found {
-			if cred, tokErr := auth.TokenForUser(normalized, matched); tokErr == nil && cred.Token != "" {
+		if storedHost, matched, found := findSavedUser(auth, normalized, sel.Account); found {
+			if cred, tokErr := auth.TokenForUser(storedHost, matched); tokErr == nil && cred.Token != "" {
 				return normalized, false, nil, nil
 			}
 		}
@@ -510,8 +510,8 @@ func resolveCanonicalHost(ctx context.Context, auth AuthProvider, host string, d
 				return "", false, nil, scopeErr
 			}
 			if matchedScope && scopeMatchesHost(scopeMatch.Host, normalized) {
-				if matchedUser, found := matchSavedUser(auth.UsersForHost(normalized), scopeMatch.Account); found {
-					if cred, tokErr := auth.TokenForUser(normalized, matchedUser); tokErr == nil && cred.Token != "" {
+				if storedHost, matchedUser, found := findSavedUser(auth, normalized, scopeMatch.Account); found {
+					if cred, tokErr := auth.TokenForUser(storedHost, matchedUser); tokErr == nil && cred.Token != "" {
 						return normalized, false, &scopeMatch, nil
 					}
 				}
@@ -605,6 +605,32 @@ func isEnvTokenSource(source string) bool {
 	return strings.HasSuffix(source, "_TOKEN")
 }
 
+// findSavedUser locates candidate under canonicalHost first, then across any
+// distinct case-equivalent host keys in auth.Hosts() sorted alphabetically.
+func findSavedUser(auth AuthProvider, canonicalHost, candidate string) (storedHost, matchedUser string, ok bool) {
+	if matched, found := matchSavedUser(auth.UsersForHost(canonicalHost), candidate); found {
+		return canonicalHost, matched, true
+	}
+	var extras []string
+	seen := map[string]struct{}{canonicalHost: {}}
+	for _, known := range auth.Hosts() {
+		if _, exists := seen[known]; exists {
+			continue
+		}
+		if strings.EqualFold(known, canonicalHost) {
+			seen[known] = struct{}{}
+			extras = append(extras, known)
+		}
+	}
+	slices.Sort(extras)
+	for _, hostKey := range extras {
+		if matched, found := matchSavedUser(auth.UsersForHost(hostKey), candidate); found {
+			return hostKey, matched, true
+		}
+	}
+	return "", "", false
+}
+
 func matchSavedUser(users []string, candidate string) (string, bool) {
 	for _, u := range users {
 		if strings.EqualFold(u, candidate) {
@@ -616,21 +642,22 @@ func matchSavedUser(users []string, candidate string) (string, bool) {
 
 // lookupUserTokenStrict resolves the credential for an explicitly selected or
 // bound account and fails closed whenever no usable credential exists or the
-// stored credential was removed, emptied, or expired on reread.
-func lookupUserTokenStrict(auth AuthProvider, host, user string, refresh bool) (gh.Credential, gh.RefreshStatus, error) {
+// stored credential was removed, emptied, or expired on reread. storedHost is
+// used for storage reads while displayHost is preserved in user-facing errors.
+func lookupUserTokenStrict(auth AuthProvider, displayHost, storedHost, user string, refresh bool) (gh.Credential, gh.RefreshStatus, error) {
 	var (
 		cred   gh.Credential
 		status gh.RefreshStatus
 		err    error
 	)
 	if refresh {
-		cred, status, err = auth.TokenForUserWithRefresh(host, user)
+		cred, status, err = auth.TokenForUserWithRefresh(storedHost, user)
 	} else {
-		cred, err = auth.TokenForUser(host, user)
+		cred, err = auth.TokenForUser(storedHost, user)
 		status = gh.RefreshStatusInapplicable
 	}
 	if status == gh.RefreshStatusExpired {
-		return gh.Credential{}, status, &ExpiredTokenError{Host: host, Account: user}
+		return gh.Credential{}, status, &ExpiredTokenError{Host: displayHost, Account: user}
 	}
 	if err != nil {
 		if cred.Token == "" || isCredentialStorageError(err, status) {
@@ -638,14 +665,14 @@ func lookupUserTokenStrict(auth AuthProvider, host, user string, refresh bool) (
 		}
 		// Confirm the stored credential is still present and usable before
 		// retaining an access token after a transient renewal failure.
-		current, readErr := auth.TokenForUser(host, user)
+		current, readErr := auth.TokenForUser(storedHost, user)
 		if readErr != nil || current.Token == "" {
 			return gh.Credential{}, status, err
 		}
 		cred = current
 	}
 	if cred.Token == "" {
-		return gh.Credential{}, status, fmt.Errorf("no usable token found for %s account %q; run `gh auth login --hostname %s`", host, user, host)
+		return gh.Credential{}, status, fmt.Errorf("no usable token found for %s account %q; run `gh auth login --hostname %s`", displayHost, user, displayHost)
 	}
 	return cred, status, nil
 }
