@@ -305,7 +305,11 @@ func Login(opts *LoginOptions) error {
 	authEvent.RecordHelperAfter(opts.CredentialFlow.ResultingHelperCategory())
 
 	if keyToUpload != "" {
-		uploaded, err := sshKeyUpload(httpClient, hostname, keyToUpload, keyTitle)
+		uploadClient := opts.PlainHTTPClient
+		if uploadClient == nil {
+			uploadClient = httpClient
+		}
+		uploaded, err := sshKeyUpload(uploadClient, hostname, authToken, keyToUpload, keyTitle)
 		if err != nil {
 			return err
 		}
@@ -333,14 +337,44 @@ func scopesSentence(scopes []string) string {
 	return strings.Join(quoted, ", ")
 }
 
-func sshKeyUpload(httpClient *http.Client, hostname, keyFile string, title string) (bool, error) {
+func sshKeyUpload(httpClient *http.Client, hostname, authToken, keyFile string, title string) (bool, error) {
 	f, err := os.Open(keyFile)
 	if err != nil {
 		return false, err
 	}
 	defer f.Close()
 
-	return add.SSHKeyUpload(httpClient, hostname, f, title)
+	return add.SSHKeyUpload(httpClientWithAuthToken(httpClient, authToken), hostname, f, title)
+}
+
+func httpClientWithAuthToken(base *http.Client, authToken string) *http.Client {
+	if base == nil || authToken == "" {
+		return base
+	}
+	clientCopy := *base
+	transport := clientCopy.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	// Reuse api.AddAuthTokenHeaderWithRefresh so cross-host HTTP redirects
+	// never receive the authentication token, while authenticating the target
+	// request (including custom api_host gateways) strictly with authToken.
+	clientCopy.Transport = api.AddAuthTokenHeaderWithRefresh(transport, staticRefreshingConfig{
+		token: authToken,
+	})
+	return &clientCopy
+}
+
+type staticRefreshingConfig struct {
+	token string
+}
+
+func (r staticRefreshingConfig) ActiveTokenWithRefresh(_ string) (gh.Credential, gh.RefreshStatus, error) {
+	return gh.Credential{Token: r.token}, gh.RefreshStatusInapplicable, nil
+}
+
+func (r staticRefreshingConfig) HostForAPIHost(_ string) (string, bool) {
+	return "", false
 }
 
 // GetCurrentLogin returns the login of the user the token belongs to.

@@ -1,6 +1,7 @@
 package shared
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -9,7 +10,9 @@ import (
 	"testing"
 
 	"github.com/MakeNowJust/heredoc"
+	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/internal/authflow"
+	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/cli/cli/v2/internal/browser"
 	"github.com/cli/cli/v2/internal/config"
 	"github.com/cli/cli/v2/internal/gh"
@@ -963,4 +966,144 @@ func Test_scopesSentence(t *testing.T) {
 			}
 		})
 	}
+}
+
+type scopeProviderStub struct {
+	match authresolve.ScopeMatch
+	ok    bool
+}
+
+func (s scopeProviderStub) ResolveScope(_ context.Context, _ string) (authresolve.ScopeMatch, bool, error) {
+	return s.match, s.ok, nil
+}
+
+func TestLoginSSHKeyUploadUsesExplicitAuthTokenOverScopeProvider(t *testing.T) {
+	cfg, _ := config.NewIsolatedTestConfig(t, "")
+	_, err := cfg.Authentication().Login("github.com", "bob", "BOB_BOUND_TOKEN", "https", false)
+	require.NoError(t, err)
+
+	resolver := authresolve.New(func() (gh.Config, error) { return cfg, nil })
+	resolver.SetScopeProvider(scopeProviderStub{
+		match: authresolve.ScopeMatch{
+			Identity:  "work",
+			Host:      "github.com",
+			Account:   "bob",
+			Source:    authresolve.SourceBindingRepository,
+			ScopePath: "/work/repo/.git",
+		},
+		ok: true,
+	})
+
+	reg := &httpmock.Registry{}
+	defer reg.Verify(t)
+
+	var gotAuthHeaders []string
+	reg.Register(httpmock.REST("GET", "user/keys"), func(req *http.Request) (*http.Response, error) {
+		gotAuthHeaders = append(gotAuthHeaders, req.Header.Get("Authorization"))
+		return httpmock.StringResponse("[]")(req)
+	})
+	reg.Register(httpmock.REST("POST", "user/keys"), func(req *http.Request) (*http.Response, error) {
+		gotAuthHeaders = append(gotAuthHeaders, req.Header.Get("Authorization"))
+		return httpmock.StringResponse(`{"id":1}`)(req)
+	})
+
+	keyDir := t.TempDir()
+	keyPath := filepath.Join(keyDir, "id_ed25519.pub")
+	require.NoError(t, os.WriteFile(keyPath, []byte("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest alice@example.com\n"), 0o600))
+
+	httpClient := &http.Client{
+		Transport: api.AddAuthTokenHeaderWithRefresh(reg, resolver),
+	}
+
+	uploaded, err := sshKeyUpload(httpClient, "github.com", "ALICE_LOGIN_TOKEN", keyPath, "Alice Key")
+	require.NoError(t, err)
+	assert.True(t, uploaded)
+	assert.Equal(t, []string{"token ALICE_LOGIN_TOKEN", "token ALICE_LOGIN_TOKEN"}, gotAuthHeaders)
+}
+
+func TestLoginSSHKeyUploadDoesNotLeakTokenOnCrossHostRedirect(t *testing.T) {
+	reg := &httpmock.Registry{}
+	defer reg.Verify(t)
+
+	var gotRedirectAuth string
+	reg.Register(httpmock.REST("GET", "user/keys"), func(req *http.Request) (*http.Response, error) {
+		assert.Equal(t, "token ALICE_LOGIN_TOKEN", req.Header.Get("Authorization"))
+		return &http.Response{
+			StatusCode: http.StatusFound,
+			Header:     http.Header{"Location": []string{"https://evil.example.com/keys"}},
+			Body:       http.NoBody,
+			Request:    req,
+		}, nil
+	})
+	reg.Register(httpmock.MatchAny, func(req *http.Request) (*http.Response, error) {
+		assert.Equal(t, "evil.example.com", req.URL.Host)
+		gotRedirectAuth = req.Header.Get("Authorization")
+		return httpmock.StringResponse("[]")(req)
+	})
+	reg.Register(httpmock.REST("POST", "user/keys"), httpmock.StringResponse(`{"id":1}`))
+
+	keyDir := t.TempDir()
+	keyPath := filepath.Join(keyDir, "id_ed25519.pub")
+	require.NoError(t, os.WriteFile(keyPath, []byte("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest alice@example.com\n"), 0o600))
+
+	uploaded, err := sshKeyUpload(&http.Client{Transport: reg}, "github.com", "ALICE_LOGIN_TOKEN", keyPath, "Alice Key")
+	require.NoError(t, err)
+	assert.True(t, uploaded)
+	assert.Empty(t, gotRedirectAuth, "cross-host redirect must not receive Authorization header")
+}
+
+func TestLoginSSHKeyUploadWithCustomAPIHostAndCrossHostRedirect(t *testing.T) {
+	cfg, _ := config.NewIsolatedTestConfig(t, "")
+	_, err := cfg.Authentication().Login("github.com", "bob", "BOB_BOUND_TOKEN", "https", false)
+	require.NoError(t, err)
+	cfg.Set("github.com", "api_host", "gateway.example.com")
+
+	resolver := authresolve.New(func() (gh.Config, error) { return cfg, nil })
+	resolver.SetScopeProvider(scopeProviderStub{
+		match: authresolve.ScopeMatch{
+			Identity:  "work",
+			Host:      "github.com",
+			Account:   "bob",
+			Source:    authresolve.SourceBindingRepository,
+			ScopePath: "/work/repo/.git",
+		},
+		ok: true,
+	})
+
+	reg := &httpmock.Registry{}
+	defer reg.Verify(t)
+
+	var gotGatewayAuth, gotRedirectAuth, gotPostAuth string
+	reg.Register(httpmock.REST("GET", "api/v3/user/keys"), func(req *http.Request) (*http.Response, error) {
+		gotGatewayAuth = req.Header.Get("Authorization")
+		return &http.Response{
+			StatusCode: http.StatusFound,
+			Header:     http.Header{"Location": []string{"https://evil.example.com/keys"}},
+			Body:       http.NoBody,
+			Request:    req,
+		}, nil
+	})
+	reg.Register(httpmock.MatchAny, func(req *http.Request) (*http.Response, error) {
+		assert.Equal(t, "evil.example.com", req.URL.Host)
+		gotRedirectAuth = req.Header.Get("Authorization")
+		return httpmock.StringResponse("[]")(req)
+	})
+	reg.Register(httpmock.REST("POST", "api/v3/user/keys"), func(req *http.Request) (*http.Response, error) {
+		gotPostAuth = req.Header.Get("Authorization")
+		return httpmock.StringResponse(`{"id":1}`)(req)
+	})
+
+	keyDir := t.TempDir()
+	keyPath := filepath.Join(keyDir, "id_ed25519.pub")
+	require.NoError(t, os.WriteFile(keyPath, []byte("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest alice@example.com\n"), 0o600))
+
+	httpClient := &http.Client{
+		Transport: api.AddAuthTokenHeaderWithRefresh(reg, resolver),
+	}
+	uploaded, err := sshKeyUpload(httpClient, "gateway.example.com", "ALICE_LOGIN_TOKEN", keyPath, "Alice Key")
+	require.NoError(t, err)
+	assert.True(t, uploaded)
+	assert.Equal(t, "token ALICE_LOGIN_TOKEN", gotGatewayAuth)
+	assert.Empty(t, gotRedirectAuth, "cross-host redirect from custom api_host must not receive Authorization header")
+	assert.Equal(t, "token ALICE_LOGIN_TOKEN", gotPostAuth)
 }

@@ -2,7 +2,9 @@ package login
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -18,6 +20,7 @@ import (
 	ghconfig "github.com/cli/cli/v2/internal/config"
 	"github.com/cli/cli/v2/internal/gh"
 	ghmock "github.com/cli/cli/v2/internal/gh/mock"
+	"github.com/cli/cli/v2/internal/identity"
 	"github.com/cli/cli/v2/internal/keyring"
 	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/cli/cli/v2/pkg/iostreams"
@@ -26,6 +29,48 @@ import (
 )
 
 type tinyConfig map[string]string
+
+type stubScopeProvider struct {
+	matches map[string]authresolve.ScopeMatch
+	err     error
+}
+
+type noKeyringConfig struct {
+	gh.Config
+	t *testing.T
+}
+
+func (c *noKeyringConfig) Authentication() gh.AuthConfig {
+	return &noKeyringAuthConfig{AuthConfig: c.Config.Authentication(), t: c.t}
+}
+
+type noKeyringAuthConfig struct {
+	gh.AuthConfig
+	t *testing.T
+}
+
+func (a *noKeyringAuthConfig) TokenFromKeyring(host string) (string, error) {
+	a.t.Fatalf("unexpected TokenFromKeyring(%q) call when GH_TOKEN is set", host)
+	return "", keyring.ErrNotFound
+}
+
+func (a *noKeyringAuthConfig) TokenFromKeyringForUser(host, user string) (string, error) {
+	a.t.Fatalf("unexpected TokenFromKeyringForUser(%q, %q) call when GH_TOKEN is set", host, user)
+	return "", keyring.ErrNotFound
+}
+
+func (a *noKeyringAuthConfig) HasStoredHostConfig(host string) bool {
+	a.t.Fatalf("unexpected HasStoredHostConfig(%q) call when GH_TOKEN is set", host)
+	return false
+}
+
+func (s *stubScopeProvider) ResolveScope(_ context.Context, host string) (authresolve.ScopeMatch, bool, error) {
+	if s.err != nil {
+		return authresolve.ScopeMatch{}, false, s.err
+	}
+	m, ok := s.matches[strings.ToLower(host)]
+	return m, ok, nil
+}
 
 type tinyFullConfig struct {
 	gh.Config
@@ -1089,6 +1134,504 @@ func Test_helperRun(t *testing.T) {
 				password=CORP_ALICE_TOK
 			`),
 		},
+		{
+			name: "bound logged-out account with git username emits quit=true and actionable error",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "alice", "ALICE_TOKEN", "", false)
+				require.NoError(t, err)
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				r := authresolve.New(cfgFunc)
+				r.SetScopeProvider(&stubScopeProvider{
+					matches: map[string]authresolve.ScopeMatch{
+						"github.com": {
+							Identity:  "work",
+							Host:      "github.com",
+							Account:   "bob",
+							Source:    authresolve.SourceBindingRepository,
+							ScopePath: "/work/repo/.git",
+						},
+					},
+				})
+				return r, cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=github.com
+				username=bob
+			`),
+			wantErr:    true,
+			wantStdout: "quit=true\n",
+			wantStderr: "identity \"work\" binds this repository to github.com account \"bob\", which is not logged in; run `gh auth login --hostname github.com` or `gh auth use --unset --hostname github.com`\n",
+		},
+		{
+			name: "bound logged-out account without git username emits quit=true via BoundAccountMissingError",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "alice", "ALICE_TOKEN", "", false)
+				require.NoError(t, err)
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				r := authresolve.New(cfgFunc)
+				r.SetScopeProvider(&stubScopeProvider{
+					matches: map[string]authresolve.ScopeMatch{
+						"github.com": {
+							Identity:  "work",
+							Host:      "github.com",
+							Account:   "bob",
+							Source:    authresolve.SourceBindingDirectory,
+							ScopePath: "/work",
+						},
+					},
+				})
+				return r, cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=github.com
+			`),
+			wantErr:    true,
+			wantStdout: "quit=true\n",
+			wantStderr: "identity \"work\" binds this directory to github.com account \"bob\", which is not logged in; run `gh auth login --hostname github.com` or `gh auth use --unset --directory /work --hostname github.com`\n",
+		},
+		{
+			name: "bound logged-out account on gist.corp.example with git username emits quit=true",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("corp.example", "alice", "CORP_ALICE_TOK", "", false)
+				require.NoError(t, err)
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				r := authresolve.New(cfgFunc)
+				r.SetScopeProvider(&stubScopeProvider{
+					matches: map[string]authresolve.ScopeMatch{
+						"corp.example": {
+							Identity:  "corp",
+							Host:      "corp.example",
+							Account:   "bob",
+							Source:    authresolve.SourceBindingRepository,
+							ScopePath: "/corp/repo/.git",
+						},
+					},
+				})
+				return r, cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=gist.corp.example
+				username=bob
+			`),
+			wantErr:    true,
+			wantStdout: "quit=true\n",
+			wantStderr: "identity \"corp\" binds this repository to corp.example account \"bob\", which is not logged in; run `gh auth login --hostname corp.example` or `gh auth use --unset --hostname corp.example`\n",
+		},
+		{
+			name: "conflicting URL username inside bound repo fails closed with quit=true",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "alice", "ALICE_TOKEN", "", false)
+				require.NoError(t, err)
+				_, err = cfg.Authentication().Login("github.com", "bob", "BOB_TOKEN", "", false)
+				require.NoError(t, err)
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				r := authresolve.New(cfgFunc)
+				r.SetScopeProvider(&stubScopeProvider{
+					matches: map[string]authresolve.ScopeMatch{
+						"github.com": {
+							Identity:  "work",
+							Host:      "github.com",
+							Account:   "bob",
+							Source:    authresolve.SourceBindingRepository,
+							ScopePath: "/work/repo/.git",
+						},
+					},
+				})
+				return r, cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=github.com
+				username=ghp_SECRET_IN_URL
+			`),
+			wantErr:    true,
+			wantStdout: "quit=true\n",
+			wantStderr: "remote URL username conflicts with bound identity \"work\" (github.com account bob); update the remote URL or run `gh auth use --unset --hostname github.com`\n",
+		},
+		{
+			name: "logged-out sole account on GHES host fails closed with quit=true",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				r := authresolve.New(cfgFunc)
+				r.SetScopeProvider(&stubScopeProvider{
+					matches: map[string]authresolve.ScopeMatch{
+						"ghe.corp": {
+							Identity:  "corp",
+							Host:      "ghe.corp",
+							Account:   "bob",
+							Source:    authresolve.SourceBindingRepository,
+							ScopePath: "/corp/repo/.git",
+						},
+					},
+				})
+				return r, cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=ghe.corp
+				username=bob
+			`),
+			wantErr:    true,
+			wantStdout: "quit=true\n",
+			wantStderr: "identity \"corp\" binds this repository to ghe.corp account \"bob\", which is not logged in; run `gh auth login --hostname ghe.corp` or `gh auth use --unset --hostname ghe.corp`\n",
+		},
+		{
+			name: "corrupt bound identity error emits quit=true on no-username branch",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "alice", "ALICE_TOKEN", "", false)
+				require.NoError(t, err)
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				r := authresolve.New(cfgFunc)
+				r.SetScopeProvider(&stubScopeProvider{
+					err: errors.New(`loading bound identity "broken": identity not found`),
+				})
+				return r, cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=github.com
+			`),
+			wantErr:    true,
+			wantStdout: "quit=true\n",
+			wantStderr: "loading bound identity \"broken\": identity not found\n",
+		},
+		{
+			name: "keyring error for bound account emits quit=true on no-username branch",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "bob", "BOB_TOKEN", "", true)
+				require.NoError(t, err)
+				require.NoError(t, keyring.Delete("gh:github.com", "bob"))
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				r := authresolve.New(cfgFunc)
+				r.SetScopeProvider(&stubScopeProvider{
+					matches: map[string]authresolve.ScopeMatch{
+						"github.com": {
+							Identity:  "work",
+							Host:      "github.com",
+							Account:   "bob",
+							Source:    authresolve.SourceBindingRepository,
+							ScopePath: "/work/repo/.git",
+						},
+					},
+				})
+				return r, cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=github.com
+			`),
+			wantErr:    true,
+			wantStdout: "quit=true\n",
+			wantStderr: "no token found for 'bob'\n",
+		},
+		{
+			name: "explicit :443 default HTTPS port matches bound account and echoes original host",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "alice", "ALICE_TOKEN", "", false)
+				require.NoError(t, err)
+				_, err = cfg.Authentication().Login("github.com", "bob", "BOB_TOKEN", "", false)
+				require.NoError(t, err)
+				require.NoError(t, cfg.Authentication().SwitchUser("github.com", "alice"))
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				r := authresolve.New(cfgFunc)
+				r.SetScopeProvider(&stubScopeProvider{
+					matches: map[string]authresolve.ScopeMatch{
+						"github.com": {
+							Identity:  "work",
+							Host:      "github.com",
+							Account:   "bob",
+							Source:    authresolve.SourceBindingRepository,
+							ScopePath: "/work/repo/.git",
+						},
+					},
+				})
+				return r, cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=github.com:443
+			`),
+			wantStdout: heredoc.Doc(`
+				protocol=https
+				host=github.com:443
+				username=bob
+				password=BOB_TOKEN
+			`),
+		},
+		{
+			name: "directly configured gist.corp.example is not overridden by parent corp.example binding",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("corp.example", "bob", "BOB_CORP", "", false)
+				require.NoError(t, err)
+				_, err = cfg.Authentication().Login("gist.corp.example", "gist-user", "GIST_TOK", "", false)
+				require.NoError(t, err)
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				r := authresolve.New(cfgFunc)
+				r.SetScopeProvider(&stubScopeProvider{
+					matches: map[string]authresolve.ScopeMatch{
+						"corp.example": {
+							Identity:  "corp",
+							Host:      "corp.example",
+							Account:   "bob",
+							Source:    authresolve.SourceBindingRepository,
+							ScopePath: "/corp/repo/.git",
+						},
+					},
+				})
+				return r, cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=gist.corp.example
+			`),
+			wantStdout: heredoc.Doc(`
+				protocol=https
+				host=gist.corp.example
+				username=gist-user
+				password=GIST_TOK
+			`),
+		},
+		{
+			name: "x-access-token username in bound scope returns bound account credentials",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "alice", "ALICE_TOKEN", "", false)
+				require.NoError(t, err)
+				_, err = cfg.Authentication().Login("github.com", "bob", "BOB_TOKEN", "", false)
+				require.NoError(t, err)
+				require.NoError(t, cfg.Authentication().SwitchUser("github.com", "alice"))
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				r := authresolve.New(cfgFunc)
+				r.SetScopeProvider(&stubScopeProvider{
+					matches: map[string]authresolve.ScopeMatch{
+						"github.com": {
+							Identity:  "work",
+							Host:      "github.com",
+							Account:   "bob",
+							Source:    authresolve.SourceBindingRepository,
+							ScopePath: "/work/repo/.git",
+						},
+					},
+				})
+				return r, cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=github.com
+				username=x-access-token
+			`),
+			wantStdout: heredoc.Doc(`
+				protocol=https
+				host=github.com
+				username=bob
+				password=BOB_TOKEN
+			`),
+		},
+		{
+			name: "GH_ACCOUNT on bound GHES host with zero saved accounts emits quit=true",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				r := authresolve.New(cfgFunc)
+				r.SetSelection(authresolve.Selection{Account: "bob", Source: authresolve.SourceEnvAccount})
+				r.SetScopeProvider(&stubScopeProvider{
+					matches: map[string]authresolve.ScopeMatch{
+						"ghe.corp": {
+							Identity:  "corp",
+							Host:      "ghe.corp",
+							Account:   "bob",
+							Source:    authresolve.SourceBindingRepository,
+							ScopePath: "/corp/repo/.git",
+						},
+					},
+				})
+				return r, cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=ghe.corp
+			`),
+			wantErr:    true,
+			wantStdout: "quit=true\n",
+			wantStderr: "account \"bob\" is not logged in on ghe.corp; run `gh auth login --hostname ghe.corp`\n",
+		},
+		{
+			name: "GH_ACCOUNT does not fall back from directly bound logged-out gist.<host> to parent host",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("corp.example", "bob", "PARENT_BOB_TOK", "", false)
+				require.NoError(t, err)
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				r := authresolve.New(cfgFunc)
+				r.SetSelection(authresolve.Selection{Account: "bob", Source: authresolve.SourceEnvAccount})
+				r.SetScopeProvider(&stubScopeProvider{
+					matches: map[string]authresolve.ScopeMatch{
+						"gist.corp.example": {
+							Identity:  "gist-corp",
+							Host:      "gist.corp.example",
+							Account:   "gist-bob",
+							Source:    authresolve.SourceBindingRepository,
+							ScopePath: "/gist/repo/.git",
+						},
+					},
+				})
+				return r, cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=gist.corp.example
+			`),
+			wantErr:    true,
+			wantStdout: "quit=true\n",
+			wantStderr: "account \"bob\" is not logged in on gist.corp.example; run `gh auth login --hostname gist.corp.example`\n",
+		},
+		{
+			name: "GH_TOKEN-only git-credential lookup never touches keyring",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				t.Setenv("GH_TOKEN", "ENV_ONLY_TOKEN")
+				wrapped := &noKeyringConfig{Config: cfg, t: t}
+				cfgFunc := func() (gh.Config, error) { return wrapped, nil }
+				r := authresolve.New(cfgFunc)
+				r.SetScopeProvider(&stubScopeProvider{matches: map[string]authresolve.ScopeMatch{}})
+				return r, cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=gist.github.com
+			`),
+			wantStdout: heredoc.Doc(`
+				protocol=https
+				host=gist.github.com
+				username=x-access-token
+				password=ENV_ONLY_TOKEN
+			`),
+		},
+		{
+			name: "unrelated user@host URL in unbound repo does not emit quit=true",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "alice", "ALICE_TOKEN", "", false)
+				require.NoError(t, err)
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				r := authresolve.New(cfgFunc)
+				r.SetScopeProvider(&stubScopeProvider{matches: map[string]authresolve.ScopeMatch{}})
+				return r, cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=github.com
+				username=someone-else
+			`),
+			wantErr:    true,
+			wantStdout: "",
+			wantStderr: "",
+		},
+		{
+			name: "bound logged-in account resolves via ScopeProvider without git username",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "alice", "ALICE_TOKEN", "", false)
+				require.NoError(t, err)
+				_, err = cfg.Authentication().Login("github.com", "bob", "BOB_TOKEN", "", false)
+				require.NoError(t, err)
+				require.NoError(t, cfg.Authentication().SwitchUser("github.com", "alice"))
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				r := authresolve.New(cfgFunc)
+				r.SetScopeProvider(&stubScopeProvider{
+					matches: map[string]authresolve.ScopeMatch{
+						"github.com": {
+							Identity:  "work",
+							Host:      "github.com",
+							Account:   "bob",
+							Source:    authresolve.SourceBindingRepository,
+							ScopePath: "/work/repo/.git",
+						},
+					},
+				})
+				return r, cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=github.com
+			`),
+			wantStdout: heredoc.Doc(`
+				protocol=https
+				host=github.com
+				username=bob
+				password=BOB_TOKEN
+			`),
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1198,6 +1741,61 @@ func TestGitCredentialFillQuitStopsFallback(t *testing.T) {
 		assert.Contains(t, stdout, "username=fallback\n")
 		assert.Contains(t, stdout, "password=FALLBACK_TOKEN\n")
 	})
+
+	t.Run("quit=true stops fallback helper when bound directory targets logged-out account", func(t *testing.T) {
+		boundDir := filepath.Join(tmpDir, "bound-dir")
+		require.NoError(t, os.MkdirAll(boundDir, 0o755))
+		globalCfg := filepath.Join(tmpDir, "bound-global.gitconfig")
+		store := identity.NewStore(identity.StoreOptions{
+			ConfigDir:       cfgDir,
+			GhPath:          "gh",
+			GitClient:       &git.Client{GitPath: gitPath},
+			GlobalGitConfig: globalCfg,
+		})
+		_, err := store.CreateIdentityAndBind(t.Context(),
+			identity.Identity{Name: "loggedout-work", Host: "github.com", Account: "bob"},
+			identity.Binding{Identity: "loggedout-work", Host: "github.com", Kind: identity.ScopeDirectory, Path: boundDir},
+		)
+		require.NoError(t, err)
+
+		cmd := exec.Command(gitPath,
+			"-c", "credential.helper=",
+			"-c", "credential.helper="+helper1,
+			"-c", "credential.helper="+helper2,
+			"credential", "fill",
+		)
+		cmd.Dir = boundDir
+		cmd.Stdin = strings.NewReader("protocol=https\nhost=github.com\nusername=bob\n\n")
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		env := []string{
+			"GIT_TERMINAL_PROMPT=0",
+			"GH_WANT_HELPER_PROCESS=1",
+			"GH_CONFIG_DIR=" + cfgDir,
+			"GH_ACCOUNT=",
+			"GH_HOST=",
+			"GH_TOKEN=",
+			"GITHUB_TOKEN=",
+			"GH_ENTERPRISE_TOKEN=",
+			"GITHUB_ENTERPRISE_TOKEN=",
+		}
+		for _, kv := range os.Environ() {
+			k, _, _ := strings.Cut(kv, "=")
+			switch strings.ToUpper(k) {
+			case "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+				"GH_HOST", "GH_ACCOUNT", "GH_CONFIG_DIR",
+				"GIT_TERMINAL_PROMPT", "GH_WANT_HELPER_PROCESS":
+				continue
+			}
+			env = append(env, kv)
+		}
+		cmd.Env = env
+		err = cmd.Run()
+		require.Error(t, err)
+		assert.NotContains(t, stdout.String(), "FALLBACK_TOKEN")
+		assert.Contains(t, stderr.String(), `identity "loggedout-work" binds this directory to github.com account "bob", which is not logged in`)
+	})
 }
 
 func TestHelperProcess(t *testing.T) {
@@ -1216,6 +1814,9 @@ func TestHelperProcess(t *testing.T) {
 		return ghconfig.NewConfig()
 	}
 	resolver := authresolve.New(cfgFunc)
+	gc := &git.Client{}
+	store := identity.NewStore(identity.StoreOptions{ConfigDir: os.Getenv("GH_CONFIG_DIR"), GitClient: gc})
+	resolver.SetScopeProvider(identity.NewScopeProvider(store, gc, nil))
 	if acc := strings.TrimSpace(os.Getenv("GH_ACCOUNT")); acc != "" {
 		resolver.SetSelection(authresolve.Selection{Account: acc, Source: authresolve.SourceEnvAccount})
 	}
