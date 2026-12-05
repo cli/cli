@@ -193,7 +193,15 @@ func TestPrepareAccountArgs(t *testing.T) {
 		auth := &cobra.Command{Use: "auth"}
 		DisableAccountOverride(auth)
 		authAlias := &cobra.Command{Use: "my-auth-alias", DisableFlagParsing: true}
-		auth.AddCommand(authAlias)
+		status := &cobra.Command{Use: "status"}
+		status.Flags().StringSlice("json", nil, "json fields")
+		status.Flags().StringP("template", "t", "", "template")
+		identity := &cobra.Command{Use: "identity"}
+		create := &cobra.Command{Use: "create"}
+		create.Flags().String("account", "", "local account")
+		create.Flags().StringP("hostname", "h", "", "hostname")
+		identity.AddCommand(create)
+		auth.AddCommand(authAlias, status, identity)
 		root.AddCommand(ext, normal, auth)
 		return root
 	}
@@ -252,6 +260,85 @@ func TestPrepareAccountArgs(t *testing.T) {
 			name:    "leading --account for disabled DisableFlagParsing command errors",
 			args:    []string{"--account", "bob", "auth", "my-auth-alias"},
 			wantErr: "`--account` is not supported for `gh auth my-auth-alias`",
+		},
+		{
+			name:    "leading --account before auth identity create errors",
+			args:    []string{"--account", "alice", "auth", "identity", "create", "work"},
+			wantErr: "`--account` is not supported for `gh auth identity create`",
+		},
+		{
+			name:    "leading --account=val before auth identity create errors",
+			args:    []string{"--account=alice", "auth", "identity", "create", "work"},
+			wantErr: "`--account` is not supported for `gh auth identity create`",
+		},
+		{
+			name:    "leading --account with local --account on auth identity create errors",
+			args:    []string{"--account", "alice", "auth", "identity", "create", "work", "--account", "bob"},
+			wantErr: "`--account` is not supported for `gh auth identity create`",
+		},
+		{
+			name:    "intermediate --account on auth before identity create errors",
+			args:    []string{"auth", "--account", "alice", "identity", "create", "work"},
+			wantErr: "`--account` is not supported for `gh auth identity create`",
+		},
+		{
+			name:    "intermediate --account on auth identity before create errors",
+			args:    []string{"auth", "identity", "--account", "alice", "create", "work"},
+			wantErr: "`--account` is not supported for `gh auth identity create`",
+		},
+		{
+			name:    "leading --hostname=val followed by --account=val before auth identity create errors",
+			args:    []string{"--hostname=github.com", "--account=alice", "auth", "identity", "create", "work"},
+			wantErr: "`--account` is not supported for `gh auth identity create`",
+		},
+		{
+			name:    "leading -h val followed by --account before auth identity create errors",
+			args:    []string{"-h", "github.com", "--account", "alice", "auth", "identity", "create", "work"},
+			wantErr: "`--account` is not supported for `gh auth identity create`",
+		},
+		{
+			name:    "intermediate -h val followed by --account on auth before identity create errors",
+			args:    []string{"auth", "-h", "github.com", "--account", "alice", "identity", "create", "work"},
+			wantErr: "`--account` is not supported for `gh auth identity create`",
+		},
+		{
+			name:    "intermediate -h val followed by --account on auth identity before create errors",
+			args:    []string{"auth", "identity", "-h", "github.com", "--account", "alice", "create", "work"},
+			wantErr: "`--account` is not supported for `gh auth identity create`",
+		},
+		{
+			name:    "intermediate -hgithub.com attached value followed by --account before create errors",
+			args:    []string{"auth", "identity", "-hgithub.com", "--account", "alice", "create", "work"},
+			wantErr: "`--account` is not supported for `gh auth identity create`",
+		},
+		{
+			name:    "intermediate --hostname val followed by --account on auth identity before create errors",
+			args:    []string{"auth", "identity", "--hostname", "github.com", "--account", "alice", "create", "work"},
+			wantErr: "`--account` is not supported for `gh auth identity create`",
+		},
+		{
+			name:     "value looking like --account=foo passed to --hostname before create is not rejected as unsupported flag",
+			args:     []string{"auth", "identity", "--hostname", "--account=foo", "create", "work"},
+			wantArgs: []string{"auth", "identity", "--hostname", "--account=foo", "create", "work"},
+			wantHas:  false,
+		},
+		{
+			name:     "template value looking like --account=demo before auth status is untouched",
+			args:     []string{"auth", "--template", "--account=demo", "status", "--json", "hosts"},
+			wantArgs: []string{"auth", "--template", "--account=demo", "status", "--json", "hosts"},
+			wantHas:  false,
+		},
+		{
+			name:     "local --account directly after create before positional arg is allowed",
+			args:     []string{"auth", "identity", "create", "--account", "bob", "work"},
+			wantArgs: []string{"auth", "identity", "create", "--account", "bob", "work"},
+			wantHas:  false,
+		},
+		{
+			name:     "local --account after create and positional arg is allowed",
+			args:     []string{"auth", "identity", "create", "work", "--account", "bob"},
+			wantArgs: []string{"auth", "identity", "create", "work", "--account", "bob"},
+			wantHas:  false,
 		},
 	}
 
