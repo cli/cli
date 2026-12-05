@@ -72,6 +72,16 @@ func (s *stubScopeProvider) ResolveScope(_ context.Context, host string) (authre
 	return m, ok, nil
 }
 
+func (s *stubScopeProvider) ResolvePathScope(ctx context.Context, host string) (authresolve.ScopeMatch, bool, error) {
+	return s.ResolveScope(ctx, host)
+}
+
+func (s *stubScopeProvider) HasOwnerBindings(string) bool { return false }
+
+func (s *stubScopeProvider) ResolveScopeForOwner(ctx context.Context, host, _ string) (authresolve.ScopeMatch, bool, error) {
+	return s.ResolveScope(ctx, host)
+}
+
 type tinyFullConfig struct {
 	gh.Config
 	auth *tinyAuthConfig

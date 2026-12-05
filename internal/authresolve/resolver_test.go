@@ -123,6 +123,16 @@ func (s *stubScopeProvider) ResolveScope(_ context.Context, host string) (ScopeM
 	return m, ok, nil
 }
 
+func (s *stubScopeProvider) ResolvePathScope(ctx context.Context, host string) (ScopeMatch, bool, error) {
+	return s.ResolveScope(ctx, host)
+}
+
+func (s *stubScopeProvider) HasOwnerBindings(string) bool { return false }
+
+func (s *stubScopeProvider) ResolveScopeForOwner(ctx context.Context, host, _ string) (ScopeMatch, bool, error) {
+	return s.ResolveScope(ctx, host)
+}
+
 func TestResolverPrecedence(t *testing.T) {
 	tests := []struct {
 		name            string
@@ -904,12 +914,18 @@ func TestFormatUnsetCommandAndHelpers(t *testing.T) {
 		formatUnsetCommandForOS(true, SourceBindingDirectory, `C:\work`, "github.com"))
 	assert.Equal(t, `gh auth use --unset --directory "C:\R&D" --hostname github.com`,
 		formatUnsetCommandForOS(true, SourceBindingDirectory, `C:\R&D`, "github.com"))
+	assert.Equal(t, "gh auth use --unset --owner acme --hostname github.com",
+		formatUnsetCommandForOS(false, SourceBindingOwner, "acme", "github.com"))
+	assert.Equal(t, "gh auth use --unset --owner acme --hostname github.com",
+		formatUnsetCommandForOS(true, SourceBindingOwner, "acme", "github.com"))
 
 	assert.True(t, SourceBindingRepository.IsBinding())
 	assert.True(t, SourceBindingDirectory.IsBinding())
+	assert.True(t, SourceBindingOwner.IsBinding())
 	assert.False(t, SourceActive.IsBinding())
 	assert.Equal(t, "repository", SourceBindingRepository.ScopeLabel())
 	assert.Equal(t, "directory", SourceBindingDirectory.ScopeLabel())
+	assert.Equal(t, "owner", SourceBindingOwner.ScopeLabel())
 	assert.Equal(t, "scope", SourceActive.ScopeLabel())
 
 	parent, ok := GistParentHost("gist.github.com")
@@ -928,4 +944,23 @@ func TestFormatUnsetCommandAndHelpers(t *testing.T) {
 	assert.False(t, ok)
 	_, ok = GistParentHost("github.com")
 	assert.False(t, ok)
+
+	missingErr := &BoundAccountMissingError{
+		Host:      "github.com",
+		Account:   "bob",
+		Identity:  "acme-bob",
+		Source:    SourceBindingOwner,
+		ScopePath: "acme",
+	}
+	assert.Contains(t, missingErr.Error(), "binds this owner to github.com")
+	assert.Contains(t, missingErr.Error(), "gh auth use --unset --owner acme --hostname github.com")
+	assert.ErrorIs(t, missingErr, pkgauth.ErrMustAbort)
+
+	ambigErr := &AmbiguousOwnerBindingError{
+		Host:       "github.com",
+		Owners:     []string{"acme", "beta"},
+		Identities: []string{"acme-id", "beta-id"},
+	}
+	assert.Contains(t, ambigErr.Error(), "gh auth use <identity>")
+	assert.ErrorIs(t, ambigErr, pkgauth.ErrMustAbort)
 }
