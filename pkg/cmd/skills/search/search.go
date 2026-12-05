@@ -55,7 +55,10 @@ type SearchOptions struct {
 	Config         func() (gh.Config, error)
 	Prompter       prompter.Prompter
 	ExecutablePath string // path to the current gh binary for install subprocess
+	AccountEnv     func() []string
 	Exporter       cmdutil.Exporter
+
+	execCommand func(name string, arg ...string) *exec.Cmd
 
 	// User inputs
 	Query string
@@ -73,6 +76,7 @@ func NewCmdSearch(f *cmdutil.Factory, telemetry ghtelemetry.EventRecorder, runF 
 		Config:         f.Config,
 		Prompter:       f.Prompter,
 		ExecutablePath: f.ExecutablePath,
+		AccountEnv:     func() []string { return cmdutil.AccountEnv(f) },
 	}
 
 	cmd := &cobra.Command{
@@ -569,11 +573,20 @@ func promptInstall(opts *SearchOptions, skills []skillResult) error {
 		fmt.Fprintf(opts.IO.ErrOut, "\n%s Installing %s from %s...\n",
 			cs.Blue("::"), displayName, s.Repo)
 
+		cmdFn := opts.execCommand
+		if cmdFn == nil {
+			cmdFn = exec.Command
+		}
 		//nolint:gosec // executable is the current gh binary
-		cmd := exec.Command(opts.ExecutablePath, installCommandArgs(s, host.ID, scope)...)
+		cmd := cmdFn(opts.ExecutablePath, installCommandArgs(s, host.ID, scope)...)
 		cmd.Stdin = os.Stdin
 		cmd.Stdout = opts.IO.Out
 		cmd.Stderr = opts.IO.ErrOut
+		if opts.AccountEnv != nil {
+			if extraEnv := opts.AccountEnv(); len(extraEnv) > 0 {
+				cmd.Env = cmdutil.MergeEnv(os.Environ(), extraEnv)
+			}
+		}
 		if err := cmd.Run(); err != nil {
 			fmt.Fprintf(opts.IO.ErrOut, "%s Failed to install %s from %s: %s\n",
 				cs.Red("!"), displayName, s.Repo, err)

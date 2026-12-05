@@ -2,6 +2,7 @@ package root
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -47,6 +48,9 @@ func rootUsageFunc(w io.Writer, command *cobra.Command) error {
 func rootFlagErrorFunc(cmd *cobra.Command, err error) error {
 	if err == pflag.ErrHelp {
 		return err
+	}
+	if _, ok := errors.AsType[*cmdutil.UnsupportedAccountFlagError](err); ok && cmd != nil {
+		return cmdutil.FlagErrorf("`--account` is not supported for `%s`", cmd.CommandPath())
 	}
 	return cmdutil.FlagErrorWrap(err)
 }
@@ -185,7 +189,18 @@ func WriteHelp(w io.Writer, cs *iostreams.ColorScheme, command *cobra.Command) {
 	if flagUsages != "" {
 		helpEntries = append(helpEntries, helpEntry{"FLAGS", dedent(flagUsages)})
 	}
-	inheritedFlagUsages := command.InheritedFlags().FlagUsages()
+	inheritedFlags := command.InheritedFlags()
+	if !cmdutil.IsAccountOverrideEnabled(command) && inheritedFlags.Lookup("account") != nil {
+		filtered := pflag.NewFlagSet("inherited", pflag.ContinueOnError)
+		inheritedFlags.VisitAll(func(f *pflag.Flag) {
+			if f.Name == "account" {
+				return
+			}
+			filtered.AddFlag(f)
+		})
+		inheritedFlags = filtered
+	}
+	inheritedFlagUsages := inheritedFlags.FlagUsages()
 	if inheritedFlagUsages != "" {
 		helpEntries = append(helpEntries, helpEntry{"INHERITED FLAGS", dedent(inheritedFlagUsages)})
 	}

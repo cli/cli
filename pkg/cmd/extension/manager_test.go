@@ -198,6 +198,42 @@ func TestManager_Dispatch_binary(t *testing.T) {
 	assert.Equal(t, "", stderr.String())
 }
 
+func TestManager_Dispatch_authEnv(t *testing.T) {
+	t.Setenv("GH_ACCOUNT", "ambient-alice")
+
+	dataDir := t.TempDir()
+	updateDir := t.TempDir()
+	extPath := filepath.Join(dataDir, "extensions", "gh-hello")
+	bm := binManifest{
+		Owner: "owner",
+		Name:  "gh-hello",
+		Host:  "github.com",
+		Tag:   "v1.0.0",
+	}
+	require.NoError(t, stubBinaryExtension(extPath, bm))
+
+	m := newTestManager(dataDir, updateDir, nil, nil, nil, "GH_ACCOUNT=ambient-alice")
+	origNewCmd := m.newCommand
+	var capturedCmd *exec.Cmd
+	m.newCommand = func(exe string, args ...string) *exec.Cmd {
+		cmd := origNewCmd(exe, args...)
+		capturedCmd = cmd
+		return cmd
+	}
+	m.SetAuthEnv(func() ([]string, error) {
+		return []string{"GH_ACCOUNT=bob"}, nil
+	})
+
+	found, err := m.Dispatch([]string{"hello", "one"}, nil, &bytes.Buffer{}, &bytes.Buffer{})
+	require.NoError(t, err)
+	assert.True(t, found)
+	require.NotNil(t, capturedCmd)
+	assert.Contains(t, capturedCmd.Env, "GH_EXTENSION=1")
+	assert.Contains(t, capturedCmd.Env, "GH_ACCOUNT=bob")
+	assert.NotContains(t, capturedCmd.Env, "GH_ACCOUNT=ambient-alice")
+	assert.Equal(t, "ambient-alice", os.Getenv("GH_ACCOUNT"))
+}
+
 func TestManager_Dispatch_ghExtensionEnv(t *testing.T) {
 	tests := []struct {
 		name     string

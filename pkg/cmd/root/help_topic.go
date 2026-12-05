@@ -55,6 +55,11 @@ var HelpTopics = []helpTopic{
 			authenticated with, the stored credentials will be used. Otherwise, setting %[1]sGH_TOKEN%[1]s or
 			%[1]sGH_ENTERPRISE_TOKEN%[1]s is required, depending on the targeted host.
 
+			%[1]sGH_ACCOUNT%[1]s (experimental): select a saved GitHub account login for one invocation without
+			changing the saved active account when %[1]sGH_EXPERIMENTAL_MULTI_ACCOUNT%[1]s is enabled. Takes lower
+			precedence than environment tokens (%[1]sGH_TOKEN%[1]s, %[1]sGITHUB_TOKEN%[1]s, %[1]sGH_ENTERPRISE_TOKEN%[1]s,
+			%[1]sGITHUB_ENTERPRISE_TOKEN%[1]s) and the %[1]s--account%[1]s flag.
+
 			%[1]sGH_REPO%[1]s: specify the GitHub repository in the %[1]s[HOST/]OWNER/REPO%[1]s format for commands
 			that otherwise operate on a local repository.
 

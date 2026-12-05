@@ -34,6 +34,7 @@ type CopilotOptions struct {
 	IO         *iostreams.IOStreams
 	HttpClient func() (*http.Client, error)
 	Prompter   prompter.Prompter
+	AccountEnv func() []string
 
 	CopilotArgs []string
 	Remove      bool
@@ -44,6 +45,7 @@ func NewCmdCopilot(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder,
 		IO:         f.IOStreams,
 		HttpClient: f.HttpClient,
 		Prompter:   f.Prompter,
+		AccountEnv: func() []string { return cmdutil.AccountEnv(f) },
 	}
 
 	cmd := &cobra.Command{
@@ -175,7 +177,11 @@ func runCopilot(opts *CopilotOptions) error {
 	externalCmd.Stdin = opts.IO.In
 	externalCmd.Stdout = opts.IO.Out
 	externalCmd.Stderr = opts.IO.ErrOut
-	externalCmd.Env = append(os.Environ(), "COPILOT_GH=true")
+	extraEnv := []string{"COPILOT_GH=true"}
+	if opts.AccountEnv != nil {
+		extraEnv = append(extraEnv, opts.AccountEnv()...)
+	}
+	externalCmd.Env = cmdutil.MergeEnv(os.Environ(), extraEnv)
 
 	if err := runExternalCmdFunc(externalCmd); err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {

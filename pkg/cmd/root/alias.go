@@ -3,6 +3,7 @@ package root
 import (
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
 	"runtime"
@@ -18,6 +19,10 @@ import (
 )
 
 func NewCmdShellAlias(io *iostreams.IOStreams, aliasName, aliasValue string) *cobra.Command {
+	return newCmdShellAlias(nil, io, aliasName, aliasValue)
+}
+
+func newCmdShellAlias(f *cmdutil.Factory, io *iostreams.IOStreams, aliasName, aliasValue string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   aliasName,
 		Short: fmt.Sprintf("Shell alias for %q", text.Truncate(80, aliasValue)),
@@ -30,6 +35,9 @@ func NewCmdShellAlias(io *iostreams.IOStreams, aliasName, aliasValue string) *co
 			externalCmd.Stderr = io.ErrOut
 			externalCmd.Stdout = io.Out
 			externalCmd.Stdin = io.In
+			if extraEnv := cmdutil.AccountEnv(f); len(extraEnv) > 0 {
+				externalCmd.Env = cmdutil.MergeEnv(os.Environ(), extraEnv)
+			}
 			preparedCmd := run.PrepareCmd(externalCmd)
 			if err = preparedCmd.Run(); err != nil {
 				if execError, ok := errors.AsType[*exec.ExitError](err); ok {
@@ -51,16 +59,30 @@ func NewCmdShellAlias(io *iostreams.IOStreams, aliasName, aliasValue string) *co
 }
 
 func NewCmdAlias(io *iostreams.IOStreams, aliasName, aliasValue string) *cobra.Command {
+	return newCmdAlias(nil, io, aliasName, aliasValue)
+}
+
+func newCmdAlias(f *cmdutil.Factory, io *iostreams.IOStreams, aliasName, aliasValue string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   aliasName,
 		Short: fmt.Sprintf("Alias for %q", text.Truncate(80, aliasValue)),
 		RunE: func(c *cobra.Command, args []string) error {
+			leadingAccount, hasAccount := cmdutil.LeadingAccountOverride(c)
+			cmdutil.ClearLeadingAccountOverride(c)
+
 			expandedArgs, err := expandAlias(aliasValue, args)
 			if err != nil {
 				return err
 			}
+			if hasAccount {
+				expandedArgs = append([]string{"--account", leadingAccount}, expandedArgs...)
+			}
 			root := c.Root()
-			root.SetArgs(expandedArgs)
+			preparedArgs, _, err := cmdutil.PrepareAccountArgs(root, f, expandedArgs)
+			if err != nil {
+				return err
+			}
+			root.SetArgs(preparedArgs)
 			return root.Execute()
 		},
 		GroupID:            "alias",
