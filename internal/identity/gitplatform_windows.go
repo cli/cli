@@ -17,7 +17,7 @@ const (
 )
 
 // CanonicalizeFSPath resolves symlinks and junctions physically and normalizes
-// slashes and drive-letter casing without rejecting valid filesystem characters.
+// slashes and drive-letter casing.
 func CanonicalizeFSPath(p string) (string, error) {
 	if p == "" {
 		return "", errors.New("path cannot be empty")

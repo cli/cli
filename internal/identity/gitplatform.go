@@ -107,7 +107,7 @@ func normalizeGitPath(isWindows bool, p string) string {
 
 // validateGitDirPath rejects characters that break Git config files or
 // includeIf wildmatch patterns. It is called only for scope paths written into
-// [includeIf ...] directives, never for general filesystem canonicalization.
+// [includeIf ...] directives.
 func validateGitDirPath(isWindows bool, p string) error {
 	if p == "" {
 		return errors.New("scope path cannot be empty")
@@ -326,7 +326,10 @@ func resolveSymlinksPhysical(p string) (string, error) {
 	rest := strings.TrimPrefix(p, vol)
 	sep := string(filepath.Separator)
 	rawParts := strings.FieldsFunc(rest, func(r rune) bool {
-		return r == '/' || r == '\\'
+		if isWindowsPlatform {
+			return r == '/' || r == '\\'
+		}
+		return r == '/'
 	})
 
 	cur := vol + sep

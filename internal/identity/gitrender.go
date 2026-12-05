@@ -70,7 +70,7 @@ func renderIdentityConfig(id Identity) []byte {
 }
 
 // renderCredentialConfig renders credentials/<host>.gitconfig for host using
-// plain `gh auth git-credential` (no --identity flag).
+// plain `gh auth git-credential`.
 func renderCredentialConfig(isWindows bool, host, ghPath string) []byte {
 	helperCmd := formatGitHelperCommand(isWindows, ghPath)
 	var b strings.Builder
@@ -120,9 +120,9 @@ func sortBindings(isWindows bool, bindings []Binding) []Binding {
 }
 
 // renderAuthConfig renders auth.gitconfig containing [gh-auth-binding "<idx>"]
-// metadata and scoped [includeIf ...] directives only (never unscoped
-// [credential ...] blocks), ordered shallowest directory -> deepest directory
-// -> repository so Git's last-writer-wins rules match gh's precedence.
+// metadata and scoped [includeIf ...] directives only, ordered shallowest
+// directory -> deepest directory -> repository so Git's last-writer-wins rules
+// match gh's precedence.
 func renderAuthConfig(isWindows bool, bindings []Binding, credPathFunc func(host string) string, identityPathFunc func(name string) string) []byte {
 	sorted := sortBindings(isWindows, bindings)
 	var b strings.Builder
@@ -254,7 +254,7 @@ func parseSectionHeader(line string) (string, string, error) {
 
 // parseGitConfigSubsection unescapes a quoted subsection name per git-config(1),
 // where backslash escapes only the immediately following character (such as \\
-// and \") rather than interpreting \t or \n.
+// and \").
 func parseGitConfigSubsection(raw string) (string, error) {
 	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
 		return "", fmt.Errorf("invalid subsection header %q", raw)

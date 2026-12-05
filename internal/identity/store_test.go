@@ -210,6 +210,7 @@ func newIsolatedTestStore(t *testing.T) (*Store, string, string) {
 	s := NewStore(StoreOptions{
 		ConfigDir:       cfgDir,
 		GhPath:          "/usr/local/bin/gh",
+		GitClient:       &git.Client{GhPath: "/usr/local/bin/gh"},
 		GlobalGitConfig: globalGitCfg,
 	})
 	return s, tmp, globalGitCfg
@@ -229,7 +230,7 @@ func TestCanonicalizeFSPathPhysicalAndCase(t *testing.T) {
 	linkPath := filepath.Join(tmp, "link")
 	require.NoError(t, os.Symlink(realB, linkPath))
 
-	// link/.. must resolve physically to <a>, not lexically to <tmp>.
+	// link/.. must resolve physically to <a>.
 	gotParent, err := CanonicalizeFSPath(linkPath + string(filepath.Separator) + "..")
 	require.NoError(t, err)
 	wantA, err := CanonicalizeFSPath(realA)
@@ -243,6 +244,12 @@ func TestCanonicalizeFSPathPhysicalAndCase(t *testing.T) {
 	assert.Contains(t, gotBracket, "[slug]")
 	_, err = CanonicalizeScopePath(bracketDir)
 	require.ErrorContains(t, err, "unsupported by Git includeIf")
+
+	// Missing Unix paths preserve literal backslashes.
+	missingBackslash := filepath.Join(tmp, `work\team`, "newconfig")
+	gotMissing, err := CanonicalizeFSPath(missingBackslash)
+	require.NoError(t, err)
+	assert.Contains(t, gotMissing, `/work\team/newconfig`)
 
 	// On macOS, on-disk casing is resolved so "work" matches on-disk "Work".
 	if runtime.GOOS == "darwin" {
@@ -387,8 +394,7 @@ func TestStoreGlobalIncludeOrderAndSymlinkPreservation(t *testing.T) {
 		assert.NotZero(t, linfo.Mode()&os.ModeSymlink, "global .gitconfig symlink must be preserved")
 	}
 
-	// auth.gitconfig include must be appended AFTER [credential] helper = existing-helper,
-	// NOT merged into the earlier [include] block above [credential].
+	// auth.gitconfig include must be appended AFTER [credential] helper = existing-helper.
 	rawGlobal, err := os.ReadFile(dotfilesCfg)
 	require.NoError(t, err)
 	idxCred := indexOf(t, string(rawGlobal), "helper = existing-helper")
@@ -426,6 +432,31 @@ func TestStoreGlobalIncludeOrderAndSymlinkPreservation(t *testing.T) {
 	idxLater := indexOf(t, string(relocated), filepath.ToSlash(laterInclude))
 	idxRelocAuth := indexOf(t, string(relocated), authCanon)
 	assert.Greater(t, idxRelocAuth, idxLater, "auth.gitconfig must relocate after a trailing [include]")
+
+	// A pre-existing `<target>.lock` blocks global config updates cleanly without
+	// overwriting concurrent content in the target config file.
+	lockPath := dotfilesCfg + ".lock"
+	require.NoError(t, os.WriteFile(lockPath, []byte("concurrent git lock"), 0o600))
+	t.Cleanup(func() { _ = os.Remove(lockPath) })
+
+	// Force a global config edit by placing a trailing [credential] entry after auth.gitconfig.
+	withTrailingCred := string(relocated) + "\n[credential]\n\thelper = concurrent-edit\n"
+	require.NoError(t, os.WriteFile(dotfilesCfg, []byte(withTrailingCred), 0o600))
+
+	workDir4 := filepath.Join(tmp, "work4")
+	require.NoError(t, os.MkdirAll(workDir4, 0o755))
+	err = store.SetBinding(ctx, Binding{Identity: "work", Host: "github.com", Kind: ScopeDirectory, Path: workDir4})
+	require.ErrorContains(t, err, ".lock already exists")
+
+	// Concurrent edits in dotfilesCfg remain untouched and store binding rolled back.
+	afterLockedErr, err := os.ReadFile(dotfilesCfg)
+	require.NoError(t, err)
+	assert.Equal(t, withTrailingCred, string(afterLockedErr))
+	bindings, err := store.ListBindings()
+	require.NoError(t, err)
+	for _, b := range bindings {
+		assert.NotEqual(t, filepath.Base(b.Path), "work4", "binding must roll back when global config lock is held")
+	}
 }
 
 func TestStoreRollbackOnGlobalGitConfigFailure(t *testing.T) {
@@ -435,13 +466,14 @@ func TestStoreRollbackOnGlobalGitConfigFailure(t *testing.T) {
 	store := NewStore(StoreOptions{
 		ConfigDir: filepath.Join(tmp, "cfg"),
 		GhPath:    "/usr/local/bin/gh",
-		GlobalIncludeUpdater: func(_ context.Context, _ string, _ bool) error {
-			if failGlobal {
-				return errors.New("simulated ~/.gitconfig write failure")
-			}
-			return nil
-		},
+		GitClient: &git.Client{GhPath: "/usr/local/bin/gh"},
 	})
+	store.globalIncludeUpdater = func(_ context.Context, _ string, _ bool) error {
+		if failGlobal {
+			return errors.New("simulated ~/.gitconfig write failure")
+		}
+		return nil
+	}
 
 	workDir := filepath.Join(tmp, "work")
 	require.NoError(t, os.MkdirAll(workDir, 0o755))
@@ -487,10 +519,11 @@ func TestStoreConcurrentFlockSafety(t *testing.T) {
 	store := NewStore(StoreOptions{
 		ConfigDir: filepath.Join(tmp, "cfg"),
 		GhPath:    "/usr/local/bin/gh",
-		GlobalIncludeUpdater: func(_ context.Context, _ string, _ bool) error {
-			return nil
-		},
+		GitClient: &git.Client{GhPath: "/usr/local/bin/gh"},
 	})
+	store.globalIncludeUpdater = func(_ context.Context, _ string, _ bool) error {
+		return nil
+	}
 
 	const workers = 8
 	var wg sync.WaitGroup
