@@ -54,6 +54,9 @@ var (
 	ErrIdentityExists = errors.New("identity already exists")
 	// ErrIdentityNotFound is returned when a named identity does not exist.
 	ErrIdentityNotFound = errors.New("identity not found")
+	// ErrIdentityChanged is returned when an identity or its bindings were
+	// modified concurrently before a conditional delete.
+	ErrIdentityChanged = errors.New("identity changed before deletion")
 	// ErrBindingNotFound is returned when unbinding a scope that has no binding.
 	ErrBindingNotFound = errors.New("binding not found")
 	// ErrNotGitRepository is returned when a repository scope is required
