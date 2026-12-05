@@ -135,7 +135,7 @@ func NewCmdCreate(f *cmdutil.Factory, runF func(*CreateOptions) error) *cobra.Co
 				opts.Name = args[0]
 			}
 
-			if len(args) == 0 && cmd.Flags().NFlag() == 0 {
+			if len(args) == 0 && cmdutil.EffectiveFlagCount(cmd) == 0 {
 				if !opts.IO.CanPrompt() {
 					return cmdutil.FlagErrorf("at least one argument required in non-interactive mode")
 				}

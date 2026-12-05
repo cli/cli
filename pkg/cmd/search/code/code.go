@@ -72,7 +72,7 @@ func NewCmdCode(f *cmdutil.Factory, runF func(*CodeOptions) error) *cobra.Comman
 			$ gh search code lint --filename package.json
 		`),
 		RunE: func(c *cobra.Command, args []string) error {
-			if len(args) == 0 && c.Flags().NFlag() == 0 {
+			if len(args) == 0 && cmdutil.EffectiveFlagCount(c) == 0 {
 				return cmdutil.FlagErrorf("specify search keywords or flags")
 			}
 			if opts.Query.Limit < 1 || opts.Query.Limit > shared.SearchMaxResults {

@@ -21,6 +21,7 @@ import (
 	"github.com/cli/cli/v2/internal/gh"
 	"github.com/cli/cli/v2/internal/ghrepo"
 	"github.com/cli/cli/v2/internal/safeurl"
+	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/cli/cli/v2/pkg/extensions"
 	"github.com/cli/cli/v2/pkg/findsh"
 	"github.com/cli/cli/v2/pkg/iostreams"
@@ -54,6 +55,7 @@ type Manager struct {
 	config     gh.Config
 	io         *iostreams.IOStreams
 	ghPath     string
+	authEnv    func() ([]string, error)
 	dryRunMode bool
 }
 
@@ -85,6 +87,13 @@ func (m *Manager) SetConfig(cfg gh.Config) {
 
 func (m *Manager) SetClient(client *http.Client) {
 	m.client = client
+}
+
+// SetAuthEnv registers an optional callback that supplies invocation-local
+// authentication environment variables (such as GH_ACCOUNT=<login>) to
+// dispatched extension processes without mutating the parent environment.
+func (m *Manager) SetAuthEnv(fn func() ([]string, error)) {
+	m.authEnv = fn
 }
 
 func (m *Manager) EnableDryRunMode() {
@@ -131,7 +140,15 @@ func (m *Manager) Dispatch(args []string, stdin io.Reader, stdout, stderr io.Wri
 		externalCmd = m.newCommand(shExe, forwardArgs...)
 	}
 	// Tell the extension that gh dispatched it and provide a reliable path back to this executable.
-	externalCmd.Env = append(externalCmd.Environ(), "GH_EXTENSION=1", "GH_PATH="+m.ghPath)
+	extraEnv := []string{"GH_EXTENSION=1", "GH_PATH=" + m.ghPath}
+	if m.authEnv != nil {
+		authVars, err := m.authEnv()
+		if err != nil {
+			return true, err
+		}
+		extraEnv = append(extraEnv, authVars...)
+	}
+	externalCmd.Env = cmdutil.MergeEnv(externalCmd.Environ(), extraEnv)
 
 	externalCmd.Stdin = stdin
 	externalCmd.Stdout = stdout

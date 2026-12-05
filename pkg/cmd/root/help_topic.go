@@ -6,6 +6,7 @@ import (
 
 	"github.com/MakeNowJust/heredoc"
 	"github.com/cli/cli/v2/internal/text"
+	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/cli/cli/v2/pkg/iostreams"
 	"github.com/spf13/cobra"
 )
@@ -54,6 +55,11 @@ var HelpTopics = []helpTopic{
 			cannot be inferred from the context of a local Git repository. If this host was previously
 			authenticated with, the stored credentials will be used. Otherwise, setting %[1]sGH_TOKEN%[1]s or
 			%[1]sGH_ENTERPRISE_TOKEN%[1]s is required, depending on the targeted host.
+
+			%[1]sGH_ACCOUNT%[1]s: select a saved GitHub account login for one invocation without
+			changing the saved active account. Takes lower precedence than environment tokens
+			(%[1]sGH_TOKEN%[1]s, %[1]sGITHUB_TOKEN%[1]s, %[1]sGH_ENTERPRISE_TOKEN%[1]s,
+			%[1]sGITHUB_ENTERPRISE_TOKEN%[1]s) and the %[1]s--account%[1]s flag.
 
 			%[1]sGH_REPO%[1]s: specify the GitHub repository in the %[1]s[HOST/]OWNER/REPO%[1]s format for commands
 			that otherwise operate on a local repository.
@@ -339,6 +345,8 @@ func NewCmdHelpTopic(ios *iostreams.IOStreams, ht helpTopic) *cobra.Command {
 			"markdown:basename": "gh_help_" + ht.name,
 		},
 	}
+
+	cmdutil.DisableAccountOverride(cmd)
 
 	cmd.SetUsageFunc(func(c *cobra.Command) error {
 		return helpTopicUsageFunc(ios.ErrOut, c)

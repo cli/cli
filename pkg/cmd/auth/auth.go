@@ -22,6 +22,7 @@ func NewCmdAuth(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder) *c
 	}
 
 	cmdutil.DisableAuthCheck(cmd)
+	cmdutil.DisableAccountOverride(cmd)
 
 	loginCmd := authLoginCmd.NewCmdLogin(f, telemetry, nil)
 	refreshCmd := authRefreshCmd.NewCmdRefresh(f, telemetry, nil)

@@ -101,6 +101,7 @@ func NewCmdRoot(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder, ve
 	// cmd.SetErr(f.IOStreams.ErrOut) // just let it default to os.Stderr instead
 
 	cmd.PersistentFlags().Bool("help", false, "Show help for command")
+	cmd.PersistentFlags().String("account", "", "GitHub account login to use for this command")
 
 	// override Cobra's default behaviors unless an opt-out has been set
 	if os.Getenv("GH_COBRA") == "" {
@@ -223,10 +224,10 @@ func NewCmdRoot(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder, ve
 				})
 			}
 			if strings.HasPrefix(aliasValue, "!") {
-				shellAliasCmd := NewCmdShellAlias(io, parentArgs[0], aliasValue)
+				shellAliasCmd := newCmdShellAlias(f, io, parentArgs[0], aliasValue)
 				parentCmd.AddCommand(shellAliasCmd)
 			} else {
-				aliasCmd := NewCmdAlias(io, parentArgs[0], aliasValue)
+				aliasCmd := newCmdAlias(f, io, parentArgs[0], aliasValue)
 				split, _ := shlex.Split(aliasValue)
 				child, _, _ := cmd.Find(split)
 				aliasCmd.SetUsageFunc(func(_ *cobra.Command) error {
@@ -252,6 +253,7 @@ func NewCmdRoot(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder, ve
 	}
 
 	cmdutil.DisableAuthCheck(cmd)
+	installAccountSelectionHook(cmd, f)
 	cmdutil.RecordTelemetryForSubcommands(cmd, telemetry)
 
 	// The reference command produces paged output that displays information on every other command.
@@ -261,5 +263,32 @@ func NewCmdRoot(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder, ve
 	// is special.
 	referenceCmd.Long = stringifyReference(cmd)
 	referenceCmd.SetHelpFunc(longPager(f.IOStreams))
+
+	cmd.InitDefaultHelpCmd()
+	if helpCmd := findCommand(cmd, "help"); helpCmd != nil {
+		cmdutil.DisableAccountOverride(helpCmd)
+		cmdutil.InstallDisabledAccountFlag(helpCmd)
+	}
 	return cmd, nil
+}
+
+// installAccountSelectionHook wraps PersistentPreRunE on root and any subcommand
+// that defines its own PersistentPreRunE so --account and GH_ACCOUNT apply before
+// pre-run checks, even on subtrees that shadow root's auth gate. It also installs
+// hidden rejecting --account flags on subtrees that disable account overrides.
+func installAccountSelectionHook(cmd *cobra.Command, f *cmdutil.Factory) {
+	if cmd.HasParent() && !cmdutil.IsAccountOverrideEnabled(cmd) {
+		cmdutil.InstallDisabledAccountFlag(cmd)
+	}
+	if prev := cmd.PersistentPreRunE; prev != nil {
+		cmd.PersistentPreRunE = func(leaf *cobra.Command, args []string) error {
+			if err := cmdutil.ApplyAccountSelection(leaf, f); err != nil {
+				return err
+			}
+			return prev(leaf, args)
+		}
+	}
+	for _, child := range cmd.Commands() {
+		installAccountSelectionHook(child, f)
+	}
 }
