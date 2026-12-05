@@ -745,6 +745,11 @@ func TestAccountFlagWiring(t *testing.T) {
 					args:    []string{"auth", "identity", "delete", "work", "--account", "bob"},
 					wantErr: "`--account` is not supported for `gh auth identity delete`",
 				},
+				{
+					path:    []string{"auth", "use"},
+					args:    []string{"auth", "use", "work", "--account", "bob"},
+					wantErr: "`--account` is not supported for `gh auth use`",
+				},
 			} {
 				f := newTestRootFactory(t, nil)
 				rootCmd, err := NewCmdRoot(f, &telemetry.NoOpService{}, "1.0.0", "")
