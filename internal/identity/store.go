@@ -61,6 +61,48 @@ type StoreSnapshot struct {
 	IdentityErrs map[string]error
 }
 
+// ResetInspectResult describes managed multi-account artifacts found on disk
+// and in global Git configuration before running Store.Reset.
+type ResetInspectResult struct {
+	IdentityFiles         []string
+	MalformedIdentities   []string
+	CredentialFiles       []string
+	HasAuthConfig         bool
+	BindingsCount         int
+	BindingsParseable     bool
+	GlobalIncludePresent  bool
+	GlobalIncludeOrigins  []string
+	GlobalIncludeCheckErr error
+}
+
+// HasAnything reports whether any managed identity file, credential config,
+// auth.gitconfig file, or global Git config include was found.
+func (r ResetInspectResult) HasAnything() bool {
+	return len(r.IdentityFiles) > 0 ||
+		len(r.CredentialFiles) > 0 ||
+		r.HasAuthConfig ||
+		r.GlobalIncludePresent
+}
+
+// ResetResult summarizes managed multi-account artifacts removed by Store.Reset.
+type ResetResult struct {
+	RemovedIdentities    []string
+	RemovedCredentials   []string
+	AuthConfigRemoved    bool
+	BindingsRemoved      int
+	BindingsParseable    bool
+	GlobalIncludeRemoved bool
+}
+
+// AnythingRemoved reports whether Reset removed at least one managed artifact
+// or global Git config include.
+func (r ResetResult) AnythingRemoved() bool {
+	return len(r.RemovedIdentities) > 0 ||
+		len(r.RemovedCredentials) > 0 ||
+		r.AuthConfigRemoved ||
+		r.GlobalIncludeRemoved
+}
+
 // NewStore creates a Store with the supplied options, canonicalizing ConfigDir
 // once so the advisory lock and all managed files share the exact same physical
 // root directory.
@@ -369,8 +411,8 @@ func (s *Store) BindingsForIdentity(name string) ([]Binding, error) {
 	return matched, nil
 }
 
-// CreateIdentity persists a new immutable identity under
-// identities/<name>.gitconfig without modifying global Git config.
+// CreateIdentity persists a new identity under identities/<name>.gitconfig
+// without modifying global Git config.
 func (s *Store) CreateIdentity(ctx context.Context, id Identity) (Identity, error) {
 	normalized, err := normalizeAndValidateIdentity(id)
 	if err != nil {
@@ -389,6 +431,299 @@ func (s *Store) CreateIdentity(ctx context.Context, id Identity) (Identity, erro
 		return Identity{}, fmt.Errorf("writing identity %q: %w", normalized.Name, err)
 	}
 	return normalized, nil
+}
+
+// UpdateIdentity atomically updates mutable optional fields (such as GitName
+// and GitEmail) on an existing identity under the store lock without modifying
+// auth.gitconfig, credentials/, or global Git config. Name, Host, and Account
+// remain strictly immutable; attempting to change them inside mutate returns
+// an error without writing to disk.
+func (s *Store) UpdateIdentity(ctx context.Context, name string, mutate func(*Identity) error) (Identity, error) {
+	if err := ValidateName(name); err != nil {
+		return Identity{}, err
+	}
+	if mutate == nil {
+		return Identity{}, errors.New("mutate function is required")
+	}
+	unlock, err := acquireLock(ctx, s.lockPath())
+	if err != nil {
+		return Identity{}, err
+	}
+	defer unlock()
+
+	idDir := filepath.Join(s.configDir, identitiesSubdir)
+	if dirInfo, lstatErr := os.Lstat(idDir); lstatErr == nil && dirInfo.Mode()&os.ModeSymlink != 0 {
+		return Identity{}, fmt.Errorf("refusing to edit identity %q: %s is a symbolic link", name, idDir)
+	}
+	idPath := s.IdentityPath(name)
+	if info, lstatErr := os.Lstat(idPath); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+		return Identity{}, fmt.Errorf("refusing to edit identity %q: %s is a symbolic link", name, idPath)
+	}
+
+	current, err := s.GetIdentity(name)
+	if err != nil {
+		return Identity{}, err
+	}
+
+	updated := current
+	if err := mutate(&updated); err != nil {
+		return Identity{}, err
+	}
+	if updated.Name != current.Name || updated.Host != current.Host || updated.Account != current.Account {
+		return Identity{}, errors.New("identity name, host, and account are immutable")
+	}
+
+	normalized, err := normalizeAndValidateIdentity(updated)
+	if err != nil {
+		return Identity{}, err
+	}
+	if normalized.GitName != "" || normalized.GitEmail != "" {
+		bindings, bindErr := s.ListBindings()
+		if bindErr != nil {
+			return Identity{}, bindErr
+		}
+		if err := s.validateCrossHostAttributionForEditLocked(bindings, normalized); err != nil {
+			return Identity{}, err
+		}
+	}
+	if err := writeFileAtomic(s.IdentityPath(normalized.Name), renderIdentityConfig(normalized), 0o600); err != nil {
+		return Identity{}, fmt.Errorf("writing identity %q: %w", normalized.Name, err)
+	}
+	return normalized, nil
+}
+
+// InspectReset inspects managed multi-account files and global Git config
+// includes read-only without acquiring identities.lock or creating files. It
+// tolerates malformed identity or auth.gitconfig files so `gh auth identity
+// reset` can still summarize and recover broken configurations, and refuses to
+// follow symlinks for managed directories or entries.
+func (s *Store) InspectReset(ctx context.Context) (ResetInspectResult, error) {
+	var res ResetInspectResult
+
+	idDir := filepath.Join(s.configDir, identitiesSubdir)
+	if entries, ok, err := readRealManagedDir(idDir); err != nil {
+		return ResetInspectResult{}, fmt.Errorf("reading identities directory: %w", err)
+	} else if ok {
+		for _, e := range entries {
+			if e.IsDir() || e.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(e.Name(), gitconfigSuffix) {
+				continue
+			}
+			stem := strings.TrimSuffix(e.Name(), gitconfigSuffix)
+			res.IdentityFiles = append(res.IdentityFiles, stem)
+			data, readErr := os.ReadFile(filepath.Join(idDir, e.Name()))
+			if readErr != nil {
+				res.MalformedIdentities = append(res.MalformedIdentities, stem)
+				continue
+			}
+			if _, parseErr := parseIdentityConfig(data); parseErr != nil {
+				res.MalformedIdentities = append(res.MalformedIdentities, stem)
+			}
+		}
+		sort.Strings(res.IdentityFiles)
+		sort.Strings(res.MalformedIdentities)
+	}
+
+	credDir := filepath.Join(s.configDir, credentialsSubdir)
+	if entries, ok, err := readRealManagedDir(credDir); err != nil {
+		return ResetInspectResult{}, fmt.Errorf("reading credentials directory: %w", err)
+	} else if ok {
+		for _, e := range entries {
+			if e.IsDir() || e.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(e.Name(), gitconfigSuffix) {
+				continue
+			}
+			res.CredentialFiles = append(res.CredentialFiles, e.Name())
+		}
+		sort.Strings(res.CredentialFiles)
+	}
+
+	if _, err := os.Lstat(s.AuthConfigPath()); err == nil {
+		res.HasAuthConfig = true
+		if data, readErr := os.ReadFile(s.AuthConfigPath()); readErr == nil {
+			if bindings, parseErr := parseAuthConfigBindings(isWindowsPlatform, data); parseErr == nil {
+				res.BindingsCount = len(bindings)
+				res.BindingsParseable = true
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		return ResetInspectResult{}, fmt.Errorf("inspecting %s: %w", authConfigFile, err)
+	} else {
+		res.BindingsParseable = true
+	}
+
+	if s.globalIncludeUpdater == nil {
+		authCanon := s.canonicalManagedPath(s.AuthConfigPath())
+		state, err := s.inspectGlobalIncludeState(ctx, authCanon)
+		if err != nil {
+			res.GlobalIncludeCheckErr = err
+		} else if state.matchCount > 0 {
+			res.GlobalIncludePresent = true
+			for origin := range state.matchedByOrigin {
+				res.GlobalIncludeOrigins = append(res.GlobalIncludeOrigins, origin)
+			}
+			sort.Strings(res.GlobalIncludeOrigins)
+		}
+	}
+
+	return res, nil
+}
+
+// Reset removes all `gh`-managed multi-account state under the store lock:
+// first removing the managed [include] entry from global Git config (using
+// Git's `<target>.lock` safe rewrite), then removing auth.gitconfig, all
+// regular `.gitconfig` files in real identities/ and credentials/ directories,
+// and empty real identities/ and credentials/ directories. It tolerates
+// corrupted or unparseable managed files, never follows symlinks outside the
+// store, and never deletes unrelated user files, hosts.yml, or saved tokens.
+func (s *Store) Reset(ctx context.Context) (ResetResult, error) {
+	authCanon := s.canonicalManagedPath(s.AuthConfigPath())
+
+	// Keep the lock-free fast path ONLY for a true no-op: no managed artifacts,
+	// no managed global include, and no empty managed directories to clean up.
+	if s.globalIncludeUpdater == nil {
+		inspect, err := s.InspectReset(ctx)
+		if err != nil {
+			return ResetResult{}, err
+		}
+		if !inspect.HasAnything() && inspect.GlobalIncludeCheckErr == nil {
+			if _, idErr := os.Lstat(filepath.Join(s.configDir, identitiesSubdir)); os.IsNotExist(idErr) {
+				if _, credErr := os.Lstat(filepath.Join(s.configDir, credentialsSubdir)); os.IsNotExist(credErr) {
+					return ResetResult{}, nil
+				}
+			}
+		}
+	}
+
+	unlock, err := acquireLock(ctx, s.lockPath())
+	if err != nil {
+		return ResetResult{}, err
+	}
+	defer unlock()
+
+	var result ResetResult
+
+	// 1. Remove the managed global Git config include FIRST under identities.lock
+	// so concurrent `gh auth use` processes serialize cleanly and concurrent Git
+	// commands stop reading auth.gitconfig before managed files are removed.
+	undoGlobal, err := s.updateGlobalInclude(ctx, authCanon, false)
+	if err != nil {
+		return ResetResult{}, fmt.Errorf("updating global Git configuration: %w", err)
+	}
+	if undoGlobal != nil {
+		result.GlobalIncludeRemoved = true
+	}
+
+	// 2. Remove auth.gitconfig (recording parseable binding count best-effort).
+	if _, statErr := os.Lstat(s.AuthConfigPath()); statErr == nil {
+		if data, readErr := os.ReadFile(s.AuthConfigPath()); readErr == nil {
+			if bindings, parseErr := parseAuthConfigBindings(isWindowsPlatform, data); parseErr == nil {
+				result.BindingsRemoved = len(bindings)
+				result.BindingsParseable = true
+			}
+		}
+		if err := os.Remove(s.AuthConfigPath()); err != nil && !os.IsNotExist(err) {
+			return ResetResult{}, fmt.Errorf("removing %s: %w", authConfigFile, err)
+		}
+		result.AuthConfigRemoved = true
+	} else if !os.IsNotExist(statErr) {
+		return ResetResult{}, fmt.Errorf("inspecting %s: %w", authConfigFile, statErr)
+	} else {
+		result.BindingsParseable = true
+	}
+
+	// 3. Remove regular managed .gitconfig files inside real identities/ and
+	// credentials/ directories (never following symlinks).
+	idDir := filepath.Join(s.configDir, identitiesSubdir)
+	removedIDs, err := removeManagedGitconfigFiles(idDir)
+	if err != nil {
+		return ResetResult{}, fmt.Errorf("removing identities: %w", err)
+	}
+	for _, fileName := range removedIDs {
+		result.RemovedIdentities = append(result.RemovedIdentities, strings.TrimSuffix(fileName, gitconfigSuffix))
+	}
+	sort.Strings(result.RemovedIdentities)
+
+	credDir := filepath.Join(s.configDir, credentialsSubdir)
+	removedCreds, err := removeManagedGitconfigFiles(credDir)
+	if err != nil {
+		return ResetResult{}, fmt.Errorf("removing credentials: %w", err)
+	}
+	result.RemovedCredentials = removedCreds
+	sort.Strings(result.RemovedCredentials)
+
+	// 4. Remove empty real identities/ and credentials/ directories (never
+	// removing symlinks or directories that still contain unrelated user files).
+	for _, dir := range []string{idDir, credDir} {
+		if err := removeDirIfEmpty(dir); err != nil {
+			return ResetResult{}, err
+		}
+	}
+
+	return result, nil
+}
+
+// readRealManagedDir reads dir only if os.Lstat confirms dir is a real
+// directory and not a symlink, preventing symlink traversal outside the store.
+func readRealManagedDir(dir string) ([]os.DirEntry, bool, error) {
+	info, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil, false, nil
+	}
+	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return entries, true, nil
+}
+
+func removeManagedGitconfigFiles(dir string) ([]string, error) {
+	entries, ok, err := readRealManagedDir(dir)
+	if err != nil || !ok {
+		return nil, err
+	}
+	var removed []string
+	for _, e := range entries {
+		if e.IsDir() || e.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(e.Name(), gitconfigSuffix) {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, e.Name())); err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
+		removed = append(removed, e.Name())
+	}
+	return removed, nil
+}
+
+func removeDirIfEmpty(dir string) error {
+	info, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	if len(entries) > 0 {
+		return nil
+	}
+	if err := os.Remove(dir); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }
 
 // SetBinding binds an existing identity to a canonical directory or repository
@@ -491,6 +826,10 @@ func (s *Store) applyBindingLocked(ctx context.Context, id Identity, b Binding, 
 		return errors.Join(err, restoreSnapshots(priorSnaps))
 	}
 
+	if err := s.validateCrossHostAttributionLocked(bindings, id, b.Kind, host, canonPath); err != nil {
+		return errors.Join(err, restoreSnapshots(priorSnaps))
+	}
+
 	next := make([]Binding, 0, len(bindings)+1)
 	for _, existing := range bindings {
 		if existing.Kind == b.Kind && existing.Host == host && pathsEqual(isWindowsPlatform, existing.Path, canonPath) {
@@ -506,6 +845,207 @@ func (s *Store) applyBindingLocked(ctx context.Context, id Identity, b Binding, 
 	})
 
 	return s.commitBindingsLocked(ctx, next, priorSnaps)
+}
+
+func (s *Store) validateCrossHostAttributionLocked(bindings []Binding, candidate Identity, kind ScopeKind, host, canonPath string) error {
+	if candidate.GitName == "" && candidate.GitEmail == "" {
+		return nil
+	}
+	for _, existing := range bindings {
+		if existing.Kind != kind || existing.Host == host || !pathsEqual(isWindowsPlatform, existing.Path, canonPath) {
+			continue
+		}
+		otherID, err := s.GetIdentity(existing.Identity)
+		if err != nil {
+			continue
+		}
+		if err := checkConflictingAttributionPair(kind, canonPath, candidate, otherID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) validateCrossHostAttributionForEditLocked(bindings []Binding, updated Identity) error {
+	if updated.GitName == "" && updated.GitEmail == "" {
+		return nil
+	}
+	for _, b := range bindings {
+		if b.Identity != updated.Name {
+			continue
+		}
+		for _, other := range bindings {
+			if other.Kind != b.Kind || other.Host == b.Host || !pathsEqual(isWindowsPlatform, other.Path, b.Path) {
+				continue
+			}
+			otherID, err := s.GetIdentity(other.Identity)
+			if err != nil {
+				continue
+			}
+			if err := checkConflictingAttributionPair(b.Kind, b.Path, updated, otherID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func checkConflictingAttributionPair(kind ScopeKind, scopePath string, a, b Identity) error {
+	scopeLabel := "directory"
+	if kind == ScopeRepository {
+		scopeLabel = "repository"
+	}
+	if a.GitName != "" && b.GitName != "" && a.GitName != b.GitName {
+		return fmt.Errorf(
+			"conflicting Git user.name on %s (%s): identity %q (%s) sets %q while identity %q (%s) sets %q; Git only supports one user.name and user.email per repository or directory",
+			scopeLabel, scopePath, a.Name, a.Host, a.GitName, b.Name, b.Host, b.GitName,
+		)
+	}
+	if a.GitEmail != "" && b.GitEmail != "" && a.GitEmail != b.GitEmail {
+		return fmt.Errorf(
+			"conflicting Git user.email on %s (%s): identity %q (%s) sets %q while identity %q (%s) sets %q; Git only supports one user.name and user.email per repository or directory",
+			scopeLabel, scopePath, a.Name, a.Host, a.GitEmail, b.Name, b.Host, b.GitEmail,
+		)
+	}
+	return nil
+}
+
+// NestedAttributionWarnings inspects persisted bindings read-only and returns
+// warnings when overlapping ancestor/descendant (or cross-host same-scope)
+// bindings cause Git's `[includeIf]` to inherit `user.name` or `user.email`
+// into a scope whose identity does not set that field.
+func (s *Store) NestedAttributionWarnings(target Identity, targetBindings []Binding) []string {
+	if len(targetBindings) == 0 {
+		return nil
+	}
+	snap, err := s.LoadSnapshotReadOnly()
+	if err != nil || len(snap.Bindings) == 0 {
+		return nil
+	}
+
+	seen := map[string]struct{}{}
+	var warnings []string
+	addWarn := func(msg string) {
+		if _, exists := seen[msg]; exists {
+			return
+		}
+		seen[msg] = struct{}{}
+		warnings = append(warnings, msg)
+	}
+
+	scopeLabel := func(k ScopeKind) string {
+		if k == ScopeRepository {
+			return "repository"
+		}
+		return "directory"
+	}
+
+	for _, tb := range targetBindings {
+		tbPath := tb.Path
+		if canon, cErr := CanonicalizeFSPath(tbPath); cErr == nil {
+			tbPath = canon
+		}
+
+		// Track deepest ancestor directory binding setting each field.
+		var (
+			deepestAncName       *Binding
+			deepestAncNameID     Identity
+			deepestAncNameDepth  = -1
+			deepestAncEmail      *Binding
+			deepestAncEmailID    Identity
+			deepestAncEmailDepth = -1
+		)
+
+		for i := range snap.Bindings {
+			other := snap.Bindings[i]
+			if other.Identity == target.Name && other.Kind == tb.Kind && other.Host == tb.Host && pathsEqual(isWindowsPlatform, other.Path, tbPath) {
+				continue
+			}
+			otherID, ok := snap.Identities[other.Identity]
+			if !ok {
+				continue
+			}
+
+			// 1. Cross-host binding on the exact same scope.
+			if other.Kind == tb.Kind && other.Host != tb.Host && pathsEqual(isWindowsPlatform, other.Path, tbPath) {
+				if otherID.GitName != "" && target.GitName == "" {
+					addWarn(fmt.Sprintf(
+						"Nested Git attribution: this %s (%s) will inherit user.name %q from %s binding to identity %q; set `--git-name` on %q to override it.",
+						scopeLabel(tb.Kind), tbPath, otherID.GitName, other.Host, otherID.Name, target.Name,
+					))
+				}
+				if target.GitName != "" && otherID.GitName == "" {
+					addWarn(fmt.Sprintf(
+						"Nested Git attribution: %s binding on %s (%s, identity %q) does not set user.name and will inherit %q from %q.",
+						other.Host, scopeLabel(other.Kind), other.Path, otherID.Name, target.GitName, target.Name,
+					))
+				}
+				if otherID.GitEmail != "" && target.GitEmail == "" {
+					addWarn(fmt.Sprintf(
+						"Nested Git attribution: this %s (%s) will inherit user.email %q from %s binding to identity %q; set `--git-email` on %q to override it.",
+						scopeLabel(tb.Kind), tbPath, otherID.GitEmail, other.Host, otherID.Name, target.Name,
+					))
+				}
+				if target.GitEmail != "" && otherID.GitEmail == "" {
+					addWarn(fmt.Sprintf(
+						"Nested Git attribution: %s binding on %s (%s, identity %q) does not set user.email and will inherit %q from %q.",
+						other.Host, scopeLabel(other.Kind), other.Path, otherID.Name, target.GitEmail, target.Name,
+					))
+				}
+				continue
+			}
+
+			// 2. Strict ancestor directory binding covering tb.
+			if other.Kind == ScopeDirectory && pathIsWithin(isWindowsPlatform, tbPath, other.Path) && !pathsEqual(isWindowsPlatform, tbPath, other.Path) {
+				d := pathDepth(isWindowsPlatform, other.Path)
+				if otherID.GitName != "" && d > deepestAncNameDepth {
+					bCopy := other
+					deepestAncName = &bCopy
+					deepestAncNameID = otherID
+					deepestAncNameDepth = d
+				}
+				if otherID.GitEmail != "" && d > deepestAncEmailDepth {
+					bCopy := other
+					deepestAncEmail = &bCopy
+					deepestAncEmailID = otherID
+					deepestAncEmailDepth = d
+				}
+				continue
+			}
+
+			// 3. Strict descendant binding under directory binding tb.
+			if tb.Kind == ScopeDirectory && pathIsWithin(isWindowsPlatform, other.Path, tbPath) && !pathsEqual(isWindowsPlatform, other.Path, tbPath) {
+				if target.GitName != "" && otherID.GitName == "" {
+					addWarn(fmt.Sprintf(
+						"Nested Git attribution: descendant %s (%s, identity %q) does not set user.name and will inherit %q from %q; set `--git-name` on %q to override it.",
+						scopeLabel(other.Kind), other.Path, otherID.Name, target.GitName, target.Name, otherID.Name,
+					))
+				}
+				if target.GitEmail != "" && otherID.GitEmail == "" {
+					addWarn(fmt.Sprintf(
+						"Nested Git attribution: descendant %s (%s, identity %q) does not set user.email and will inherit %q from %q; set `--git-email` on %q to override it.",
+						scopeLabel(other.Kind), other.Path, otherID.Name, target.GitEmail, target.Name, otherID.Name,
+					))
+				}
+			}
+		}
+
+		if deepestAncName != nil && target.GitName == "" {
+			addWarn(fmt.Sprintf(
+				"Nested Git attribution: this %s (%s) will inherit user.name %q from ancestor directory binding %s (identity %q); set `--git-name` on %q to override it.",
+				scopeLabel(tb.Kind), tbPath, deepestAncNameID.GitName, deepestAncName.Path, deepestAncNameID.Name, target.Name,
+			))
+		}
+		if deepestAncEmail != nil && target.GitEmail == "" {
+			addWarn(fmt.Sprintf(
+				"Nested Git attribution: this %s (%s) will inherit user.email %q from ancestor directory binding %s (identity %q); set `--git-email` on %q to override it.",
+				scopeLabel(tb.Kind), tbPath, deepestAncEmailID.GitEmail, deepestAncEmail.Path, deepestAncEmailID.Name, target.Name,
+			))
+		}
+	}
+
+	sort.Strings(warnings)
+	return warnings
 }
 
 // UnsetBinding removes bindings matching (kind, scopePath) and optional host.
@@ -769,6 +1309,9 @@ func (s *Store) updateGlobalInclude(ctx context.Context, authPath string, presen
 	if err != nil {
 		return nil, err
 	}
+	if !present && state.matchCount == 0 {
+		return nil, nil
+	}
 
 	targetPath, err := s.resolveWritableGlobalConfigPath()
 	if err != nil {
@@ -784,9 +1327,6 @@ func (s *Store) updateGlobalInclude(ctx context.Context, authPath string, presen
 		state.exactSingleMatch &&
 		pathsEqual(isWindowsPlatform, state.singleMatchOrigin, canonTarget) &&
 		state.lastMatchIdx > state.lastTrailingOverrideIdx {
-		return nil, nil
-	}
-	if !present && state.matchCount == 0 {
 		return nil, nil
 	}
 
@@ -922,6 +1462,16 @@ func (s *Store) rewriteGlobalConfigFileLocked(ctx context.Context, filePath stri
 		// Use Git's own config editor on the private scratch copy so single-line
 		// `[include] path = ...`, multiline continuations, and inline comments
 		// are edited accurately while we continue holding `<writeTarget>.lock`.
+		// Isolate from ambient global/system config so a corrupted auth.gitconfig
+		// cannot prevent unsetting its include entry.
+		emptyDir, err := os.MkdirTemp("", "gh-git-isolated-*")
+		if err != nil {
+			return err
+		}
+		defer func() {
+			_ = os.RemoveAll(emptyDir)
+		}()
+
 		seenRaw := map[string]bool{}
 		for _, rawVal := range removeRawValues {
 			if seenRaw[rawVal] {
@@ -933,7 +1483,7 @@ func (s *Store) rewriteGlobalConfigFileLocked(ctx context.Context, filePath stri
 			if err != nil {
 				return err
 			}
-			setGitEnglishLocale(unsetCmd)
+			isolateGitFileConfigCmd(unsetCmd, emptyDir)
 			if _, err := unsetCmd.Output(); err != nil {
 				var gitErr *git.GitError
 				if !errors.As(err, &gitErr) || gitErr.ExitCode != 5 {
@@ -1034,75 +1584,195 @@ func (s *Store) inspectGlobalIncludeState(ctx context.Context, authPath string) 
 		lastMatchIdx:            -1,
 		lastTrailingOverrideIdx: -1,
 	}
-	if s.globalGitConfig != "" {
-		if _, err := os.Stat(s.globalGitConfig); os.IsNotExist(err) {
-			return state, nil
-		}
-	}
 
-	args := []string{"config"}
-	if s.globalGitConfig != "" {
-		args = append(args, "--file", s.globalGitConfig)
-	} else {
-		args = append(args, "--global")
-	}
-	args = append(args, "--show-origin", "--null", "--list")
-
-	cmd, err := s.gitClient.Command(ctx, args...)
+	candidates, err := s.globalConfigCandidatePaths()
 	if err != nil {
 		return state, err
 	}
-	setGitEnglishLocale(cmd)
-	out, err := cmd.Output()
-	if err != nil {
-		var gitErr *git.GitError
-		if errors.As(err, &gitErr) && (gitErr.ExitCode == 1 || (gitErr.ExitCode == 128 && strings.Contains(strings.ToLower(gitErr.Stderr), "no such file"))) {
-			return state, nil
-		}
-		return state, err
-	}
 
-	// Output format without --show-scope: <origin>\0<key>[\n<value>]\0
-	parts := bytes.Split(out, []byte{0})
-	entryIdx := 0
-	for i := 0; i+1 < len(parts); i += 2 {
-		origin := string(parts[i])
-		kv := string(parts[i+1])
-		if origin == "" && kv == "" {
+	var existingFiles []string
+	seenCanon := map[string]bool{}
+	for _, candidate := range candidates {
+		info, statErr := os.Stat(candidate)
+		if os.IsNotExist(statErr) || (statErr == nil && info.IsDir()) {
 			continue
 		}
-		originFile, _ := strings.CutPrefix(origin, "file:")
-		canonOrigin := originFile
-		if c, cErr := CanonicalizeFSPath(originFile); cErr == nil {
-			canonOrigin = c
+		if statErr != nil {
+			return state, statErr
 		}
-		key, val, _ := strings.Cut(kv, "\n")
-		lowerKey := strings.ToLower(key)
+		absPath := candidate
+		if abs, absErr := filepath.Abs(candidate); absErr == nil {
+			absPath = abs
+		}
+		canonKey := absPath
+		if c, cErr := CanonicalizeFSPath(absPath); cErr == nil {
+			canonKey = c
+		}
+		if isWindowsPlatform {
+			canonKey = strings.ToLower(canonKey)
+		}
+		if seenCanon[canonKey] {
+			continue
+		}
+		seenCanon[canonKey] = true
+		existingFiles = append(existingFiles, absPath)
+	}
+	if len(existingFiles) == 0 {
+		return state, nil
+	}
 
-		isAuthMatch := false
-		if lowerKey == "include.path" {
-			resolved := resolveIncludePath(filepath.Dir(originFile), val)
-			if pathsEqual(isWindowsPlatform, resolved, authPath) {
-				isAuthMatch = true
-				state.matchedByOrigin[canonOrigin] = append(state.matchedByOrigin[canonOrigin], val)
-				state.matchCount++
-				state.lastMatchIdx = entryIdx
-				state.singleMatchOrigin = canonOrigin
-				state.exactSingleMatch = (state.matchCount == 1 && val == authPath)
+	// Inspect each global config file directly with --no-includes and isolated
+	// ambient Git env so a corrupted auth.gitconfig or included identity file
+	// cannot cause Git to abort before reporting or removing the include entry.
+	emptyDir, err := os.MkdirTemp("", "gh-git-isolated-*")
+	if err != nil {
+		return state, err
+	}
+	defer func() {
+		_ = os.RemoveAll(emptyDir)
+	}()
+
+	entryIdx := 0
+	for _, filePath := range existingFiles {
+		cmd, err := s.gitClient.Command(ctx, "config", "--no-includes", "--file", filePath, "--show-origin", "--null", "--list")
+		if err != nil {
+			return state, err
+		}
+		isolateGitFileConfigCmd(cmd, emptyDir)
+		out, err := cmd.Output()
+		if err != nil {
+			var gitErr *git.GitError
+			if errors.As(err, &gitErr) && (gitErr.ExitCode == 1 || (gitErr.ExitCode == 128 && strings.Contains(strings.ToLower(gitErr.Stderr), "no such file"))) {
+				continue
 			}
+			return state, err
 		}
 
-		// Any non-authPath credential.*, include.path, or includeif.*.path
-		// entry appearing after auth.gitconfig can override gh's bindings.
-		if !isAuthMatch &&
-			(strings.HasPrefix(lowerKey, "credential.") ||
-				lowerKey == "include.path" ||
-				(strings.HasPrefix(lowerKey, "includeif.") && strings.HasSuffix(lowerKey, ".path"))) {
-			state.lastTrailingOverrideIdx = entryIdx
+		// Output format without --show-scope: <origin>\0<key>[\n<value>]\0
+		parts := bytes.Split(out, []byte{0})
+		for i := 0; i+1 < len(parts); i += 2 {
+			origin := string(parts[i])
+			kv := string(parts[i+1])
+			if origin == "" && kv == "" {
+				continue
+			}
+			originFile, _ := strings.CutPrefix(origin, "file:")
+			canonOrigin := originFile
+			if c, cErr := CanonicalizeFSPath(originFile); cErr == nil {
+				canonOrigin = c
+			}
+			key, val, _ := strings.Cut(kv, "\n")
+			lowerKey := strings.ToLower(key)
+
+			isAuthMatch := false
+			if lowerKey == "include.path" {
+				resolved := resolveIncludePath(filepath.Dir(originFile), val)
+				if pathsEqual(isWindowsPlatform, resolved, authPath) {
+					isAuthMatch = true
+					state.matchedByOrigin[canonOrigin] = append(state.matchedByOrigin[canonOrigin], val)
+					state.matchCount++
+					state.lastMatchIdx = entryIdx
+					state.singleMatchOrigin = canonOrigin
+					state.exactSingleMatch = (state.matchCount == 1 && val == authPath)
+				}
+			}
+
+			// Any non-authPath credential.*, user.name, user.email, include.path,
+			// or includeif.*.path entry appearing after auth.gitconfig can override
+			// `gh`'s bindings and scoped Git attribution.
+			if !isAuthMatch &&
+				(strings.HasPrefix(lowerKey, "credential.") ||
+					lowerKey == "user.name" ||
+					lowerKey == "user.email" ||
+					lowerKey == "include.path" ||
+					(strings.HasPrefix(lowerKey, "includeif.") && strings.HasSuffix(lowerKey, ".path"))) {
+				state.lastTrailingOverrideIdx = entryIdx
+			}
+			entryIdx++
 		}
-		entryIdx++
 	}
 	return state, nil
+}
+
+// gitUserHomeDir resolves the home directory used by Git for `--global`
+// configuration and `~/` include expansion. On Windows, Git for Windows checks
+// HOME, then HOMEDRIVE+HOMEPATH (when the directory exists and is not under
+// %SystemRoot%\system32), then USERPROFILE.
+func gitUserHomeDir() (string, error) {
+	return gitUserHomeDirFor(isWindowsPlatform, os.LookupEnv, func(p string) bool {
+		info, err := os.Stat(p)
+		return err == nil && info.IsDir()
+	}, os.UserHomeDir)
+}
+
+func gitUserHomeDirFor(isWindows bool, lookupEnv func(string) (string, bool), isDir func(string) bool, osHome func() (string, error)) (string, error) {
+	if isWindows {
+		if home, ok := lookupEnv("HOME"); ok && home != "" {
+			return home, nil
+		}
+		if drive, okD := lookupEnv("HOMEDRIVE"); okD && drive != "" {
+			if homePath, okP := lookupEnv("HOMEPATH"); okP && homePath != "" {
+				candidate := drive + homePath
+				if !isWindowsSystem32Path(candidate, lookupEnv) && isDir != nil && isDir(candidate) {
+					return candidate, nil
+				}
+			}
+		}
+		if profile, ok := lookupEnv("USERPROFILE"); ok && profile != "" {
+			return profile, nil
+		}
+	}
+	return osHome()
+}
+
+func isWindowsSystem32Path(p string, lookupEnv func(string) (string, bool)) bool {
+	norm := normalizeGitPath(true, p)
+	if norm == "" {
+		return false
+	}
+	for _, k := range []string{"SystemRoot", "WINDIR"} {
+		if sr, ok := lookupEnv(k); ok && sr != "" {
+			sys32 := strings.TrimRight(normalizeGitPath(true, sr), "/") + "/system32"
+			if pathIsWithin(true, norm, sys32) {
+				return true
+			}
+		}
+	}
+	lower := strings.ToLower(norm)
+	if idx := strings.Index(lower, "/windows/system32"); idx >= 0 {
+		rest := lower[idx+len("/windows/system32"):]
+		if rest == "" || strings.HasPrefix(rest, "/") {
+			return true
+		}
+	}
+	return false
+}
+
+// globalConfigCandidatePaths returns the global Git config files Git reads in
+// ascending precedence order (XDG config before ~/.gitconfig), honoring
+// StoreOptions.GlobalGitConfig and GIT_CONFIG_GLOBAL.
+func (s *Store) globalConfigCandidatePaths() ([]string, error) {
+	if s.globalGitConfig != "" {
+		return []string{s.globalGitConfig}, nil
+	}
+	if envGlobal, ok := os.LookupEnv("GIT_CONFIG_GLOBAL"); ok {
+		if envGlobal == "" || envGlobal == os.DevNull || (isWindowsPlatform && strings.EqualFold(envGlobal, "NUL")) {
+			return nil, nil
+		}
+		return []string{envGlobal}, nil
+	}
+	home, err := gitUserHomeDir()
+	if err != nil {
+		return nil, err
+	}
+	xdgBase := os.Getenv("XDG_CONFIG_HOME")
+	if xdgBase == "" {
+		xdgBase = filepath.Join(home, ".config")
+	}
+	return []string{
+		filepath.Join(xdgBase, "git", "config"),
+		filepath.Join(home, ".gitconfig"),
+	}, nil
 }
 
 // resolveWritableGlobalConfigPath follows Git's `--global` write precedence:
@@ -1116,7 +1786,7 @@ func (s *Store) resolveWritableGlobalConfigPath() (string, error) {
 	if envGlobal := os.Getenv("GIT_CONFIG_GLOBAL"); envGlobal != "" {
 		return envGlobal, nil
 	}
-	home, err := os.UserHomeDir()
+	home, err := gitUserHomeDir()
 	if err != nil {
 		return "", err
 	}
@@ -1146,7 +1816,7 @@ func resolveIncludePath(baseDir, rawPath string) string {
 	}
 	sep := string(filepath.Separator)
 	if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if home, err := gitUserHomeDir(); err == nil && home != "" {
 			p = home + sep + p[2:]
 		}
 	} else if !filepath.IsAbs(p) && baseDir != "" {
@@ -1182,9 +1852,24 @@ func normalizeAndValidateIdentity(id Identity) (Identity, error) {
 	if err := ValidateAccount(id.Account); err != nil {
 		return Identity{}, err
 	}
+	var gitName, gitEmail string
+	if id.GitName != "" {
+		gitName, err = NormalizeGitName(id.GitName)
+		if err != nil {
+			return Identity{}, err
+		}
+	}
+	if id.GitEmail != "" {
+		gitEmail, err = NormalizeGitEmail(id.GitEmail)
+		if err != nil {
+			return Identity{}, err
+		}
+	}
 	return Identity{
-		Name:    id.Name,
-		Host:    host,
-		Account: id.Account,
+		Name:     id.Name,
+		Host:     host,
+		Account:  id.Account,
+		GitName:  gitName,
+		GitEmail: gitEmail,
 	}, nil
 }

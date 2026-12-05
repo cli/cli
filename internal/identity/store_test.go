@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 
@@ -696,4 +697,844 @@ func trimNewlines(s string) string {
 		s = s[:len(s)-1]
 	}
 	return s
+}
+
+func TestGitAttributionValidationAndRendering(t *testing.T) {
+	t.Run("NormalizeGitName and NormalizeGitEmail", func(t *testing.T) {
+		gotName, err := NormalizeGitName("  Mislav Marohnić  ")
+		require.NoError(t, err)
+		assert.Equal(t, "Mislav Marohnić", gotName)
+
+		gotEmail, err := NormalizeGitEmail("  ada+work@example.com  ")
+		require.NoError(t, err)
+		assert.Equal(t, "ada+work@example.com", gotEmail)
+
+		exactMax := strings.Repeat("a", maxGitAttributionLen)
+		gotMax, err := NormalizeGitName(exactMax)
+		require.NoError(t, err)
+		assert.Equal(t, exactMax, gotMax)
+
+		tooLong := strings.Repeat("a", maxGitAttributionLen+1)
+		_, err = NormalizeGitName(tooLong)
+		require.ErrorContains(t, err, "at most 512 bytes")
+		_, err = NormalizeGitEmail(tooLong)
+		require.ErrorContains(t, err, "at most 512 bytes")
+
+		for _, invalid := range []string{
+			"",
+			"   ",
+			"Ada\nLovelace",
+			"Ada\rLovelace",
+			"Ada\tLovelace",
+			"\tAda",
+			"Ada\x00Lovelace",
+			"Ada\x1fLovelace",
+			"Ada\x7fLovelace",
+			string([]byte{0xff, 0xfe}),
+		} {
+			_, err := NormalizeGitName(invalid)
+			require.Error(t, err, "expected invalid git name %q", invalid)
+			_, err = NormalizeGitEmail(invalid)
+			require.Error(t, err, "expected invalid git email %q", invalid)
+		}
+	})
+
+	t.Run("zero-blast-radius identity rendering and round-trip", func(t *testing.T) {
+		plain := Identity{Name: "plain", Host: "github.com", Account: "alice"}
+		plainRaw := string(renderIdentityConfig(plain))
+		assert.NotContains(t, plainRaw, "[user]")
+		assert.NotContains(t, plainRaw, "gitName")
+		assert.NotContains(t, plainRaw, "gitEmail")
+		parsedPlain, err := parseIdentityConfig([]byte(plainRaw))
+		require.NoError(t, err)
+		assert.Equal(t, plain, parsedPlain)
+
+		nameOnly := Identity{Name: "name-only", Host: "github.com", Account: "alice", GitName: `Ada "O'Connor" #1; \ Mislav Marohnić`}
+		nameOnlyRaw := string(renderIdentityConfig(nameOnly))
+		assert.Contains(t, nameOnlyRaw, "[user]\n")
+		assert.Contains(t, nameOnlyRaw, "\tname = ")
+		assert.NotContains(t, nameOnlyRaw, "\temail = ")
+		assert.Contains(t, nameOnlyRaw, "\tgitName = ")
+		assert.NotContains(t, nameOnlyRaw, "\tgitEmail = ")
+		parsedNameOnly, err := parseIdentityConfig([]byte(nameOnlyRaw))
+		require.NoError(t, err)
+		assert.Equal(t, nameOnly, parsedNameOnly)
+
+		emailOnly := Identity{Name: "email-only", Host: "github.com", Account: "alice", GitEmail: "ada@work.example"}
+		emailOnlyRaw := string(renderIdentityConfig(emailOnly))
+		assert.Contains(t, emailOnlyRaw, "[user]\n\temail = \"ada@work.example\"\n")
+		assert.NotContains(t, emailOnlyRaw, "\tgitName = ")
+		parsedEmailOnly, err := parseIdentityConfig([]byte(emailOnlyRaw))
+		require.NoError(t, err)
+		assert.Equal(t, emailOnly, parsedEmailOnly)
+
+		both := Identity{Name: "both", Host: "github.com", Account: "alice", GitName: "Ada Lovelace", GitEmail: "ada@work.example"}
+		bothRaw := string(renderIdentityConfig(both))
+		assert.Contains(t, bothRaw, "[user]\n\tname = \"Ada Lovelace\"\n\temail = \"ada@work.example\"\n")
+		parsedBoth, err := parseIdentityConfig([]byte(bothRaw))
+		require.NoError(t, err)
+		assert.Equal(t, both, parsedBoth)
+	})
+}
+
+func TestUpdateIdentityAndScopedGitAttribution(t *testing.T) {
+	git.IsolateConfig(t)
+	gitPath, err := exec.LookPath("git")
+	require.NoError(t, err)
+
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "gh-config")
+	globalGitCfg := filepath.Join(tmp, "global.gitconfig")
+	t.Setenv("GIT_CONFIG_GLOBAL", globalGitCfg)
+	require.NoError(t, os.WriteFile(globalGitCfg, []byte("[user]\n\tname = Global User\n\temail = global@example.com\n"), 0o600))
+
+	gc := &git.Client{GitPath: gitPath, GhPath: "/usr/local/bin/gh"}
+	store := NewStore(StoreOptions{
+		ConfigDir: cfgDir,
+		GhPath:    "/usr/local/bin/gh",
+		GitClient: gc,
+	})
+
+	created, err := store.CreateIdentity(t.Context(), Identity{
+		Name:    "work",
+		Host:    "github.com",
+		Account: "alice-work",
+	})
+	require.NoError(t, err)
+	assert.Empty(t, created.GitName)
+	assert.Empty(t, created.GitEmail)
+
+	// Bind one repo and leave another repo unbound.
+	boundRepo := filepath.Join(tmp, "bound-repo")
+	unboundRepo := filepath.Join(tmp, "unbound-repo")
+	require.NoError(t, os.MkdirAll(boundRepo, 0o755))
+	require.NoError(t, os.MkdirAll(unboundRepo, 0o755))
+	runGit(t, gitPath, boundRepo, "init")
+	runGit(t, gitPath, unboundRepo, "init")
+
+	require.NoError(t, store.SetBinding(t.Context(), Binding{
+		Identity: "work",
+		Host:     "github.com",
+		Kind:     ScopeRepository,
+		Path:     filepath.Join(boundRepo, ".git"),
+	}))
+
+	// Without attribution configured, both repos inherit global user.name and user.email.
+	assert.Equal(t, "Global User", gitConfigGet(t, gitPath, boundRepo, "user.name"))
+	assert.Equal(t, "global@example.com", gitConfigGet(t, gitPath, boundRepo, "user.email"))
+
+	// Snapshot auth.gitconfig and global.gitconfig before UpdateIdentity to verify neither is rewritten.
+	authBefore, err := os.ReadFile(store.AuthConfigPath())
+	require.NoError(t, err)
+	globalBefore, err := os.ReadFile(globalGitCfg)
+	require.NoError(t, err)
+
+	// Reject mutating immutable Name, Host, or Account.
+	_, err = store.UpdateIdentity(t.Context(), "work", func(id *Identity) error {
+		id.Account = "other"
+		return nil
+	})
+	require.ErrorContains(t, err, "immutable")
+	_, err = store.UpdateIdentity(t.Context(), "work", func(id *Identity) error {
+		id.Host = "enterprise.internal"
+		return nil
+	})
+	require.ErrorContains(t, err, "immutable")
+	_, err = store.UpdateIdentity(t.Context(), "work", func(id *Identity) error {
+		id.Name = "renamed"
+		return nil
+	})
+	require.ErrorContains(t, err, "immutable")
+
+	// Reject invalid attribution without touching disk.
+	_, err = store.UpdateIdentity(t.Context(), "work", func(id *Identity) error {
+		id.GitName = "Bad\nName"
+		return nil
+	})
+	require.ErrorContains(t, err, "control characters")
+
+	// Set only GitName first: bound repo overrides user.name while keeping global user.email.
+	updated, err := store.UpdateIdentity(t.Context(), "work", func(id *Identity) error {
+		id.GitName = "  Ada Work  "
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "Ada Work", updated.GitName)
+	assert.Empty(t, updated.GitEmail)
+	assert.Equal(t, "Ada Work", gitConfigGet(t, gitPath, boundRepo, "user.name"))
+	assert.Equal(t, "global@example.com", gitConfigGet(t, gitPath, boundRepo, "user.email"))
+	assert.Equal(t, "Global User", gitConfigGet(t, gitPath, unboundRepo, "user.name"))
+
+	// Set GitEmail while preserving GitName.
+	updated, err = store.UpdateIdentity(t.Context(), "work", func(id *Identity) error {
+		id.GitEmail = "ada@corp.example"
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "Ada Work", updated.GitName)
+	assert.Equal(t, "ada@corp.example", updated.GitEmail)
+	assert.Equal(t, "Ada Work", gitConfigGet(t, gitPath, boundRepo, "user.name"))
+	assert.Equal(t, "ada@corp.example", gitConfigGet(t, gitPath, boundRepo, "user.email"))
+	assert.Equal(t, "Global User", gitConfigGet(t, gitPath, unboundRepo, "user.name"))
+	assert.Equal(t, "global@example.com", gitConfigGet(t, gitPath, unboundRepo, "user.email"))
+
+	// Clear both attribution fields: [user] disappears and bound repo returns to global values.
+	updated, err = store.UpdateIdentity(t.Context(), "work", func(id *Identity) error {
+		id.GitName = ""
+		id.GitEmail = ""
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Empty(t, updated.GitName)
+	assert.Empty(t, updated.GitEmail)
+	idRaw, err := os.ReadFile(store.IdentityPath("work"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(idRaw), "[user]")
+	assert.Equal(t, "Global User", gitConfigGet(t, gitPath, boundRepo, "user.name"))
+	assert.Equal(t, "global@example.com", gitConfigGet(t, gitPath, boundRepo, "user.email"))
+
+	// auth.gitconfig and global.gitconfig were never mutated by UpdateIdentity.
+	authAfter, err := os.ReadFile(store.AuthConfigPath())
+	require.NoError(t, err)
+	globalAfter, err := os.ReadFile(globalGitCfg)
+	require.NoError(t, err)
+	assert.Equal(t, authBefore, authAfter)
+	assert.Equal(t, globalBefore, globalAfter)
+
+	// Missing identity returns ErrIdentityNotFound.
+	_, err = store.UpdateIdentity(t.Context(), "missing", func(id *Identity) error { return nil })
+	require.ErrorIs(t, err, ErrIdentityNotFound)
+
+	// Refuses to edit a symlinked identity file without modifying symlink or target.
+	if runtime.GOOS != "windows" {
+		targetFile := filepath.Join(tmp, "external-identity.gitconfig")
+		origData := renderIdentityConfig(Identity{Name: "linked", Host: "github.com", Account: "alice"})
+		require.NoError(t, os.WriteFile(targetFile, origData, 0o600))
+		require.NoError(t, os.Symlink(targetFile, store.IdentityPath("linked")))
+
+		_, err = store.UpdateIdentity(t.Context(), "linked", func(id *Identity) error {
+			id.GitName = "Should Not Write"
+			return nil
+		})
+		require.ErrorContains(t, err, "symbolic link")
+
+		info, lstatErr := os.Lstat(store.IdentityPath("linked"))
+		require.NoError(t, lstatErr)
+		assert.NotZero(t, info.Mode()&os.ModeSymlink)
+		gotTarget, readErr := os.ReadFile(targetFile)
+		require.NoError(t, readErr)
+		assert.Equal(t, origData, gotTarget)
+	}
+}
+
+func TestStoreResetAndCorruptedRecovery(t *testing.T) {
+	t.Run("empty store reset is a no-op and does not create files", func(t *testing.T) {
+		git.IsolateConfig(t)
+		gitPath, err := exec.LookPath("git")
+		require.NoError(t, err)
+
+		tmp := t.TempDir()
+		cfgDir := filepath.Join(tmp, "missing-gh-config")
+		globalGitCfg := filepath.Join(tmp, "global.gitconfig")
+		t.Setenv("GIT_CONFIG_GLOBAL", globalGitCfg)
+
+		store := NewStore(StoreOptions{
+			ConfigDir: cfgDir,
+			GhPath:    "/usr/local/bin/gh",
+			GitClient: &git.Client{GitPath: gitPath, GhPath: "/usr/local/bin/gh"},
+		})
+
+		inspect, err := store.InspectReset(t.Context())
+		require.NoError(t, err)
+		assert.False(t, inspect.HasAnything())
+		assert.NoError(t, inspect.GlobalIncludeCheckErr)
+
+		res, err := store.Reset(t.Context())
+		require.NoError(t, err)
+		assert.False(t, res.AnythingRemoved())
+
+		_, statErr := os.Stat(cfgDir)
+		require.ErrorIs(t, statErr, os.ErrNotExist)
+	})
+
+	t.Run("resets all managed files and global include while preserving unrelated files and hosts.yml", func(t *testing.T) {
+		git.IsolateConfig(t)
+		gitPath, err := exec.LookPath("git")
+		require.NoError(t, err)
+
+		tmp := t.TempDir()
+		cfgDir := filepath.Join(tmp, "gh-config")
+		globalGitCfg := filepath.Join(tmp, "global.gitconfig")
+		t.Setenv("GIT_CONFIG_GLOBAL", globalGitCfg)
+		require.NoError(t, os.WriteFile(globalGitCfg, []byte("[user]\n\tname = Keep Me\n"), 0o600))
+
+		store := NewStore(StoreOptions{
+			ConfigDir: cfgDir,
+			GhPath:    "/usr/local/bin/gh",
+			GitClient: &git.Client{GitPath: gitPath, GhPath: "/usr/local/bin/gh"},
+		})
+
+		_, err = store.CreateIdentity(t.Context(), Identity{Name: "work", Host: "github.com", Account: "alice", GitName: "Alice Work"})
+		require.NoError(t, err)
+		_, err = store.CreateIdentity(t.Context(), Identity{Name: "corp", Host: "enterprise.internal", Account: "octocat"})
+		require.NoError(t, err)
+
+		workDir := filepath.Join(tmp, "work")
+		require.NoError(t, os.MkdirAll(workDir, 0o755))
+		require.NoError(t, store.SetBinding(t.Context(), Binding{
+			Identity: "work",
+			Host:     "github.com",
+			Kind:     ScopeDirectory,
+			Path:     workDir,
+		}))
+
+		// Place unrelated user files alongside managed files to verify they survive reset.
+		hostsFile := filepath.Join(cfgDir, "hosts.yml")
+		require.NoError(t, os.WriteFile(hostsFile, []byte("github.com:\n  user: alice\n"), 0o600))
+		keepNote := filepath.Join(cfgDir, "identities", "notes.txt")
+		require.NoError(t, os.WriteFile(keepNote, []byte("user note"), 0o600))
+
+		inspect, err := store.InspectReset(t.Context())
+		require.NoError(t, err)
+		assert.True(t, inspect.HasAnything())
+		assert.Equal(t, []string{"corp", "work"}, inspect.IdentityFiles)
+		assert.Empty(t, inspect.MalformedIdentities)
+		assert.Equal(t, []string{"github.com.gitconfig"}, inspect.CredentialFiles)
+		assert.True(t, inspect.HasAuthConfig)
+		assert.True(t, inspect.BindingsParseable)
+		assert.Equal(t, 1, inspect.BindingsCount)
+		assert.True(t, inspect.GlobalIncludePresent)
+
+		res, err := store.Reset(t.Context())
+		require.NoError(t, err)
+		assert.True(t, res.AnythingRemoved())
+		assert.Equal(t, []string{"corp", "work"}, res.RemovedIdentities)
+		assert.Equal(t, []string{"github.com.gitconfig"}, res.RemovedCredentials)
+		assert.True(t, res.AuthConfigRemoved)
+		assert.True(t, res.BindingsParseable)
+		assert.Equal(t, 1, res.BindingsRemoved)
+		assert.True(t, res.GlobalIncludeRemoved)
+
+		// Managed files and empty credentials/ dir are removed.
+		_, err = os.Stat(store.AuthConfigPath())
+		require.ErrorIs(t, err, os.ErrNotExist)
+		_, err = os.Stat(store.IdentityPath("work"))
+		require.ErrorIs(t, err, os.ErrNotExist)
+		_, err = os.Stat(filepath.Join(cfgDir, credentialsSubdir))
+		require.ErrorIs(t, err, os.ErrNotExist)
+
+		// Unrelated files and non-empty identities/ dir survive, and global config keeps [user].
+		hostsData, err := os.ReadFile(hostsFile)
+		require.NoError(t, err)
+		assert.Contains(t, string(hostsData), "user: alice")
+		noteData, err := os.ReadFile(keepNote)
+		require.NoError(t, err)
+		assert.Equal(t, "user note", string(noteData))
+
+		globalData, err := os.ReadFile(globalGitCfg)
+		require.NoError(t, err)
+		assert.Contains(t, string(globalData), "name = Keep Me")
+		assert.NotContains(t, string(globalData), "auth.gitconfig")
+	})
+
+	t.Run("recovers cleanly when auth.gitconfig, identity, and credential configs are corrupted", func(t *testing.T) {
+		git.IsolateConfig(t)
+		gitPath, err := exec.LookPath("git")
+		require.NoError(t, err)
+
+		tmp := t.TempDir()
+		cfgDir := filepath.Join(tmp, "gh-config")
+		globalGitCfg := filepath.Join(tmp, "global.gitconfig")
+		t.Setenv("GIT_CONFIG_GLOBAL", globalGitCfg)
+
+		store := NewStore(StoreOptions{
+			ConfigDir: cfgDir,
+			GhPath:    "/usr/local/bin/gh",
+			GitClient: &git.Client{GitPath: gitPath, GhPath: "/usr/local/bin/gh"},
+		})
+
+		_, err = store.CreateIdentity(t.Context(), Identity{Name: "work", Host: "github.com", Account: "alice"})
+		require.NoError(t, err)
+		workDir := filepath.Join(tmp, "work")
+		require.NoError(t, os.MkdirAll(workDir, 0o755))
+		require.NoError(t, store.SetBinding(t.Context(), Binding{
+			Identity: "work",
+			Host:     "github.com",
+			Kind:     ScopeDirectory,
+			Path:     workDir,
+		}))
+
+		// Corrupt every managed file on disk while global.gitconfig still includes auth.gitconfig.
+		require.NoError(t, os.WriteFile(store.AuthConfigPath(), []byte("[broken\n\tgarbage\n"), 0o600))
+		require.NoError(t, os.WriteFile(store.IdentityPath("work"), []byte("[broken-identity\n"), 0o600))
+		require.NoError(t, os.WriteFile(store.CredentialPath("github.com"), []byte("[broken-cred\n"), 0o600))
+
+		inspect, err := store.InspectReset(t.Context())
+		require.NoError(t, err)
+		assert.True(t, inspect.HasAnything())
+		assert.Equal(t, []string{"work"}, inspect.IdentityFiles)
+		assert.Equal(t, []string{"work"}, inspect.MalformedIdentities)
+		assert.True(t, inspect.HasAuthConfig)
+		assert.False(t, inspect.BindingsParseable)
+		assert.True(t, inspect.GlobalIncludePresent)
+
+		res, err := store.Reset(t.Context())
+		require.NoError(t, err)
+		assert.True(t, res.AnythingRemoved())
+		assert.True(t, res.GlobalIncludeRemoved)
+		assert.True(t, res.AuthConfigRemoved)
+		assert.False(t, res.BindingsParseable)
+		assert.Equal(t, []string{"work"}, res.RemovedIdentities)
+		assert.Equal(t, []string{"github.com.gitconfig"}, res.RemovedCredentials)
+
+		// Empty identities/ and credentials/ directories are removed too.
+		_, err = os.Stat(filepath.Join(cfgDir, identitiesSubdir))
+		require.ErrorIs(t, err, os.ErrNotExist)
+		_, err = os.Stat(filepath.Join(cfgDir, credentialsSubdir))
+		require.ErrorIs(t, err, os.ErrNotExist)
+
+		// Global Git config is valid again and no longer includes auth.gitconfig.
+		globalData, err := os.ReadFile(globalGitCfg)
+		require.NoError(t, err)
+		assert.NotContains(t, string(globalData), "auth.gitconfig")
+		_ = runGit(t, gitPath, tmp, "config", "--global", "--list")
+	})
+
+	t.Run("stops before deleting local files when global include removal fails", func(t *testing.T) {
+		git.IsolateConfig(t)
+		gitPath, err := exec.LookPath("git")
+		require.NoError(t, err)
+
+		tmp := t.TempDir()
+		cfgDir := filepath.Join(tmp, "gh-config")
+		store := NewStore(StoreOptions{
+			ConfigDir: cfgDir,
+			GhPath:    "/usr/local/bin/gh",
+			GitClient: &git.Client{GitPath: gitPath, GhPath: "/usr/local/bin/gh"},
+			GlobalIncludeUpdater: func(_ context.Context, _ string, present bool) error {
+				if !present {
+					return errors.New("global config locked")
+				}
+				return nil
+			},
+		})
+
+		_, err = store.CreateIdentity(t.Context(), Identity{Name: "work", Host: "github.com", Account: "alice"})
+		require.NoError(t, err)
+		workDir := filepath.Join(tmp, "work")
+		require.NoError(t, os.MkdirAll(workDir, 0o755))
+		require.NoError(t, store.SetBinding(t.Context(), Binding{
+			Identity: "work",
+			Host:     "github.com",
+			Kind:     ScopeDirectory,
+			Path:     workDir,
+		}))
+
+		_, err = store.Reset(t.Context())
+		require.ErrorContains(t, err, "global config locked")
+
+		// Local managed files must still exist because global removal failed first.
+		_, err = os.Stat(store.AuthConfigPath())
+		require.NoError(t, err)
+		_, err = os.Stat(store.IdentityPath("work"))
+		require.NoError(t, err)
+		_, err = os.Stat(store.CredentialPath("github.com"))
+		require.NoError(t, err)
+	})
+
+	t.Run("does not follow symlinked managed directories or symlink entries", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink test requires Unix symlink permissions")
+		}
+		git.IsolateConfig(t)
+		gitPath, err := exec.LookPath("git")
+		require.NoError(t, err)
+
+		tmp := t.TempDir()
+		cfgDir := filepath.Join(tmp, "gh-config")
+		outsideDir := filepath.Join(tmp, "outside")
+		require.NoError(t, os.MkdirAll(cfgDir, 0o700))
+		require.NoError(t, os.MkdirAll(outsideDir, 0o700))
+
+		victimInDir := filepath.Join(outsideDir, "victim.gitconfig")
+		victimFile := filepath.Join(tmp, "victim-cred.gitconfig")
+		require.NoError(t, os.WriteFile(victimInDir, []byte("keep-dir-victim"), 0o600))
+		require.NoError(t, os.WriteFile(victimFile, []byte("keep-file-victim"), 0o600))
+
+		// Point identities/ at an external directory, and place a symlinked .gitconfig inside real credentials/.
+		require.NoError(t, os.Symlink(outsideDir, filepath.Join(cfgDir, identitiesSubdir)))
+		credDir := filepath.Join(cfgDir, credentialsSubdir)
+		require.NoError(t, os.MkdirAll(credDir, 0o700))
+		require.NoError(t, os.Symlink(victimFile, filepath.Join(credDir, "linked.gitconfig")))
+		require.NoError(t, os.WriteFile(filepath.Join(credDir, "real.gitconfig"), []byte("[credential]\n"), 0o600))
+
+		store := NewStore(StoreOptions{
+			ConfigDir: cfgDir,
+			GhPath:    "/usr/local/bin/gh",
+			GitClient: &git.Client{GitPath: gitPath, GhPath: "/usr/local/bin/gh"},
+		})
+
+		inspect, err := store.InspectReset(t.Context())
+		require.NoError(t, err)
+		assert.Empty(t, inspect.IdentityFiles)
+		assert.Equal(t, []string{"real.gitconfig"}, inspect.CredentialFiles)
+
+		res, err := store.Reset(t.Context())
+		require.NoError(t, err)
+		assert.Empty(t, res.RemovedIdentities)
+		assert.Equal(t, []string{"real.gitconfig"}, res.RemovedCredentials)
+
+		// External targets and symlink entries must remain intact.
+		gotDirVictim, err := os.ReadFile(victimInDir)
+		require.NoError(t, err)
+		assert.Equal(t, "keep-dir-victim", string(gotDirVictim))
+
+		gotFileVictim, err := os.ReadFile(victimFile)
+		require.NoError(t, err)
+		assert.Equal(t, "keep-file-victim", string(gotFileVictim))
+
+		info, err := os.Lstat(filepath.Join(cfgDir, identitiesSubdir))
+		require.NoError(t, err)
+		assert.NotZero(t, info.Mode()&os.ModeSymlink)
+
+		info, err = os.Lstat(filepath.Join(credDir, "linked.gitconfig"))
+		require.NoError(t, err)
+		assert.NotZero(t, info.Mode()&os.ModeSymlink)
+	})
+
+	t.Run("serializes dangling global include removal behind identities.lock", func(t *testing.T) {
+		git.IsolateConfig(t)
+		gitPath, err := exec.LookPath("git")
+		require.NoError(t, err)
+
+		tmp := t.TempDir()
+		cfgDir := filepath.Join(tmp, "gh-config")
+		globalGitCfg := filepath.Join(tmp, "global.gitconfig")
+		t.Setenv("GIT_CONFIG_GLOBAL", globalGitCfg)
+
+		store := NewStore(StoreOptions{
+			ConfigDir: cfgDir,
+			GhPath:    "/usr/local/bin/gh",
+			GitClient: &git.Client{GitPath: gitPath, GhPath: "/usr/local/bin/gh"},
+		})
+
+		authCanon := store.canonicalManagedPath(store.AuthConfigPath())
+		require.NoError(t, os.WriteFile(globalGitCfg, []byte(fmt.Sprintf("[include]\n\tpath = %q\n", authCanon)), 0o600))
+
+		// Lock identities.lock and prove Reset waits for it instead of running lock-free.
+		unlock, err := acquireLock(t.Context(), store.lockPath())
+		require.NoError(t, err)
+
+		done := make(chan ResetResult, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			r, rErr := store.Reset(t.Context())
+			if rErr != nil {
+				errCh <- rErr
+				return
+			}
+			done <- r
+		}()
+
+		select {
+		case <-done:
+			t.Fatal("Reset completed while identities.lock was still held")
+		case err := <-errCh:
+			t.Fatalf("Reset errored while identities.lock was still held: %v", err)
+		default:
+		}
+
+		unlock()
+
+		select {
+		case err := <-errCh:
+			require.NoError(t, err)
+		case res := <-done:
+			assert.True(t, res.GlobalIncludeRemoved)
+		}
+
+		globalData, err := os.ReadFile(globalGitCfg)
+		require.NoError(t, err)
+		assert.NotContains(t, string(globalData), "auth.gitconfig")
+	})
+}
+
+func TestRelocateGlobalIncludePastTrailingUserSection(t *testing.T) {
+	git.IsolateConfig(t)
+	gitPath, err := exec.LookPath("git")
+	require.NoError(t, err)
+
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "gh-config")
+	globalGitCfg := filepath.Join(tmp, "global.gitconfig")
+	t.Setenv("GIT_CONFIG_GLOBAL", globalGitCfg)
+
+	gc := &git.Client{GitPath: gitPath, GhPath: "/usr/local/bin/gh"}
+	store := NewStore(StoreOptions{
+		ConfigDir: cfgDir,
+		GhPath:    "/usr/local/bin/gh",
+		GitClient: gc,
+	})
+
+	_, err = store.CreateIdentity(t.Context(), Identity{
+		Name:     "work",
+		Host:     "github.com",
+		Account:  "alice",
+		GitName:  "Alice Work",
+		GitEmail: "alice@corp.example",
+	})
+	require.NoError(t, err)
+
+	repoDir := filepath.Join(tmp, "repo")
+	require.NoError(t, os.MkdirAll(repoDir, 0o755))
+	runGit(t, gitPath, repoDir, "init")
+
+	// Place [include] path = auth.gitconfig BEFORE a trailing [user] section.
+	authCanon := store.canonicalManagedPath(store.AuthConfigPath())
+	initialGlobal := fmt.Sprintf("[include]\n\tpath = %q\n\n[user]\n\tname = Trailing Global\n\temail = trailing@example.com\n", authCanon)
+	require.NoError(t, os.WriteFile(globalGitCfg, []byte(initialGlobal), 0o600))
+
+	require.NoError(t, store.SetBinding(t.Context(), Binding{
+		Identity: "work",
+		Host:     "github.com",
+		Kind:     ScopeRepository,
+		Path:     filepath.Join(repoDir, ".git"),
+	}))
+
+	// auth.gitconfig must be relocated after trailing [user] so identity attribution wins.
+	globalData, err := os.ReadFile(globalGitCfg)
+	require.NoError(t, err)
+	assert.Greater(t, indexOf(t, string(globalData), authCanon), indexOf(t, string(globalData), "Trailing Global"))
+	assert.Equal(t, "Alice Work", gitConfigGet(t, gitPath, repoDir, "user.name"))
+	assert.Equal(t, "alice@corp.example", gitConfigGet(t, gitPath, repoDir, "user.email"))
+}
+
+func TestGitUserHomeDirPrecedence(t *testing.T) {
+	makeLookup := func(vals map[string]string) func(string) (string, bool) {
+		return func(k string) (string, bool) {
+			v, ok := vals[k]
+			return v, ok
+		}
+	}
+	alwaysDir := func(string) bool { return true }
+	neverDir := func(string) bool { return false }
+	fallbackHome := func() (string, error) { return "/fallback/home", nil }
+
+	t.Run("Windows prefers HOME over HOMEDRIVE+HOMEPATH and USERPROFILE", func(t *testing.T) {
+		got, err := gitUserHomeDirFor(true, makeLookup(map[string]string{
+			"HOME":        `C:\git-home`,
+			"HOMEDRIVE":   `D:`,
+			"HOMEPATH":    `\drive-home`,
+			"USERPROFILE": `C:\Users\profile`,
+		}), alwaysDir, fallbackHome)
+		require.NoError(t, err)
+		assert.Equal(t, `C:\git-home`, got)
+	})
+
+	t.Run("Windows falls back to existing HOMEDRIVE+HOMEPATH before USERPROFILE", func(t *testing.T) {
+		got, err := gitUserHomeDirFor(true, makeLookup(map[string]string{
+			"HOMEDRIVE":   `D:`,
+			"HOMEPATH":    `\drive-home`,
+			"USERPROFILE": `C:\Users\profile`,
+		}), alwaysDir, fallbackHome)
+		require.NoError(t, err)
+		assert.Equal(t, `D:\drive-home`, got)
+	})
+
+	t.Run("Windows skips missing HOMEDRIVE+HOMEPATH directory and falls back to USERPROFILE", func(t *testing.T) {
+		got, err := gitUserHomeDirFor(true, makeLookup(map[string]string{
+			"HOMEDRIVE":   `H:`,
+			"HOMEPATH":    `\disconnected-share`,
+			"USERPROFILE": `C:\Users\profile`,
+		}), neverDir, fallbackHome)
+		require.NoError(t, err)
+		assert.Equal(t, `C:\Users\profile`, got)
+	})
+
+	t.Run("Windows skips SystemRoot system32 HOMEDRIVE+HOMEPATH and falls back to USERPROFILE", func(t *testing.T) {
+		got, err := gitUserHomeDirFor(true, makeLookup(map[string]string{
+			"SystemRoot":  `C:\Windows`,
+			"HOMEDRIVE":   `C:`,
+			"HOMEPATH":    `\Windows\System32`,
+			"USERPROFILE": `C:\Users\profile`,
+		}), alwaysDir, fallbackHome)
+		require.NoError(t, err)
+		assert.Equal(t, `C:\Users\profile`, got)
+
+		gotSubdir, err := gitUserHomeDirFor(true, makeLookup(map[string]string{
+			"SystemRoot":  `D:\WinOS`,
+			"HOMEDRIVE":   `D:`,
+			"HOMEPATH":    `\WinOS\system32\config\systemprofile`,
+			"USERPROFILE": `C:\Users\profile`,
+		}), alwaysDir, fallbackHome)
+		require.NoError(t, err)
+		assert.Equal(t, `C:\Users\profile`, gotSubdir)
+	})
+
+	t.Run("Windows falls back to USERPROFILE when HOME and HOMEDRIVE+HOMEPATH unset", func(t *testing.T) {
+		got, err := gitUserHomeDirFor(true, makeLookup(map[string]string{
+			"USERPROFILE": `C:\Users\profile`,
+		}), alwaysDir, fallbackHome)
+		require.NoError(t, err)
+		assert.Equal(t, `C:\Users\profile`, got)
+	})
+
+	t.Run("Unix uses os.UserHomeDir", func(t *testing.T) {
+		got, err := gitUserHomeDirFor(false, makeLookup(map[string]string{
+			"USERPROFILE": `C:\Users\profile`,
+		}), alwaysDir, fallbackHome)
+		require.NoError(t, err)
+		assert.Equal(t, "/fallback/home", got)
+	})
+}
+
+func TestCrossHostAttributionConflictsAndNestedWarnings(t *testing.T) {
+	git.IsolateConfig(t)
+	gitPath, err := exec.LookPath("git")
+	require.NoError(t, err)
+
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "gh-config")
+	globalGitCfg := filepath.Join(tmp, "global.gitconfig")
+	t.Setenv("GIT_CONFIG_GLOBAL", globalGitCfg)
+
+	store := NewStore(StoreOptions{
+		ConfigDir: cfgDir,
+		GhPath:    "/usr/local/bin/gh",
+		GitClient: &git.Client{GitPath: gitPath, GhPath: "/usr/local/bin/gh"},
+	})
+
+	parentDir := filepath.Join(tmp, "work")
+	repoDir := filepath.Join(parentDir, "app")
+	require.NoError(t, os.MkdirAll(repoDir, 0o755))
+	runGit(t, gitPath, repoDir, "init")
+	repoGitDir := filepath.Join(repoDir, ".git")
+
+	_, err = store.CreateIdentity(t.Context(), Identity{
+		Name:     "gh-work",
+		Host:     "github.com",
+		Account:  "alice",
+		GitName:  "Alice Public",
+		GitEmail: "alice@public.example",
+	})
+	require.NoError(t, err)
+	_, err = store.CreateIdentity(t.Context(), Identity{
+		Name:     "ghe-conflict",
+		Host:     "enterprise.internal",
+		Account:  "alice-corp",
+		GitName:  "Alice Corp",
+		GitEmail: "alice@corp.example",
+	})
+	require.NoError(t, err)
+	_, err = store.CreateIdentity(t.Context(), Identity{
+		Name:    "ghe-plain",
+		Host:    "enterprise.internal",
+		Account: "alice-corp",
+	})
+	require.NoError(t, err)
+
+	// Bind gh-work to repoDir.
+	require.NoError(t, store.SetBinding(t.Context(), Binding{
+		Identity: "gh-work",
+		Host:     "github.com",
+		Kind:     ScopeRepository,
+		Path:     repoGitDir,
+	}))
+
+	// Bind-time rejection via SetBinding on conflicting cross-host attribution.
+	err = store.SetBinding(t.Context(), Binding{
+		Identity: "ghe-conflict",
+		Host:     "enterprise.internal",
+		Kind:     ScopeRepository,
+		Path:     repoGitDir,
+	})
+	require.ErrorContains(t, err, "conflicting Git user.name")
+	require.ErrorContains(t, err, "only supports one user.name and user.email")
+
+	// Bind-time rejection via CreateIdentityAndBind rolls back the newly created identity file.
+	_, err = store.CreateIdentityAndBind(t.Context(), Identity{
+		Name:     "ghe-auto-conflict",
+		Host:     "enterprise.internal",
+		Account:  "alice-corp",
+		GitEmail: "different@corp.example",
+	}, Binding{
+		Kind: ScopeRepository,
+		Path: repoGitDir,
+	})
+	require.ErrorContains(t, err, "conflicting Git user.email")
+	_, statErr := os.Stat(store.IdentityPath("ghe-auto-conflict"))
+	require.ErrorIs(t, statErr, os.ErrNotExist)
+
+	// Binding a non-attributed identity on another host for the same repo succeeds and warns about inheritance.
+	require.NoError(t, store.SetBinding(t.Context(), Binding{
+		Identity: "ghe-plain",
+		Host:     "enterprise.internal",
+		Kind:     ScopeRepository,
+		Path:     repoGitDir,
+	}))
+	sameScopeWarnings := store.NestedAttributionWarnings(
+		Identity{Name: "ghe-plain", Host: "enterprise.internal", Account: "alice-corp"},
+		[]Binding{{Identity: "ghe-plain", Host: "enterprise.internal", Kind: ScopeRepository, Path: repoGitDir}},
+	)
+	assert.Len(t, sameScopeWarnings, 2)
+
+	// Edit-time rejection when updating ghe-plain to a conflicting GitEmail.
+	_, err = store.UpdateIdentity(t.Context(), "ghe-plain", func(id *Identity) error {
+		id.GitEmail = "other@corp.example"
+		return nil
+	})
+	require.ErrorContains(t, err, "conflicting Git user.email")
+	stillPlain, err := store.GetIdentity("ghe-plain")
+	require.NoError(t, err)
+	assert.Empty(t, stillPlain.GitEmail)
+
+	// Edit-time succeeds when matching identical GitName/GitEmail.
+	updated, err := store.UpdateIdentity(t.Context(), "ghe-plain", func(id *Identity) error {
+		id.GitName = "Alice Public"
+		id.GitEmail = "alice@public.example"
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "Alice Public", updated.GitName)
+
+	// Nested ancestor/descendant inheritance warnings.
+	_, err = store.CreateIdentity(t.Context(), Identity{
+		Name:     "parent-id",
+		Host:     "github.com",
+		Account:  "alice",
+		GitName:  "Parent Corp",
+		GitEmail: "parent@corp.example",
+	})
+	require.NoError(t, err)
+	require.NoError(t, store.SetBinding(t.Context(), Binding{
+		Identity: "parent-id",
+		Host:     "github.com",
+		Kind:     ScopeDirectory,
+		Path:     parentDir,
+	}))
+
+	childRepo := filepath.Join(parentDir, "child")
+	require.NoError(t, os.MkdirAll(childRepo, 0o755))
+	runGit(t, gitPath, childRepo, "init")
+	_, err = store.CreateIdentity(t.Context(), Identity{
+		Name:    "child-id",
+		Host:    "github.com",
+		Account: "bob",
+	})
+	require.NoError(t, err)
+	childBinding := Binding{
+		Identity: "child-id",
+		Host:     "github.com",
+		Kind:     ScopeRepository,
+		Path:     filepath.Join(childRepo, ".git"),
+	}
+	require.NoError(t, store.SetBinding(t.Context(), childBinding))
+
+	childWarnings := store.NestedAttributionWarnings(
+		Identity{Name: "child-id", Host: "github.com", Account: "bob"},
+		[]Binding{childBinding},
+	)
+	require.Len(t, childWarnings, 2)
+	assert.Contains(t, childWarnings[0], `will inherit user.email "parent@corp.example"`)
+	assert.Contains(t, childWarnings[1], `will inherit user.name "Parent Corp"`)
 }
