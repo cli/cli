@@ -266,43 +266,23 @@ func listWorktreePaths(ctx context.Context, gitClient *git.Client, dir string) (
 	gc := gitClient.Copy()
 	gc.RepoDir = dir
 
-	cmd, err := gc.Command(ctx, "worktree", "list", "--porcelain")
-	if err != nil {
-		return nil, err
-	}
-	out, err := cmd.Output()
+	worktrees, err := gc.Worktrees(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("listing Git worktrees: %w", err)
 	}
 
 	var paths []string
-	var currentPath string
-	var isBare bool
-	flush := func() {
-		if currentPath != "" && !isBare {
-			if _, statErr := os.Stat(currentPath); statErr == nil {
-				if canon, canonErr := CanonicalizeFSPath(currentPath); canonErr == nil {
-					paths = append(paths, canon)
-				}
-			}
-		}
-		currentPath = ""
-		isBare = false
-	}
-
-	for rawLine := range bytes.SplitSeq(out, []byte("\n")) {
-		line := strings.TrimRight(string(rawLine), "\r")
-		if line == "" {
-			flush()
+	for _, wt := range worktrees {
+		if wt.Path == "" || wt.Bare || wt.Prunable {
 			continue
 		}
-		if wt, ok := strings.CutPrefix(line, "worktree "); ok {
-			currentPath = wt
-		} else if line == "bare" {
-			isBare = true
+		if _, statErr := os.Stat(wt.Path); statErr != nil {
+			continue
+		}
+		if canon, canonErr := CanonicalizeFSPath(wt.Path); canonErr == nil {
+			paths = append(paths, canon)
 		}
 	}
-	flush()
 	return paths, nil
 }
 
