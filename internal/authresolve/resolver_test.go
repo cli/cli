@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"io/fs"
 	"testing"
+	"time"
 
 	"github.com/cli/cli/v2/internal/config"
 	"github.com/cli/cli/v2/internal/gh"
+	ghmock "github.com/cli/cli/v2/internal/gh/mock"
 	"github.com/cli/cli/v2/internal/keyring"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -814,5 +816,89 @@ func TestResolverAPIHostPreservesSubdomainStorageKeyOnActivePath(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "garage.github.com", res.Host)
 		assert.Equal(t, "TOK_GARAGE_LEGACY", res.Credential.Token)
+	})
+
+	t.Run("DisableAPIHost skips api_host reverse mapping and honors GH_ENTERPRISE_TOKEN directly", func(t *testing.T) {
+		cfg, _ := config.NewIsolatedTestConfig(t, "")
+		refreshCalls := 0
+		cfg.Authentication().(*config.AuthConfig).SetTokenRefresher(&ghmock.TokenRefresherMock{
+			RefreshFunc: func(_, _ string) (gh.RefreshableCredential, error) {
+				refreshCalls++
+				return gh.RefreshableCredential{}, gh.ErrRefreshTokenInvalid
+			},
+		})
+		tokenExp := time.Now().Add(-time.Hour)
+		refreshExp := time.Now().Add(time.Hour)
+		_, err := cfg.Authentication().LoginRefreshable("github.com", "alice", gh.Credential{
+			Token:                 "ALICE_OLD",
+			ExpiresAt:             &tokenExp,
+			RefreshToken:          "ALICE_RT",
+			RefreshTokenExpiresAt: &refreshExp,
+		}, "", false)
+		require.NoError(t, err)
+		cfg.Set("github.com", "api_host", "gateway.internal")
+
+		r := New(func() (gh.Config, error) { return cfg, nil })
+		r.SetSelection(Selection{Account: "ghost", Source: SourceEnvAccount})
+
+		// Without GH_ENTERPRISE_TOKEN, gateway.internal stays unknown and never
+		// touches github.com's token or triggers refresh/warnings.
+		res, err := r.Resolve(context.Background(), Target{Host: "gateway.internal", DisableAPIHost: true})
+		require.NoError(t, err)
+		assert.Equal(t, "gateway.internal", res.Host)
+		assert.Empty(t, res.Credential.Token)
+		assert.Equal(t, 0, refreshCalls)
+		assert.Empty(t, r.Warnings())
+
+		// With GH_ENTERPRISE_TOKEN set, gateway.internal receives it directly.
+		t.Setenv("GH_ENTERPRISE_TOKEN", "GHE_ENV_TOK")
+		res, err = r.Resolve(context.Background(), Target{Host: "gateway.internal", DisableAPIHost: true})
+		require.NoError(t, err)
+		assert.Equal(t, "gateway.internal", res.Host)
+		assert.Equal(t, SourceEnvToken, res.Source)
+		assert.Equal(t, "GHE_ENV_TOK", res.Credential.Token)
+		assert.Equal(t, 0, refreshCalls)
+	})
+
+	t.Run("DisableAPIHost preserves exact subdomain host credentials instead of collapsing to github.com", func(t *testing.T) {
+		cfg, _ := config.NewIsolatedTestConfig(t, "")
+		_, err := cfg.Authentication().Login("github.com", "gh-user", "TOK_GITHUB", "", false)
+		require.NoError(t, err)
+		_, err = cfg.Authentication().Login("garage.github.com", "garage-alice", "TOK_GARAGE_ALICE", "", false)
+		require.NoError(t, err)
+		_, err = cfg.Authentication().Login("garage.github.com", "garage-bob", "TOK_GARAGE_BOB", "", false)
+		require.NoError(t, err)
+		require.NoError(t, cfg.Authentication().SwitchUser("garage.github.com", "garage-alice"))
+
+		r := New(func() (gh.Config, error) { return cfg, nil })
+
+		// Active account lookup on garage.github.com resolves garage-alice, not gh-user.
+		res, err := r.Resolve(context.Background(), Target{Host: "garage.github.com", DisableAPIHost: true})
+		require.NoError(t, err)
+		assert.Equal(t, "garage.github.com", res.Host)
+		assert.Equal(t, "garage-alice", res.Account)
+		assert.Equal(t, "TOK_GARAGE_ALICE", res.Credential.Token)
+
+		// Explicit selection on garage.github.com resolves garage-bob under garage.github.com.
+		r.SetSelection(Selection{Account: "garage-bob", Source: SourceEnvAccount})
+		res, err = r.Resolve(context.Background(), Target{Host: "garage.github.com", DisableAPIHost: true})
+		require.NoError(t, err)
+		assert.Equal(t, "garage.github.com", res.Host)
+		assert.Equal(t, "garage-bob", res.Account)
+		assert.Equal(t, "TOK_GARAGE_BOB", res.Credential.Token)
+	})
+
+	t.Run("DisableAPIHost ignores ambient GH_HOST when checking stored subdomain config", func(t *testing.T) {
+		cfg, _ := config.NewIsolatedTestConfig(t, "")
+		_, err := cfg.Authentication().Login("github.com", "alice", "TOK_GITHUB", "", false)
+		require.NoError(t, err)
+		t.Setenv("GH_HOST", "gist.github.com")
+
+		r := New(func() (gh.Config, error) { return cfg, nil })
+		res, err := r.Resolve(context.Background(), Target{Host: "gist.github.com", DisableAPIHost: true})
+		require.NoError(t, err)
+		assert.Equal(t, "github.com", res.Host)
+		assert.Equal(t, "alice", res.Account)
+		assert.Equal(t, "TOK_GITHUB", res.Credential.Token)
 	})
 }

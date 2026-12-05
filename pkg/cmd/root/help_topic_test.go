@@ -53,8 +53,9 @@ func TestCmdHelpTopic(t *testing.T) {
 			flags:          []string{},
 			errorAssertion: require.NoError,
 			expectedAnnotations: map[string]string{
-				"markdown:generate": "true",
-				"markdown:basename": "gh_help_test-topic",
+				"disableAccountOverride": "true",
+				"markdown:generate":      "true",
+				"markdown:basename":      "gh_help_test-topic",
 			},
 		},
 	}

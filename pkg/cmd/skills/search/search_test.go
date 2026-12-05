@@ -3,9 +3,12 @@ package search
 import (
 	"io"
 	"net/http"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 
+	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/cli/cli/v2/internal/config"
 	"github.com/cli/cli/v2/internal/gh"
 	"github.com/cli/cli/v2/internal/prompter"
@@ -616,6 +619,58 @@ func TestQualifiedName(t *testing.T) {
 			assert.Equal(t, tt.want, tt.skill.qualifiedName())
 		})
 	}
+}
+
+func TestSearchInteractiveInstallPropagatesAccountEnv(t *testing.T) {
+	t.Setenv("GH_ACCOUNT", "ambient-alice")
+
+	ios, _, _, _ := iostreams.Test()
+	ios.SetStdoutTTY(true)
+	ios.SetStdinTTY(true)
+
+	cfg := config.NewMockConfig()
+	cfgFunc := func() (gh.Config, error) { return cfg, nil }
+	resolver := authresolve.New(cfgFunc)
+	resolver.SetSelection(authresolve.Selection{Account: "bob", Source: authresolve.SourceFlag})
+	f := &cmdutil.Factory{
+		IOStreams:       ios,
+		Config:          cfgFunc,
+		AccountResolver: resolver,
+		ExecutablePath:  "/path/to/gh",
+	}
+
+	var capturedCmd *exec.Cmd
+	pm := &prompter.PrompterMock{
+		MultiSelectFunc: func(string, []string, []string) ([]int, error) {
+			return []int{0}, nil
+		},
+		SelectFunc: func(string, string, []string) (int, error) {
+			return 0, nil
+		},
+	}
+
+	opts := &SearchOptions{
+		IO:             ios,
+		Telemetry:      &telemetry.EventRecorderSpy{},
+		Prompter:       pm,
+		ExecutablePath: f.ExecutablePath,
+		AccountEnv:     func() []string { return cmdutil.AccountEnv(f) },
+		execCommand: func(name string, arg ...string) *exec.Cmd {
+			// Return a harmless command that exits 0 while capturing its configured Env.
+			cmd := exec.Command(os.Args[0], "-test.run=^$")
+			capturedCmd = cmd
+			return cmd
+		},
+	}
+
+	err := promptInstall(opts, []skillResult{
+		{Repo: "octo/skills", Owner: "octo", RepoName: "skills", SkillName: "demo"},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, capturedCmd)
+	assert.Contains(t, capturedCmd.Env, "GH_ACCOUNT=bob")
+	assert.NotContains(t, capturedCmd.Env, "GH_ACCOUNT=ambient-alice")
+	assert.Equal(t, "ambient-alice", os.Getenv("GH_ACCOUNT"))
 }
 
 func TestDeduplicateByName_Namespaced(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 )
 
 type gitClient interface {
+	AuthenticatedCommandOutput(args []string) ([]byte, error)
 	CheckoutBranch(branch string) error
 	Clone(cloneURL string, args []string) (string, error)
 	CommandOutput(args []string) ([]byte, error)
@@ -19,6 +20,20 @@ type gitClient interface {
 
 type gitExecuter struct {
 	client *git.Client
+}
+
+func (g *gitExecuter) AuthenticatedCommandOutput(args []string) ([]byte, error) {
+	pattern := git.AllMatchingCredentialsPattern
+	if remoteURL, err := g.client.Config(context.Background(), "remote.origin.url"); err == nil && remoteURL != "" {
+		if scoped, err := git.CredentialPatternFromGitURL(remoteURL); err == nil {
+			pattern = scoped
+		}
+	}
+	cmd, err := g.client.AuthenticatedCommand(context.Background(), pattern, args...)
+	if err != nil {
+		return nil, err
+	}
+	return cmd.Output()
 }
 
 func (g *gitExecuter) CheckoutBranch(branch string) error {
