@@ -940,24 +940,94 @@ func (s *Store) NestedAttributionWarnings(target Identity, targetBindings []Bind
 		return "directory"
 	}
 
+	ordered := sortBindings(isWindowsPlatform, snap.Bindings)
+
+	// Resolve the exact winning managed identity for user.name and user.email
+	// at (kind, scopePath) using Git's renderer precedence order (shallowest
+	// directory -> deepest directory -> repository).
+	winningManagedAttribution := func(scopePath string, kind ScopeKind) (nameOwner *Binding, nameID Identity, emailOwner *Binding, emailID Identity) {
+		for i := range ordered {
+			b := ordered[i]
+			covers := false
+			switch b.Kind {
+			case ScopeDirectory:
+				covers = pathIsWithin(isWindowsPlatform, scopePath, b.Path)
+			case ScopeRepository:
+				covers = kind == ScopeRepository && pathsEqual(isWindowsPlatform, scopePath, b.Path)
+			}
+			if !covers {
+				continue
+			}
+			id, ok := snap.Identities[b.Identity]
+			if !ok {
+				continue
+			}
+			if id.GitName != "" {
+				bCopy := b
+				nameOwner = &bCopy
+				nameID = id
+			}
+			if id.GitEmail != "" {
+				bCopy := b
+				emailOwner = &bCopy
+				emailID = id
+			}
+		}
+		return nameOwner, nameID, emailOwner, emailID
+	}
+
+	isTargetBinding := func(owner *Binding, tb Binding, tbPath string) bool {
+		return owner != nil &&
+			owner.Identity == target.Name &&
+			owner.Kind == tb.Kind &&
+			owner.Host == tb.Host &&
+			pathsEqual(isWindowsPlatform, owner.Path, tbPath)
+	}
+
 	for _, tb := range targetBindings {
 		tbPath := tb.Path
 		if canon, cErr := CanonicalizeFSPath(tbPath); cErr == nil {
 			tbPath = canon
 		}
 
-		// Track deepest ancestor directory binding setting each field.
-		var (
-			deepestAncName       *Binding
-			deepestAncNameID     Identity
-			deepestAncNameDepth  = -1
-			deepestAncEmail      *Binding
-			deepestAncEmailID    Identity
-			deepestAncEmailDepth = -1
-		)
+		// 1. Check whether tb itself inherits user.name or user.email from
+		// another managed binding (cross-host same scope or ancestor directory).
+		tbNameOwner, tbNameID, tbEmailOwner, tbEmailID := winningManagedAttribution(tbPath, tb.Kind)
+		if target.GitName == "" && tbNameOwner != nil && tbNameOwner.Identity != target.Name {
+			if tbNameOwner.Kind == tb.Kind && pathsEqual(isWindowsPlatform, tbNameOwner.Path, tbPath) {
+				addWarn(fmt.Sprintf(
+					"Nested Git attribution: this %s (%s) will inherit user.name %q from %s binding to identity %q; set `--git-name` on %q to override it.",
+					scopeLabel(tb.Kind), tbPath, tbNameID.GitName, tbNameOwner.Host, tbNameID.Name, target.Name,
+				))
+			} else {
+				addWarn(fmt.Sprintf(
+					"Nested Git attribution: this %s (%s) will inherit user.name %q from ancestor directory binding %s (identity %q); set `--git-name` on %q to override it.",
+					scopeLabel(tb.Kind), tbPath, tbNameID.GitName, tbNameOwner.Path, tbNameID.Name, target.Name,
+				))
+			}
+		}
+		if target.GitEmail == "" && tbEmailOwner != nil && tbEmailOwner.Identity != target.Name {
+			if tbEmailOwner.Kind == tb.Kind && pathsEqual(isWindowsPlatform, tbEmailOwner.Path, tbPath) {
+				addWarn(fmt.Sprintf(
+					"Nested Git attribution: this %s (%s) will inherit user.email %q from %s binding to identity %q; set `--git-email` on %q to override it.",
+					scopeLabel(tb.Kind), tbPath, tbEmailID.GitEmail, tbEmailOwner.Host, tbEmailID.Name, target.Name,
+				))
+			} else {
+				addWarn(fmt.Sprintf(
+					"Nested Git attribution: this %s (%s) will inherit user.email %q from ancestor directory binding %s (identity %q); set `--git-email` on %q to override it.",
+					scopeLabel(tb.Kind), tbPath, tbEmailID.GitEmail, tbEmailOwner.Path, tbEmailID.Name, target.Name,
+				))
+			}
+		}
 
-		for i := range snap.Bindings {
-			other := snap.Bindings[i]
+		if target.GitName == "" && target.GitEmail == "" {
+			continue
+		}
+
+		// 2. Check cross-host same-scope and strict descendant bindings where
+		// target's GitName or GitEmail actually wins in Git precedence order.
+		for i := range ordered {
+			other := ordered[i]
 			if other.Identity == target.Name && other.Kind == tb.Kind && other.Host == tb.Host && pathsEqual(isWindowsPlatform, other.Path, tbPath) {
 				continue
 			}
@@ -966,81 +1036,39 @@ func (s *Store) NestedAttributionWarnings(target Identity, targetBindings []Bind
 				continue
 			}
 
-			// 1. Cross-host binding on the exact same scope.
-			if other.Kind == tb.Kind && other.Host != tb.Host && pathsEqual(isWindowsPlatform, other.Path, tbPath) {
-				if otherID.GitName != "" && target.GitName == "" {
-					addWarn(fmt.Sprintf(
-						"Nested Git attribution: this %s (%s) will inherit user.name %q from %s binding to identity %q; set `--git-name` on %q to override it.",
-						scopeLabel(tb.Kind), tbPath, otherID.GitName, other.Host, otherID.Name, target.Name,
-					))
-				}
-				if target.GitName != "" && otherID.GitName == "" {
+			sameScopeOtherHost := other.Kind == tb.Kind && other.Host != tb.Host && pathsEqual(isWindowsPlatform, other.Path, tbPath)
+			strictDescendant := tb.Kind == ScopeDirectory && pathIsWithin(isWindowsPlatform, other.Path, tbPath) && !pathsEqual(isWindowsPlatform, other.Path, tbPath)
+			if !sameScopeOtherHost && !strictDescendant {
+				continue
+			}
+
+			winNameOwner, _, winEmailOwner, _ := winningManagedAttribution(other.Path, other.Kind)
+			if target.GitName != "" && otherID.GitName == "" && isTargetBinding(winNameOwner, tb, tbPath) {
+				if sameScopeOtherHost {
 					addWarn(fmt.Sprintf(
 						"Nested Git attribution: %s binding on %s (%s, identity %q) does not set user.name and will inherit %q from %q.",
 						other.Host, scopeLabel(other.Kind), other.Path, otherID.Name, target.GitName, target.Name,
 					))
-				}
-				if otherID.GitEmail != "" && target.GitEmail == "" {
-					addWarn(fmt.Sprintf(
-						"Nested Git attribution: this %s (%s) will inherit user.email %q from %s binding to identity %q; set `--git-email` on %q to override it.",
-						scopeLabel(tb.Kind), tbPath, otherID.GitEmail, other.Host, otherID.Name, target.Name,
-					))
-				}
-				if target.GitEmail != "" && otherID.GitEmail == "" {
-					addWarn(fmt.Sprintf(
-						"Nested Git attribution: %s binding on %s (%s, identity %q) does not set user.email and will inherit %q from %q.",
-						other.Host, scopeLabel(other.Kind), other.Path, otherID.Name, target.GitEmail, target.Name,
-					))
-				}
-				continue
-			}
-
-			// 2. Strict ancestor directory binding covering tb.
-			if other.Kind == ScopeDirectory && pathIsWithin(isWindowsPlatform, tbPath, other.Path) && !pathsEqual(isWindowsPlatform, tbPath, other.Path) {
-				d := pathDepth(isWindowsPlatform, other.Path)
-				if otherID.GitName != "" && d > deepestAncNameDepth {
-					bCopy := other
-					deepestAncName = &bCopy
-					deepestAncNameID = otherID
-					deepestAncNameDepth = d
-				}
-				if otherID.GitEmail != "" && d > deepestAncEmailDepth {
-					bCopy := other
-					deepestAncEmail = &bCopy
-					deepestAncEmailID = otherID
-					deepestAncEmailDepth = d
-				}
-				continue
-			}
-
-			// 3. Strict descendant binding under directory binding tb.
-			if tb.Kind == ScopeDirectory && pathIsWithin(isWindowsPlatform, other.Path, tbPath) && !pathsEqual(isWindowsPlatform, other.Path, tbPath) {
-				if target.GitName != "" && otherID.GitName == "" {
+				} else {
 					addWarn(fmt.Sprintf(
 						"Nested Git attribution: descendant %s (%s, identity %q) does not set user.name and will inherit %q from %q; set `--git-name` on %q to override it.",
 						scopeLabel(other.Kind), other.Path, otherID.Name, target.GitName, target.Name, otherID.Name,
 					))
 				}
-				if target.GitEmail != "" && otherID.GitEmail == "" {
+			}
+			if target.GitEmail != "" && otherID.GitEmail == "" && isTargetBinding(winEmailOwner, tb, tbPath) {
+				if sameScopeOtherHost {
+					addWarn(fmt.Sprintf(
+						"Nested Git attribution: %s binding on %s (%s, identity %q) does not set user.email and will inherit %q from %q.",
+						other.Host, scopeLabel(other.Kind), other.Path, otherID.Name, target.GitEmail, target.Name,
+					))
+				} else {
 					addWarn(fmt.Sprintf(
 						"Nested Git attribution: descendant %s (%s, identity %q) does not set user.email and will inherit %q from %q; set `--git-email` on %q to override it.",
 						scopeLabel(other.Kind), other.Path, otherID.Name, target.GitEmail, target.Name, otherID.Name,
 					))
 				}
 			}
-		}
-
-		if deepestAncName != nil && target.GitName == "" {
-			addWarn(fmt.Sprintf(
-				"Nested Git attribution: this %s (%s) will inherit user.name %q from ancestor directory binding %s (identity %q); set `--git-name` on %q to override it.",
-				scopeLabel(tb.Kind), tbPath, deepestAncNameID.GitName, deepestAncName.Path, deepestAncNameID.Name, target.Name,
-			))
-		}
-		if deepestAncEmail != nil && target.GitEmail == "" {
-			addWarn(fmt.Sprintf(
-				"Nested Git attribution: this %s (%s) will inherit user.email %q from ancestor directory binding %s (identity %q); set `--git-email` on %q to override it.",
-				scopeLabel(tb.Kind), tbPath, deepestAncEmailID.GitEmail, deepestAncEmail.Path, deepestAncEmailID.Name, target.Name,
-			))
 		}
 	}
 
@@ -1739,8 +1767,7 @@ func isWindowsSystem32Path(p string, lookupEnv func(string) (string, bool)) bool
 		}
 	}
 	lower := strings.ToLower(norm)
-	if idx := strings.Index(lower, "/windows/system32"); idx >= 0 {
-		rest := lower[idx+len("/windows/system32"):]
+	if _, rest, ok := strings.Cut(lower, "/windows/system32"); ok {
 		if rest == "" || strings.HasPrefix(rest, "/") {
 			return true
 		}
