@@ -517,6 +517,19 @@ func (c *AuthConfig) APIHostForHost(host string) (string, bool) {
 //
 // A misconfiguration where several hosts share one api_host resolves to the
 // first match in lexical Hosts order.
+// PersistedHosts returns hostnames persisted directly under hosts: in hosts.yml
+// without adding ambient environment hosts such as GH_HOST.
+func (c *AuthConfig) PersistedHosts() []string {
+	if c.cfg == nil {
+		return nil
+	}
+	hosts, err := c.cfg.Keys([]string{hostsKey})
+	if err != nil {
+		return nil
+	}
+	return hosts
+}
+
 func (c *AuthConfig) HostForAPIHost(apiHost string) (string, bool) {
 	if apiHost == "" || c.cfg == nil {
 		return "", false

@@ -47,6 +47,11 @@ type Selection struct {
 // breaking existing callers.
 type Target struct {
 	Host string
+
+	// DisableAPIHost disables reverse-mapping Host through configured api_host
+	// entries. Git HTTPS credential helpers set this so api_host gateways do
+	// not receive or affect another GitHub host's Git credentials.
+	DisableAPIHost bool
 }
 
 // ScopeMatch represents a persistent identity binding that applies to a host
@@ -84,6 +89,12 @@ type AuthProvider interface {
 // without go-gh normalizing subdomain hostnames back to github.com.
 type exactHostTokenProvider interface {
 	HostOAuthToken(hostname string) (string, bool)
+}
+
+// persistedHostsProvider is optionally implemented by storage-backed providers
+// to list hosts persisted directly in hosts.yml without ambient GH_HOST.
+type persistedHostsProvider interface {
+	PersistedHosts() []string
 }
 
 // Resolution describes the winning account, credential, and provenance for a host.
@@ -277,7 +288,7 @@ func (r *Resolver) resolve(ctx context.Context, target Target, refresh bool) (Re
 	scopeProvider := r.scopeProvider
 	r.mu.RUnlock()
 
-	canonicalHost, mappedViaAPIHost, prematchedScope, err := resolveCanonicalHost(ctx, auth, target.Host, sel, scopeProvider)
+	canonicalHost, mappedViaAPIHost, prematchedScope, err := resolveCanonicalHost(ctx, auth, target.Host, target.DisableAPIHost, sel, scopeProvider)
 	if err != nil {
 		return Resolution{}, err
 	}
@@ -456,11 +467,21 @@ func (r *Resolver) resolve(ctx context.Context, target Target, refresh bool) (Re
 // that owns it. It checks HostForAPIHost first (an in-memory config lookup) so
 // ordinary requests never pay an extra keyring read when no api_host mapping
 // applies.
-func resolveCanonicalHost(ctx context.Context, auth AuthProvider, host string, sel Selection, scopeProvider ScopeProvider) (canonical string, mappedViaAPIHost bool, prematchedScope *ScopeMatch, err error) {
+func resolveCanonicalHost(ctx context.Context, auth AuthProvider, host string, disableAPIHost bool, sel Selection, scopeProvider ScopeProvider) (canonical string, useExactStorageKey bool, prematchedScope *ScopeMatch, err error) {
 	if host == "" {
 		return "", false, nil, nil
 	}
 	normalized := ghauth.NormalizeHostname(host)
+	if disableAPIHost {
+		// Preserve exact subdomain host storage keys (for example
+		// "garage.github.com") when credentials or accounts are configured
+		// directly under that host rather than collapsing to "github.com".
+		lower := strings.ToLower(host)
+		if lower != normalized && hasExactStoredHostConfig(auth, lower) {
+			return lower, true, nil, nil
+		}
+		return normalized, false, nil, nil
+	}
 
 	mapped, ok := auth.HostForAPIHost(normalized)
 	if !ok {
@@ -501,6 +522,36 @@ func resolveCanonicalHost(ctx context.Context, auth AuthProvider, host string, s
 	// Preserve the exact storage key returned by HostForAPIHost (for example
 	// "garage.github.com") without re-normalizing it.
 	return mapped, true, nil, nil
+}
+
+func hasExactStoredHostConfig(auth AuthProvider, exactHost string) bool {
+	if exactHost == "" {
+		return false
+	}
+	if len(auth.UsersForHost(exactHost)) > 0 {
+		return true
+	}
+	// Check persisted hosts.yml keys rather than auth.Hosts(), which includes
+	// ambient GH_HOST even when GH_HOST has no saved credentials.
+	if persisted, ok := auth.(persistedHostsProvider); ok {
+		if slices.ContainsFunc(persisted.PersistedHosts(), func(h string) bool {
+			return strings.EqualFold(h, exactHost)
+		}) {
+			return true
+		}
+	}
+	if activeUser, err := auth.ActiveUser(exactHost); err == nil && activeUser != "" {
+		return true
+	}
+	if exactProvider, ok := auth.(exactHostTokenProvider); ok {
+		if tok, found := exactProvider.HostOAuthToken(exactHost); found && tok != "" {
+			return true
+		}
+	}
+	if tok, err := auth.TokenFromKeyring(exactHost); err == nil && tok != "" {
+		return true
+	}
+	return false
 }
 
 func hasActiveStoredCredential(auth AuthProvider, host string) bool {
