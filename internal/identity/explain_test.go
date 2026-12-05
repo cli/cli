@@ -729,3 +729,266 @@ func TestExplainBlockingConflictsPluralizationAndActiveUserExpiry(t *testing.T) 
 		assert.Contains(t, msg, "the token for gist.github.com account gist-user has expired")
 	})
 }
+
+func TestExplainGitAttributionProvenance(t *testing.T) {
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not found in PATH")
+	}
+
+	ctx := t.Context()
+	for _, k := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_ACCOUNT"} {
+		t.Setenv(k, "")
+	}
+	store, root, globalGitCfg := newIsolatedTestStore(t)
+	require.NoError(t, os.WriteFile(globalGitCfg, []byte("[user]\n\tname = Global User\n\temail = global@example.com\n"), 0o600))
+
+	gc := &git.Client{GitPath: gitPath, GhPath: "/usr/local/bin/gh"}
+	cfg, _ := config.NewIsolatedTestConfig(t, "")
+	_, err = cfg.Authentication().Login("github.com", "alice", "gho_alice", "https", false)
+	require.NoError(t, err)
+	_, err = cfg.Authentication().Login("github.com", "bob", "gho_bob", "https", false)
+	require.NoError(t, err)
+	require.NoError(t, cfg.Authentication().SwitchUser("github.com", "alice"))
+
+	unboundRepo := filepath.Join(root, "unbound")
+	boundRepo := filepath.Join(root, "bound")
+	emailOnlyRepo := filepath.Join(root, "email-only")
+	for _, d := range []string{unboundRepo, boundRepo, emailOnlyRepo} {
+		require.NoError(t, os.MkdirAll(d, 0o755))
+		runGit(t, gitPath, d, "init", "-q")
+		runGit(t, gitPath, d, "remote", "add", "origin", "https://github.com/octo/app.git")
+	}
+
+	_, err = store.CreateIdentity(ctx, Identity{
+		Name:     "work",
+		Host:     "github.com",
+		Account:  "bob",
+		GitName:  "Ada Lovelace",
+		GitEmail: "ada@corp.example",
+	})
+	require.NoError(t, err)
+	_, err = store.CreateIdentity(ctx, Identity{
+		Name:     "email-only",
+		Host:     "github.com",
+		Account:  "bob",
+		GitEmail: "team@corp.example",
+	})
+	require.NoError(t, err)
+
+	boundScope, err := ResolveRepoScope(ctx, gc, boundRepo)
+	require.NoError(t, err)
+	require.NoError(t, store.SetBinding(ctx, Binding{
+		Identity: "work",
+		Host:     "github.com",
+		Kind:     ScopeRepository,
+		Path:     boundScope.CommonDir,
+	}))
+
+	emailScope, err := ResolveRepoScope(ctx, gc, emailOnlyRepo)
+	require.NoError(t, err)
+	require.NoError(t, store.SetBinding(ctx, Binding{
+		Identity: "email-only",
+		Host:     "github.com",
+		Kind:     ScopeRepository,
+		Path:     emailScope.CommonDir,
+	}))
+
+	makeOpts := func(dir string, env map[string]string) ExplainOptions {
+		return ExplainOptions{
+			Store:      store,
+			AuthConfig: cfg.Authentication(),
+			GitClient:  gc,
+			Cwd:        func() (string, error) { return dir, nil },
+			EnvLookup: func(k string) (string, bool) {
+				v, ok := env[k]
+				return v, ok
+			},
+			RepoRemoteHosts: func(ctx context.Context, client *git.Client, d string) ([]string, error) {
+				return RepoRemoteHosts(ctx, client, d, mapSSHTranslator{})
+			},
+			DetectSSHRemotes: func(ctx context.Context, client *git.Client, d, h string) ([]SSHRemote, error) {
+				return DetectSSHRemotes(ctx, client, d, h, mapSSHTranslator{})
+			},
+		}
+	}
+
+	t.Run("unbound repo omits user.name and user.email provenance", func(t *testing.T) {
+		report, err := Explain(ctx, makeOpts(unboundRepo, nil))
+		require.NoError(t, err)
+		assert.Nil(t, report.Git.UserName)
+		assert.Nil(t, report.Git.UserEmail)
+		assert.Empty(t, report.Warnings)
+
+		rawJSON, err := json.Marshal(report.Git)
+		require.NoError(t, err)
+		assert.NotContains(t, string(rawJSON), `"userName"`)
+		assert.NotContains(t, string(rawJSON), `"userEmail"`)
+	})
+
+	t.Run("bound identity with attribution reports managed user.name and user.email", func(t *testing.T) {
+		report, err := Explain(ctx, makeOpts(boundRepo, nil))
+		require.NoError(t, err)
+		require.NotNil(t, report.Git.UserName)
+		require.NotNil(t, report.Git.UserEmail)
+		assert.Equal(t, "Ada Lovelace", report.Git.UserName.Value)
+		assert.Equal(t, "global", report.Git.UserName.Scope)
+		assert.True(t, report.Git.UserName.IsGH)
+		assert.Equal(t, "ada@corp.example", report.Git.UserEmail.Value)
+		assert.Equal(t, "global", report.Git.UserEmail.Scope)
+		assert.True(t, report.Git.UserEmail.IsGH)
+		assert.Empty(t, report.Warnings)
+
+		rawJSON, err := json.Marshal(report.Git)
+		require.NoError(t, err)
+		assert.Contains(t, string(rawJSON), `"userName":{`)
+		assert.Contains(t, string(rawJSON), `"userEmail":{`)
+	})
+
+	t.Run("bound identity with email only populates only userEmail without warning", func(t *testing.T) {
+		report, err := Explain(ctx, makeOpts(emailOnlyRepo, nil))
+		require.NoError(t, err)
+		assert.Nil(t, report.Git.UserName)
+		require.NotNil(t, report.Git.UserEmail)
+		assert.Equal(t, "team@corp.example", report.Git.UserEmail.Value)
+		assert.True(t, report.Git.UserEmail.IsGH)
+		assert.Empty(t, report.Warnings)
+	})
+
+	t.Run("bound directory outside a Git repo avoids false global override warnings while still checking include", func(t *testing.T) {
+		boundDir := filepath.Join(root, "bound-dir")
+		require.NoError(t, os.MkdirAll(boundDir, 0o755))
+		require.NoError(t, store.SetBinding(ctx, Binding{
+			Identity: "work",
+			Host:     "github.com",
+			Kind:     ScopeDirectory,
+			Path:     boundDir,
+		}))
+
+		report, err := Explain(ctx, makeOpts(boundDir, nil))
+		require.NoError(t, err)
+		assert.Equal(t, string(ScopeDirectory), report.Scope.Kind)
+		assert.Nil(t, report.Git.UserName)
+		assert.Nil(t, report.Git.UserEmail)
+		assert.Empty(t, report.Warnings)
+
+		// Remove global include temporarily and confirm missing-include warning still fires outside a repo.
+		savedGlobal, err := os.ReadFile(globalGitCfg)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			require.NoError(t, os.WriteFile(globalGitCfg, savedGlobal, 0o600))
+		})
+		require.NoError(t, os.WriteFile(globalGitCfg, []byte("[user]\n\tname = Global User\n\temail = global@example.com\n"), 0o600))
+
+		reportNoInc, err := Explain(ctx, makeOpts(boundDir, nil))
+		require.NoError(t, err)
+		assert.False(t, reportNoInc.Git.AuthConfigIncluded)
+		assert.Contains(t, strings.Join(reportNoInc.Warnings, "\n"), "not included in global Git config")
+	})
+
+	t.Run("inherited attribution from another managed identity is reported and warned", func(t *testing.T) {
+		nestedDir := filepath.Join(root, "attributed-parent")
+		nestedRepo := filepath.Join(nestedDir, "plain-child")
+		require.NoError(t, os.MkdirAll(nestedRepo, 0o755))
+		runGit(t, gitPath, nestedRepo, "init", "-q")
+		runGit(t, gitPath, nestedRepo, "remote", "add", "origin", "https://github.com/octo/child.git")
+
+		_, err := store.CreateIdentity(ctx, Identity{
+			Name:    "plain-child",
+			Host:    "github.com",
+			Account: "alice",
+		})
+		require.NoError(t, err)
+		require.NoError(t, store.SetBinding(ctx, Binding{
+			Identity: "work",
+			Host:     "github.com",
+			Kind:     ScopeDirectory,
+			Path:     nestedDir,
+		}))
+		childScope, err := ResolveRepoScope(ctx, gc, nestedRepo)
+		require.NoError(t, err)
+		require.NoError(t, store.SetBinding(ctx, Binding{
+			Identity: "plain-child",
+			Host:     "github.com",
+			Kind:     ScopeRepository,
+			Path:     childScope.CommonDir,
+		}))
+
+		report, err := Explain(ctx, makeOpts(nestedRepo, nil))
+		require.NoError(t, err)
+		assert.Equal(t, "plain-child", report.Effective.Identity)
+		require.NotNil(t, report.Git.UserName)
+		require.NotNil(t, report.Git.UserEmail)
+		assert.Equal(t, "Ada Lovelace", report.Git.UserName.Value)
+		assert.True(t, report.Git.UserName.IsGH)
+		assert.Equal(t, "ada@corp.example", report.Git.UserEmail.Value)
+		assert.True(t, report.Git.UserEmail.IsGH)
+
+		joined := strings.Join(report.Warnings, "\n")
+		assert.Contains(t, joined, "Git user.name is inherited from managed identity config")
+		assert.Contains(t, joined, "Git user.email is inherited from managed identity config")
+		assert.Contains(t, joined, "work.gitconfig")
+	})
+
+	t.Run("local config, author/committer keys, explicit empty value, and env presence overrides warn without leaking values", func(t *testing.T) {
+		runGit(t, gitPath, boundRepo, "config", "--local", "user.name", "")
+		runGit(t, gitPath, boundRepo, "config", "--local", "author.name", "Author Override")
+		runGit(t, gitPath, boundRepo, "config", "--local", "committer.email", "committer@override.example")
+		t.Cleanup(func() {
+			runGit(t, gitPath, boundRepo, "config", "--local", "--unset", "user.name")
+			runGit(t, gitPath, boundRepo, "config", "--local", "--unset", "author.name")
+			runGit(t, gitPath, boundRepo, "config", "--local", "--unset", "committer.email")
+		})
+
+		report, err := Explain(ctx, makeOpts(boundRepo, map[string]string{
+			"GIT_AUTHOR_NAME":     "",
+			"GIT_AUTHOR_EMAIL":    "SECRET_ENV_VALUE@example.com",
+			"GIT_COMMITTER_EMAIL": "OTHER_SECRET@example.com",
+		}))
+		require.NoError(t, err)
+		require.NotNil(t, report.Git.UserName)
+		assert.Equal(t, "", report.Git.UserName.Value)
+		assert.Equal(t, "local", report.Git.UserName.Scope)
+		assert.False(t, report.Git.UserName.IsGH)
+
+		joined := strings.Join(report.Warnings, "\n")
+		assert.Contains(t, joined, `Git user.name is explicitly empty in [local]`)
+		assert.Contains(t, joined, `Git author.name from [local]`)
+		assert.Contains(t, joined, `Git committer.email from [local]`)
+		assert.Contains(t, joined, `GIT_AUTHOR_NAME is set in the environment and overrides identity "work" Git user.name attribution`)
+		assert.Contains(t, joined, `GIT_AUTHOR_EMAIL, GIT_COMMITTER_EMAIL are set in the environment and override identity "work" Git user.email attribution`)
+		assert.NotContains(t, joined, "SECRET_ENV_VALUE")
+		assert.NotContains(t, joined, "OTHER_SECRET")
+	})
+
+	t.Run("command scope override redacts value while reporting command origin and warning", func(t *testing.T) {
+		t.Setenv("GIT_CONFIG_PARAMETERS", "'user.email=SECRET_CMD_EMAIL@override.example'")
+		report, err := Explain(ctx, makeOpts(boundRepo, nil))
+		require.NoError(t, err)
+		require.NotNil(t, report.Git.UserEmail)
+		assert.Equal(t, "", report.Git.UserEmail.Value)
+		assert.Equal(t, "command", report.Git.UserEmail.Scope)
+		assert.False(t, report.Git.UserEmail.IsGH)
+		assert.Contains(t, strings.Join(report.Warnings, "\n"), `Git user.email from [command]`)
+
+		rawJSON, err := json.Marshal(report)
+		require.NoError(t, err)
+		assert.NotContains(t, string(rawJSON), "SECRET_CMD_EMAIL")
+	})
+
+	t.Run("worktree scope override reports worktree origin and warns", func(t *testing.T) {
+		runGit(t, gitPath, boundRepo, "commit", "--allow-empty", "-m", "init")
+		wtDir := filepath.Join(root, "bound-wt")
+		runGit(t, gitPath, boundRepo, "worktree", "add", "-b", "wt-branch", wtDir)
+		runGit(t, gitPath, boundRepo, "config", "extensions.worktreeConfig", "true")
+		runGit(t, gitPath, wtDir, "config", "--worktree", "user.email", "wt@override.example")
+
+		report, err := Explain(ctx, makeOpts(wtDir, nil))
+		require.NoError(t, err)
+		require.NotNil(t, report.Git.UserEmail)
+		assert.Equal(t, "wt@override.example", report.Git.UserEmail.Value)
+		assert.Equal(t, "worktree", report.Git.UserEmail.Scope)
+		assert.False(t, report.Git.UserEmail.IsGH)
+		assert.Contains(t, strings.Join(report.Warnings, "\n"), `Git user.email from [worktree]`)
+	})
+}

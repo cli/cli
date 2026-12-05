@@ -1451,6 +1451,37 @@ func TestUseRun(t *testing.T) {
 			},
 		},
 		{
+			name: "explain shows Git attribution provenance in human and JSON output when configured",
+			accounts: []testAcct{
+				{host: "github.com", user: "alice", active: true},
+				{host: "github.com", user: "bob"},
+			},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				runGitCmd(t, env.gitPath, env.repoDir, "remote", "add", "origin", "https://github.com/octo/app.git")
+				_, err := env.store.CreateIdentity(t.Context(), idstore.Identity{
+					Name:     "work",
+					Host:     "github.com",
+					Account:  "bob",
+					GitName:  "Ada Lovelace",
+					GitEmail: "ada@corp.example",
+				})
+				require.NoError(t, err)
+				repoScope, err := idstore.ResolveRepoScope(t.Context(), env.gc, env.repoDir)
+				require.NoError(t, err)
+				require.NoError(t, env.store.SetBinding(t.Context(), idstore.Binding{
+					Identity: "work",
+					Host:     "github.com",
+					Kind:     idstore.ScopeRepository,
+					Path:     repoScope.CommonDir,
+				}))
+				return []string{"--explain"}, env.repoDir
+			},
+			assertAfter: func(t *testing.T, _ *useTestEnv, stdout, _ string) {
+				assert.Contains(t, stdout, "Git name:  Ada Lovelace [global]")
+				assert.Contains(t, stdout, "Git email: ada@corp.example [global]")
+			},
+		},
+		{
 			name: "explain with --json emits structured JSON object",
 			accounts: []testAcct{
 				{host: "github.com", user: "alice", active: true},

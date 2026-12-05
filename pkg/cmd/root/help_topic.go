@@ -363,13 +363,18 @@ var HelpTopics = []helpTopic{
 
 			  - %[1]s--account <login>%[1]s / %[1]sGH_ACCOUNT=<login>%[1]s: select a logged-in account
 			    for a single invocation.
-			  - %[1]sgh auth identity create|list|view|delete%[1]s: manage reusable named identities
-			    mapping an identity name to a host and account login.
+			  - %[1]sgh auth identity create|edit|list|view|delete|reset%[1]s: manage reusable named
+			    identities mapping an identity name to a host and account login, with
+			    optional scoped Git commit attribution (%[1]s--git-name%[1]s and %[1]s--git-email%[1]s).
+			    Use %[1]sedit%[1]s to update or %[1]s--clear-git%[1]s to remove Git attribution in place
+			    (host and account stay immutable), and %[1]sreset%[1]s to remove all managed
+			    identities, bindings, credential configs, and global Git config includes
+			    without modifying saved accounts or repository files.
 			  - %[1]sgh auth use <identity-or-account>%[1]s: bind an existing identity, or pass a
 			    logged-in account login directly to create and bind an identity automatically.
 			    Use %[1]s--directory <path>%[1]s for a directory tree, %[1]s--view%[1]s to inspect active
 			    bindings, %[1]s--list%[1]s to list all bindings, %[1]s--explain%[1]s to trace precedence
-			    and live Git credential configuration, %[1]s--unset%[1]s to remove a binding, and
+			    and live Git configuration, %[1]s--unset%[1]s to remove a binding, and
 			    %[1]s--override-git-credential-helper%[1]s to acknowledge overriding non-%[1]sgh%[1]s
 			    Git credential helpers non-interactively.
 
@@ -381,6 +386,13 @@ var HelpTopics = []helpTopic{
 			  - Managed Git config files are stored under %[1]sGH_CONFIG_DIR%[1]s
 			    (%[1]sauth.gitconfig%[1]s, %[1]sidentities/<name>.gitconfig%[1]s, and
 			    %[1]scredentials/<host>.gitconfig%[1]s) and included from your global Git config.
+			  - Optional Git commit attribution (%[1]s--git-name%[1]s, %[1]s--git-email%[1]s) is opt-in per
+			    identity and applies only inside bound scopes. When unset, existing Git
+			    %[1]suser.name%[1]s and %[1]suser.email%[1]s settings are untouched. Because Git's
+			    %[1]s[includeIf]%[1]s cannot unset an ancestor binding's %[1]s[user]%[1]s fields, nested
+			    scopes inherit ancestor attribution unless the nested identity sets its
+			    own %[1]s--git-name%[1]s/%[1]s--git-email%[1]s; bindings on the same scope for different
+			    hosts cannot set conflicting Git attribution.
 			  - Existing non-%[1]sgh%[1]s Git credential helpers are neutralized inside bound scopes
 			    only after confirmation; unbound repositories are not modified.
 			  - Bound scopes fail closed when the bound account is logged out instead of
@@ -390,8 +402,13 @@ var HelpTopics = []helpTopic{
 			# Run one command with a specific logged-in account
 			$ gh --account work-user pr list
 
-			# Create a reusable named identity
-			$ gh auth identity create work --hostname github.com --account work-user
+			# Create a reusable named identity with optional Git commit attribution
+			$ gh auth identity create work --hostname github.com --account work-user \
+			  --git-name "Ada Lovelace" --git-email ada@corp.example
+
+			# Update or clear Git attribution on an existing identity
+			$ gh auth identity edit work --git-email ada.lovelace@corp.example
+			$ gh auth identity edit work --clear-git
 
 			# Bind the current repository (auto-creating an identity when given a login)
 			$ gh auth use work-user
@@ -399,11 +416,14 @@ var HelpTopics = []helpTopic{
 			# Bind a directory tree non-interactively when another helper is configured
 			$ gh auth use work --directory ~/work --override-git-credential-helper
 
-			# Inspect effective precedence and live Git credential configuration
+			# Inspect effective precedence and live Git configuration
 			$ gh auth use --explain
 
 			# Remove a repository binding
 			$ gh auth use --unset
+
+			# Remove all managed identities, bindings, and global Git config includes
+			$ gh auth identity reset
 		`),
 	},
 }
