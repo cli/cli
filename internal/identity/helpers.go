@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"net/url"
 	"path/filepath"
 	"slices"
@@ -15,7 +16,7 @@ import (
 
 // HelperEntry describes an active non-gh Git credential helper in system or
 // global scope that gh's scoped credential config will neutralize inside bound
-// scopes (while leaving unbound repositories untouched).
+// scopes.
 type HelperEntry struct {
 	Scope  string `json:"scope"`
 	Origin string `json:"origin"`
@@ -68,24 +69,16 @@ func InspectCredentialHelpers(ctx context.Context, store *Store, gitClient *git.
 	if err != nil {
 		return HelperReport{}, err
 	}
-	if gitClient == nil {
-		gitClient = &git.Client{}
-	}
 	if err := CheckGitVersion(ctx, gitClient); err != nil {
 		return HelperReport{}, err
 	}
 
-	dirs := opts.ScopeDirs
-	if len(dirs) == 0 {
-		dirs = []string{""}
-	}
-
 	seenDirs := map[string]bool{}
-	seenBlocking := map[string]bool{}
-	seenOverridable := map[string]bool{}
+	seenBlocking := map[HelperConflict]bool{}
+	seenOverridable := map[HelperEntry]bool{}
 	var report HelperReport
 
-	for _, dir := range dirs {
+	for _, dir := range opts.ScopeDirs {
 		keyDir := dir
 		if dir != "" {
 			if canon, canonErr := CanonicalizeFSPath(dir); canonErr == nil {
@@ -103,16 +96,14 @@ func InspectCredentialHelpers(ctx context.Context, store *Store, gitClient *git.
 		}
 		dirReport := classifyCredentialEntries(isWindowsPlatform, store, normHost, opts.Account, entries)
 		for _, b := range dirReport.Blocking {
-			k := b.Scope + "\x00" + b.Origin + "\x00" + b.Key + "\x00" + b.Value + "\x00" + b.Reason
-			if !seenBlocking[k] {
-				seenBlocking[k] = true
+			if !seenBlocking[b] {
+				seenBlocking[b] = true
 				report.Blocking = append(report.Blocking, b)
 			}
 		}
 		for _, o := range dirReport.Overridable {
-			k := o.Scope + "\x00" + o.Origin + "\x00" + o.Key + "\x00" + o.Value
-			if !seenOverridable[k] {
-				seenOverridable[k] = true
+			if !seenOverridable[o] {
+				seenOverridable[o] = true
 				report.Overridable = append(report.Overridable, o)
 			}
 		}
@@ -295,7 +286,7 @@ func isHighPrecedenceScope(scope string) bool {
 }
 
 func isAuthIncludeEntry(store *Store, e gitConfigListEntry) bool {
-	if store == nil || !strings.EqualFold(e.key, "include.path") {
+	if !strings.EqualFold(e.key, "include.path") {
 		return false
 	}
 	authCanon, err := CanonicalizeFSPath(store.AuthConfigPath())
@@ -312,22 +303,20 @@ func classifyCredentialEntries(isWindows bool, store *Store, targetHost, account
 		hosts = append(hosts, gistHost)
 	}
 
-	seenBlocking := map[string]bool{}
-	seenOverridable := map[string]bool{}
+	seenBlocking := map[HelperConflict]bool{}
+	seenOverridable := map[HelperEntry]bool{}
 	var combined HelperReport
 	for _, h := range hosts {
 		r := classifyCredentialEntriesForHost(isWindows, store, h, account, entries)
 		for _, b := range r.Blocking {
-			k := b.Scope + "\x00" + b.Origin + "\x00" + b.Key + "\x00" + b.Value + "\x00" + b.Reason
-			if !seenBlocking[k] {
-				seenBlocking[k] = true
+			if !seenBlocking[b] {
+				seenBlocking[b] = true
 				combined.Blocking = append(combined.Blocking, b)
 			}
 		}
 		for _, o := range r.Overridable {
-			k := o.Scope + "\x00" + o.Origin + "\x00" + o.Key + "\x00" + o.Value
-			if !seenOverridable[k] {
-				seenOverridable[k] = true
+			if !seenOverridable[o] {
+				seenOverridable[o] = true
 				combined.Overridable = append(combined.Overridable, o)
 			}
 		}
@@ -335,14 +324,25 @@ func classifyCredentialEntries(isWindows bool, store *Store, targetHost, account
 	return combined
 }
 
+func isHostWideHelperReset(e gitConfigListEntry, m credKeyMatch) bool {
+	return m.attr == "helper" && m.kind != credMatchPath && strings.TrimSpace(e.value) == ""
+}
+
+func usernameConflicts(rawValue, account string) bool {
+	val := strings.TrimSpace(rawValue)
+	return account == "" || !strings.EqualFold(val, account)
+}
+
 func classifyCredentialEntriesForHost(isWindows bool, store *Store, host, account string, entries []gitConfigListEntry) HelperReport {
 	var report HelperReport
 
 	sawManagedAuth := false
 
-	// Global/system helpers BEFORE auth.gitconfig (wildcard, host, or path-scoped)
-	// are neutralized inside bound scopes by credentials/<host>.gitconfig's `helper =`.
+	// Global/system helpers BEFORE auth.gitconfig are tracked separately by
+	// wildcard/host vs path-scoped URL context so a path-specific empty
+	// `helper =` reset never clears host-wide helpers for the rest of the host.
 	var preManagedGlobalHelpers []gitConfigListEntry
+	preManagedPathHelpers := map[string][]gitConfigListEntry{}
 
 	// Global/system helpers and usernames AFTER auth.gitconfig outrank gh's include.
 	var postManagedGlobalHelpers []gitConfigListEntry
@@ -360,7 +360,7 @@ func classifyCredentialEntriesForHost(isWindows bool, store *Store, host, accoun
 	pathUsernames := map[string]gitConfigListEntry{}
 
 	for _, e := range entries {
-		if store != nil && (store.IsManagedOrigin(e.origin) || isAuthIncludeEntry(store, e)) {
+		if store.IsManagedOrigin(e.origin) || isAuthIncludeEntry(store, e) {
 			sawManagedAuth = true
 			continue
 		}
@@ -370,7 +370,8 @@ func classifyCredentialEntriesForHost(isWindows bool, store *Store, host, accoun
 		}
 
 		if m.kind == credMatchPath {
-			if isHighPrecedenceScope(e.scope) || sawManagedAuth {
+			overridesAuthInclude := isHighPrecedenceScope(e.scope) || sawManagedAuth
+			if overridesAuthInclude {
 				if m.attr == "helper" {
 					if strings.TrimSpace(e.value) == "" {
 						pathHelpers[e.key] = nil
@@ -383,13 +384,13 @@ func classifyCredentialEntriesForHost(isWindows bool, store *Store, host, accoun
 					pathUsernames[e.key] = e
 				}
 			} else if m.attr == "helper" {
-				// Pre-include global/system path-scoped helpers are cleared by
-				// gh's trailing auth.gitconfig `helper =` inside bound scopes,
-				// so non-gh entries are classified as overridable.
+				// Pre-include global/system path-scoped helpers are tracked
+				// independently from host-wide helpers so a path-specific
+				// empty reset only clears that path context.
 				if strings.TrimSpace(e.value) == "" {
-					preManagedGlobalHelpers = nil
+					preManagedPathHelpers[e.key] = nil
 				} else {
-					preManagedGlobalHelpers = append(preManagedGlobalHelpers, e)
+					preManagedPathHelpers[e.key] = append(preManagedPathHelpers[e.key], e)
 				}
 			}
 			continue
@@ -429,6 +430,7 @@ func classifyCredentialEntriesForHost(isWindows bool, store *Store, host, accoun
 		if m.attr == "helper" {
 			if strings.TrimSpace(e.value) == "" {
 				preManagedGlobalHelpers = nil
+				clear(preManagedPathHelpers)
 			} else {
 				preManagedGlobalHelpers = append(preManagedGlobalHelpers, e)
 			}
@@ -436,22 +438,14 @@ func classifyCredentialEntriesForHost(isWindows bool, store *Store, host, accoun
 	}
 
 	// Post-include or high-precedence path-scoped helpers, resets, and usernames block bindings.
-	pathHelperKeys := make([]string, 0, len(pathHelpers)+len(pathHelperResets))
 	seenPathKey := map[string]bool{}
 	for k := range pathHelpers {
-		if !seenPathKey[k] {
-			seenPathKey[k] = true
-			pathHelperKeys = append(pathHelperKeys, k)
-		}
+		seenPathKey[k] = true
 	}
 	for k := range pathHelperResets {
-		if !seenPathKey[k] {
-			seenPathKey[k] = true
-			pathHelperKeys = append(pathHelperKeys, k)
-		}
+		seenPathKey[k] = true
 	}
-	slices.Sort(pathHelperKeys)
-	for _, k := range pathHelperKeys {
+	for _, k := range slices.Sorted(maps.Keys(seenPathKey)) {
 		if resetEntry, hasReset := pathHelperResets[k]; hasReset {
 			report.Blocking = append(report.Blocking, HelperConflict{
 				Scope:  resetEntry.scope,
@@ -463,6 +457,9 @@ func classifyCredentialEntriesForHost(isWindows bool, store *Store, host, accoun
 			continue
 		}
 		for _, e := range pathHelpers[k] {
+			if isGHHelperValue(isWindows, e.value) {
+				continue
+			}
 			report.Blocking = append(report.Blocking, HelperConflict{
 				Scope:  e.scope,
 				Origin: e.origin,
@@ -473,15 +470,9 @@ func classifyCredentialEntriesForHost(isWindows bool, store *Store, host, accoun
 		}
 	}
 
-	pathUsernameKeys := make([]string, 0, len(pathUsernames))
-	for k := range pathUsernames {
-		pathUsernameKeys = append(pathUsernameKeys, k)
-	}
-	slices.Sort(pathUsernameKeys)
-	for _, k := range pathUsernameKeys {
+	for _, k := range slices.Sorted(maps.Keys(pathUsernames)) {
 		e := pathUsernames[k]
-		val := strings.TrimSpace(e.value)
-		if val == "" || account == "" || !strings.EqualFold(val, account) {
+		if usernameConflicts(e.value, account) {
 			report.Blocking = append(report.Blocking, HelperConflict{
 				Scope:  e.scope,
 				Origin: e.origin,
@@ -496,11 +487,11 @@ func classifyCredentialEntriesForHost(isWindows bool, store *Store, host, accoun
 	if sawPostManagedGlobalHelper {
 		if len(postManagedGlobalHelpers) == 0 {
 			for _, e := range slices.Backward(entries) {
-				if store != nil && (store.IsManagedOrigin(e.origin) || isAuthIncludeEntry(store, e)) {
+				if store.IsManagedOrigin(e.origin) || isAuthIncludeEntry(store, e) {
 					break
 				}
 				m := matchCredentialKeyForHost(e.key, host)
-				if !isHighPrecedenceScope(e.scope) && m.attr == "helper" && m.kind != credMatchPath && strings.TrimSpace(e.value) == "" {
+				if !isHighPrecedenceScope(e.scope) && isHostWideHelperReset(e, m) {
 					report.Blocking = append(report.Blocking, HelperConflict{
 						Scope:  e.scope,
 						Origin: e.origin,
@@ -527,28 +518,25 @@ func classifyCredentialEntriesForHost(isWindows bool, store *Store, host, accoun
 	}
 
 	// Conflicting or empty global/system username AFTER auth.gitconfig blocks gh's bound account.
-	if lastPostManagedGlobalUsername != nil {
-		val := strings.TrimSpace(lastPostManagedGlobalUsername.value)
-		if val == "" || account == "" || !strings.EqualFold(val, account) {
-			report.Blocking = append(report.Blocking, HelperConflict{
-				Scope:  lastPostManagedGlobalUsername.scope,
-				Origin: lastPostManagedGlobalUsername.origin,
-				Key:    lastPostManagedGlobalUsername.key,
-				Value:  lastPostManagedGlobalUsername.value,
-				Reason: fmt.Sprintf("%s credential username after gh include overrides gh's bound account", lastPostManagedGlobalUsername.scope),
-			})
-		}
+	if lastPostManagedGlobalUsername != nil && usernameConflicts(lastPostManagedGlobalUsername.value, account) {
+		report.Blocking = append(report.Blocking, HelperConflict{
+			Scope:  lastPostManagedGlobalUsername.scope,
+			Origin: lastPostManagedGlobalUsername.origin,
+			Key:    lastPostManagedGlobalUsername.key,
+			Value:  lastPostManagedGlobalUsername.value,
+			Reason: fmt.Sprintf("%s credential username after gh include overrides gh's bound account", lastPostManagedGlobalUsername.scope),
+		})
 	}
 
 	// High-precedence (local/worktree/command) helpers outrank global includes.
 	if sawHighHelper {
 		if len(highHelperChain) == 0 {
 			for _, e := range slices.Backward(entries) {
-				if store != nil && store.IsManagedOrigin(e.origin) {
+				if store.IsManagedOrigin(e.origin) {
 					continue
 				}
 				m := matchCredentialKeyForHost(e.key, host)
-				if isHighPrecedenceScope(e.scope) && m.attr == "helper" && m.kind != credMatchPath && strings.TrimSpace(e.value) == "" {
+				if isHighPrecedenceScope(e.scope) && isHostWideHelperReset(e, m) {
 					report.Blocking = append(report.Blocking, HelperConflict{
 						Scope:  e.scope,
 						Origin: e.origin,
@@ -575,17 +563,14 @@ func classifyCredentialEntriesForHost(isWindows bool, store *Store, host, accoun
 	}
 
 	// Conflicting or empty high-precedence username overrides or clears bound identity username.
-	if lastHighUsername != nil {
-		val := strings.TrimSpace(lastHighUsername.value)
-		if val == "" || account == "" || !strings.EqualFold(val, account) {
-			report.Blocking = append(report.Blocking, HelperConflict{
-				Scope:  lastHighUsername.scope,
-				Origin: lastHighUsername.origin,
-				Key:    lastHighUsername.key,
-				Value:  lastHighUsername.value,
-				Reason: fmt.Sprintf("%s credential username overrides gh's bound account", lastHighUsername.scope),
-			})
-		}
+	if lastHighUsername != nil && usernameConflicts(lastHighUsername.value, account) {
+		report.Blocking = append(report.Blocking, HelperConflict{
+			Scope:  lastHighUsername.scope,
+			Origin: lastHighUsername.origin,
+			Key:    lastHighUsername.key,
+			Value:  lastHighUsername.value,
+			Reason: fmt.Sprintf("%s credential username overrides gh's bound account", lastHighUsername.scope),
+		})
 	}
 
 	// Remaining active non-gh helpers in system/global scope BEFORE auth.gitconfig are overridable.
@@ -599,6 +584,19 @@ func classifyCredentialEntriesForHost(isWindows bool, store *Store, host, accoun
 			Key:    e.key,
 			Value:  e.value,
 		})
+	}
+	for _, k := range slices.Sorted(maps.Keys(preManagedPathHelpers)) {
+		for _, e := range preManagedPathHelpers[k] {
+			if isGHHelperValue(isWindows, e.value) {
+				continue
+			}
+			report.Overridable = append(report.Overridable, HelperEntry{
+				Scope:  e.scope,
+				Origin: e.origin,
+				Key:    e.key,
+				Value:  e.value,
+			})
+		}
 	}
 
 	return report

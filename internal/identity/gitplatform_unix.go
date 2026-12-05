@@ -10,7 +10,7 @@ import (
 const isWindowsPlatform = false
 
 // CanonicalizeFSPath resolves symlinks physically (and exact on-disk casing on
-// macOS) without rejecting valid filesystem characters such as brackets.
+// macOS).
 func CanonicalizeFSPath(p string) (string, error) {
 	if p == "" {
 		return "", errors.New("path cannot be empty")

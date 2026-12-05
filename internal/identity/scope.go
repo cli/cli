@@ -3,7 +3,6 @@ package identity
 import (
 	"context"
 	"fmt"
-	"os"
 	"strings"
 	"sync"
 
@@ -29,12 +28,8 @@ type ScopeProvider struct {
 	repoErr  error
 }
 
-// NewScopeProvider creates a ScopeProvider backed by store and gitClient.
-// If cwdFunc is nil, os.Getwd is used.
+// NewScopeProvider creates a ScopeProvider backed by store, gitClient, and cwdFunc.
 func NewScopeProvider(store *Store, gitClient *git.Client, cwdFunc func() (string, error)) *ScopeProvider {
-	if cwdFunc == nil {
-		cwdFunc = os.Getwd
-	}
 	return &ScopeProvider{
 		store:     store,
 		gitClient: gitClient,
@@ -51,7 +46,7 @@ func NewScopeProvider(store *Store, gitClient *git.Client, cwdFunc func() (strin
 //   - Bare repositories and submodules are excluded.
 //   - Outside a Git repository: deepest directory binding matching cwd.
 func (p *ScopeProvider) ResolveScope(ctx context.Context, host string) (authresolve.ScopeMatch, bool, error) {
-	if p == nil || p.store == nil || host == "" {
+	if host == "" {
 		return authresolve.ScopeMatch{}, false, nil
 	}
 	normHost, err := NormalizeHost(host)
@@ -123,10 +118,7 @@ func (p *ScopeProvider) ResolveScope(ctx context.Context, host string) (authreso
 	if idErr, failed := snap.IdentityErrs[matched.Identity]; failed {
 		return authresolve.ScopeMatch{}, false, fmt.Errorf("loading bound identity %q for %s: %w", matched.Identity, matched.Path, idErr)
 	}
-	id, ok := snap.Identities[matched.Identity]
-	if !ok {
-		return authresolve.ScopeMatch{}, false, fmt.Errorf("loading bound identity %q for %s: %w", matched.Identity, matched.Path, ErrIdentityNotFound)
-	}
+	id := snap.Identities[matched.Identity]
 
 	return authresolve.ScopeMatch{
 		Identity:  id.Name,
@@ -137,9 +129,9 @@ func (p *ScopeProvider) ResolveScope(ctx context.Context, host string) (authreso
 	}, true, nil
 }
 
-func (p *ScopeProvider) loadSnapshot(ctx context.Context) (StoreSnapshot, error) {
+func (p *ScopeProvider) loadSnapshot(_ context.Context) (StoreSnapshot, error) {
 	p.snapshotOnce.Do(func() {
-		p.snapshot, p.snapshotErr = p.store.LoadSnapshot(ctx)
+		p.snapshot, p.snapshotErr = p.store.LoadSnapshotReadOnly()
 	})
 	return p.snapshot, p.snapshotErr
 }

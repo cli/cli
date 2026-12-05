@@ -2,20 +2,21 @@ package identity
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/cli/cli/v2/git"
 	ghauth "github.com/cli/go-gh/v2/pkg/auth"
-	ghssh "github.com/cli/go-gh/v2/pkg/ssh"
 )
 
 const (
@@ -47,9 +48,6 @@ type SSHRemote struct {
 // CheckGitVersion verifies that the installed Git executable is at least 2.26,
 // which is required for `git config --show-scope`.
 func CheckGitVersion(ctx context.Context, gitClient *git.Client) error {
-	if gitClient == nil {
-		gitClient = &git.Client{}
-	}
 	cmd, err := gitClient.Command(ctx, "--version")
 	if err != nil {
 		return err
@@ -108,9 +106,6 @@ func isDotGitBase(p string) bool {
 }
 
 func probeGitRepo(ctx context.Context, gitClient *git.Client, dir string) (rawRepoRevParse, error) {
-	if gitClient == nil {
-		gitClient = &git.Client{}
-	}
 	gc := gitClient.Copy()
 	gc.RepoDir = dir
 
@@ -118,12 +113,14 @@ func probeGitRepo(ctx context.Context, gitClient *git.Client, dir string) (rawRe
 	if err != nil {
 		return rawRepoRevParse{}, err
 	}
+	// Git uses exit status 128 for both normal outside-repository discovery misses
+	// and fatal errors (invalid GIT_DIR, dubious ownership, malformed config).
+	// Force C locale and check the English diagnostic because Git exposes no
+	// narrower exit code to distinguish them.
 	setGitEnglishLocale(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		var gitErr *git.GitError
-		// Treat ONLY confirmed parent-directory discovery misses as outside-repo;
-		// propagate explicit invalid GIT_DIR, dubious ownership, and bad config errors.
 		if errors.As(err, &gitErr) && gitErr.ExitCode == 128 &&
 			strings.Contains(strings.ToLower(gitErr.Stderr), "not a git repository (or any") {
 			return rawRepoRevParse{inRepo: false}, nil
@@ -221,13 +218,6 @@ func isSubmoduleGitDir(canonPath string) bool {
 // common Git directory, main worktree root, and all existing linked worktrees.
 // It rejects non-repositories, bare repositories, and Git submodules.
 func ResolveRepoScope(ctx context.Context, gitClient *git.Client, dir string) (*RepoScope, error) {
-	if dir == "" {
-		var err error
-		dir, err = os.Getwd()
-		if err != nil {
-			return nil, err
-		}
-	}
 	probe, err := probeGitRepo(ctx, gitClient, dir)
 	if err != nil {
 		return nil, err
@@ -260,49 +250,26 @@ func ResolveRepoScope(ctx context.Context, gitClient *git.Client, dir string) (*
 }
 
 func listWorktreePaths(ctx context.Context, gitClient *git.Client, dir string) ([]string, error) {
-	if gitClient == nil {
-		gitClient = &git.Client{}
-	}
 	gc := gitClient.Copy()
 	gc.RepoDir = dir
 
-	cmd, err := gc.Command(ctx, "worktree", "list", "--porcelain")
-	if err != nil {
-		return nil, err
-	}
-	out, err := cmd.Output()
+	worktrees, err := gc.Worktrees(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("listing Git worktrees: %w", err)
 	}
 
 	var paths []string
-	var currentPath string
-	var isBare bool
-	flush := func() {
-		if currentPath != "" && !isBare {
-			if _, statErr := os.Stat(currentPath); statErr == nil {
-				if canon, canonErr := CanonicalizeFSPath(currentPath); canonErr == nil {
-					paths = append(paths, canon)
-				}
-			}
-		}
-		currentPath = ""
-		isBare = false
-	}
-
-	for rawLine := range bytes.SplitSeq(out, []byte("\n")) {
-		line := strings.TrimRight(string(rawLine), "\r")
-		if line == "" {
-			flush()
+	for _, wt := range worktrees {
+		if wt.Path == "" || wt.Bare || wt.Prunable {
 			continue
 		}
-		if wt, ok := strings.CutPrefix(line, "worktree "); ok {
-			currentPath = wt
-		} else if line == "bare" {
-			isBare = true
+		if _, statErr := os.Stat(wt.Path); statErr != nil {
+			continue
+		}
+		if canon, canonErr := CanonicalizeFSPath(wt.Path); canonErr == nil {
+			paths = append(paths, canon)
 		}
 	}
-	flush()
 	return paths, nil
 }
 
@@ -335,21 +302,12 @@ func ValidateDirectoryScope(ctx context.Context, gitClient *git.Client, dir stri
 }
 
 // DetectSSHRemotes inspects repository remotes (fetch and push URLs) at repoDir
-// using go-gh's SSH config translator and returns any SSH remotes targeting
-// host (including ssh.github.com:443, gist.<host>, and ~/.ssh/config aliases).
-func DetectSSHRemotes(ctx context.Context, gitClient *git.Client, repoDir, host string) ([]SSHRemote, error) {
-	return DetectSSHRemotesWithTranslator(ctx, gitClient, repoDir, host, nil)
-}
-
-// DetectSSHRemotesWithTranslator behaves like DetectSSHRemotes with an
-// injectable SSHTranslator (defaulting to go-gh's ssh.NewTranslator()).
-func DetectSSHRemotesWithTranslator(ctx context.Context, gitClient *git.Client, repoDir, host string, translator SSHTranslator) ([]SSHRemote, error) {
+// using translator and returns any SSH remotes targeting host (including
+// ssh.github.com:443, gist.<host>, and ~/.ssh/config aliases).
+func DetectSSHRemotes(ctx context.Context, gitClient *git.Client, repoDir, host string, translator SSHTranslator) ([]SSHRemote, error) {
 	normHost, err := NormalizeHost(host)
 	if err != nil {
 		return nil, err
-	}
-	if translator == nil {
-		translator = ghssh.NewTranslator()
 	}
 	gistHost, hasGist := GistCredentialHost(normHost)
 
@@ -358,7 +316,7 @@ func DetectSSHRemotesWithTranslator(ctx context.Context, gitClient *git.Client, 
 		return nil, err
 	}
 
-	seen := map[string]bool{}
+	seen := map[SSHRemote]bool{}
 	var matches []SSHRemote
 	for _, r := range remotes {
 		u, parseErr := git.ParseURL(r.url)
@@ -366,10 +324,8 @@ func DetectSSHRemotesWithTranslator(ctx context.Context, gitClient *git.Client, 
 			continue
 		}
 		translated := u
-		if translator != nil {
-			if tr := translator.Translate(u); tr != nil {
-				translated = tr
-			}
+		if tr := translator.Translate(u); tr != nil {
+			translated = tr
 		}
 		remoteHost := normalizeSSHRemoteHost(translated.Hostname())
 		if remoteHost == "" {
@@ -378,51 +334,41 @@ func DetectSSHRemotesWithTranslator(ctx context.Context, gitClient *git.Client, 
 		if remoteHost != normHost && (!hasGist || remoteHost != gistHost) {
 			continue
 		}
-		key := r.name + "\x00" + r.url
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		matches = append(matches, SSHRemote{
+		entry := SSHRemote{
 			Name: r.name,
 			URL:  r.url,
 			Host: remoteHost,
-		})
-	}
-	sort.Slice(matches, func(i, j int) bool {
-		if matches[i].Name != matches[j].Name {
-			return matches[i].Name < matches[j].Name
 		}
-		return matches[i].URL < matches[j].URL
+		if seen[entry] {
+			continue
+		}
+		seen[entry] = true
+		matches = append(matches, entry)
+	}
+	slices.SortFunc(matches, func(a, b SSHRemote) int {
+		if c := cmp.Compare(a.Name, b.Name); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.URL, b.URL)
 	})
 	return matches, nil
 }
 
 // RepoRemoteHosts returns the unique normalized hostnames configured on
 // remotes (fetch and push URLs) of the repository at repoDir, translating SSH
-// aliases via go-gh's ssh.NewTranslator().
-func RepoRemoteHosts(ctx context.Context, gitClient *git.Client, repoDir string) ([]string, error) {
-	return RepoRemoteHostsWithTranslator(ctx, gitClient, repoDir, nil)
-}
-
-// RepoRemoteHostsWithTranslator behaves like RepoRemoteHosts with an
-// injectable SSHTranslator.
-func RepoRemoteHostsWithTranslator(ctx context.Context, gitClient *git.Client, repoDir string, translator SSHTranslator) ([]string, error) {
-	if translator == nil {
-		translator = ghssh.NewTranslator()
-	}
+// aliases via translator.
+func RepoRemoteHosts(ctx context.Context, gitClient *git.Client, repoDir string, translator SSHTranslator) ([]string, error) {
 	remotes, err := readRepoRemotes(ctx, gitClient, repoDir)
 	if err != nil {
 		return nil, err
 	}
 	seen := map[string]bool{}
-	var hosts []string
 	for _, r := range remotes {
 		u, parseErr := git.ParseURL(r.url)
 		if parseErr != nil {
 			continue
 		}
-		if u.Scheme == "ssh" && translator != nil {
+		if u.Scheme == "ssh" {
 			if tr := translator.Translate(u); tr != nil {
 				u = tr
 			}
@@ -431,14 +377,11 @@ func RepoRemoteHostsWithTranslator(ctx context.Context, gitClient *git.Client, r
 		if u.Scheme == "ssh" {
 			h = normalizeSSHRemoteHost(h)
 		}
-		if h == "" || seen[h] {
-			continue
+		if h != "" {
+			seen[h] = true
 		}
-		seen[h] = true
-		hosts = append(hosts, h)
 	}
-	sort.Strings(hosts)
-	return hosts, nil
+	return slices.Sorted(maps.Keys(seen)), nil
 }
 
 // normalizeSSHRemoteHost maps GitHub's official SSH-over-443 hostnames (such
@@ -462,10 +405,11 @@ type rawRemoteEntry struct {
 	url  string
 }
 
+// readRepoRemotes reads raw remote URLs directly from `git remote -v` rather
+// than git.Client.Remotes because git.ParseURL strips explicit SSH ports (such
+// as :443 and :2222), rewrites SCP URLs, and Client.Remotes retains only one
+// push URL per remote.
 func readRepoRemotes(ctx context.Context, gitClient *git.Client, repoDir string) ([]rawRemoteEntry, error) {
-	if gitClient == nil {
-		gitClient = &git.Client{}
-	}
 	gc := gitClient.Copy()
 	gc.RepoDir = repoDir
 	cmd, err := gc.Command(ctx, "remote", "-v")

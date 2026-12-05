@@ -22,24 +22,29 @@ const (
 	ScopeRepository ScopeKind = "repository"
 )
 
-// Identity represents a reusable, immutable Core HTTPS identity backed by
-// identities/<name>.gitconfig under the gh configuration directory.
-// Additional optional fields for future feature-flagged modules (such as
-// commit attribution or SSH routing) can be added here without breaking Core
-// HTTPS storage.
+// Identity represents a reusable Core HTTPS identity backed by
+// identities/<name>.gitconfig under the `gh` configuration directory.
 type Identity struct {
-	Name    string `json:"name"`
-	Host    string `json:"host"`
+	// Name is the identity identifier, matched case-insensitively on disk.
+	Name string `json:"name"`
+	// Host is the normalized lowercase GitHub hostname (for example "github.com").
+	Host string `json:"host"`
+	// Account is the GitHub login stored under the identity.
 	Account string `json:"account"`
 }
 
-// Binding associates a saved Identity with either a directory tree or a
-// repository's common Git directory for a specific GitHub host.
+// Binding associates a saved Identity with a canonical scope path for a
+// specific GitHub host.
 type Binding struct {
-	Identity string    `json:"identity"`
-	Host     string    `json:"host"`
-	Kind     ScopeKind `json:"kind"`
-	Path     string    `json:"path"`
+	// Identity is the saved Identity.Name referenced by this binding.
+	Identity string `json:"identity"`
+	// Host is the normalized lowercase GitHub hostname this binding applies to.
+	Host string `json:"host"`
+	// Kind selects whether Path is a directory tree or a repository common Git dir.
+	Kind ScopeKind `json:"kind"`
+	// Path is the canonical forward-slash filesystem path of the bound directory
+	// (ScopeDirectory) or common Git directory (ScopeRepository).
+	Path string `json:"path"`
 }
 
 var (
@@ -99,18 +104,14 @@ func ValidateName(name string) error {
 	if strings.Contains(name, "..") {
 		return fmt.Errorf("identity name %q cannot contain '..'", name)
 	}
-	stem := name
-	if dot := strings.IndexByte(stem, '.'); dot >= 0 {
-		stem = stem[:dot]
-	}
+	stem, _, _ := strings.Cut(name, ".")
 	if slices.Contains(windowsReservedNames, strings.ToUpper(stem)) {
 		return fmt.Errorf("identity name %q is reserved on Windows", name)
 	}
 	return nil
 }
 
-// NormalizeHost validates and lowercases a GitHub hostname while preserving
-// exact host keys (such as garage.github.com).
+// NormalizeHost validates and lowercases a GitHub hostname.
 func NormalizeHost(host string) (string, error) {
 	trimmed := strings.TrimSpace(host)
 	if trimmed == "" {

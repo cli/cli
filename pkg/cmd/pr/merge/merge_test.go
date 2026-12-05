@@ -304,8 +304,15 @@ func runCommandWithBranchFunc(rt http.RoundTripper, pm *prompter.PrompterMock, b
 	}, err
 }
 
+func worktreePorcelainZ(porcelain string) string {
+	if porcelain == "" {
+		return ""
+	}
+	return strings.ReplaceAll(strings.TrimSuffix(porcelain, "\n"), "\n", "\x00") + "\x00\x00"
+}
+
 func singleWorktree(branch string) string {
-	return fmt.Sprintf("worktree /path/to/repo\nHEAD abc123\nbranch refs/heads/%s\n", branch)
+	return worktreePorcelainZ(fmt.Sprintf("worktree /path/to/repo\nHEAD abc123\nbranch refs/heads/%s\n", branch))
 }
 
 func initFakeHTTP() *httpmock.Registry {
@@ -2371,7 +2378,11 @@ func TestPrMerge_deleteBranch_worktrees(t *testing.T) {
 			defer cmdTeardown(t)
 
 			cs.Register(`git rev-parse --verify refs/heads/feature`, 0, "")
-			cs.Register(`git worktree list --porcelain`, tt.worktreeExitCode, tt.worktreeList)
+			worktreeOut := tt.worktreeList
+			if tt.worktreeExitCode == 0 {
+				worktreeOut = worktreePorcelainZ(worktreeOut)
+			}
+			cs.Register(`git worktree list --porcelain`, tt.worktreeExitCode, worktreeOut)
 			if tt.worktreeExitCode == 0 {
 				cs.Register(`git rev-parse --show-toplevel`, tt.toplevelExitCode, tt.toplevel)
 			}
@@ -2430,11 +2441,11 @@ func TestPrMerge_deleteBranch_noWorktreeConflict(t *testing.T) {
 	defer cmdTeardown(t)
 
 	cs.Register(`git rev-parse --verify refs/heads/feature`, 0, "")
-	cs.Register(`git worktree list --porcelain`, 0, heredoc.Doc(`
+	cs.Register(`git worktree list --porcelain`, 0, worktreePorcelainZ(heredoc.Doc(`
 		worktree /path/to/main
 		HEAD abc123
 		branch refs/heads/feature
-	`))
+	`)))
 	cs.Register(`git rev-parse --show-toplevel`, 0, "/path/to/main")
 	cs.Register(`git rev-parse --verify refs/heads/main`, 0, "")
 	cs.Register(`git checkout main`, 0, "")
