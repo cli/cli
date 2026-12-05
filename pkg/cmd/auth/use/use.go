@@ -244,9 +244,59 @@ func resolveDirectoryPath(isWindows bool, cwd, dir string) (string, error) {
 	return cwd + `\` + dir, nil
 }
 
+func isWindowsSlash(c byte) bool {
+	return c == '\\' || c == '/'
+}
+
+// windowsVolumePrefix extracts the Windows volume prefix from p, supporting
+// drive letters (C:), UNC shares (\\server\share or //server/share), and
+// extended/device paths (\\?\UNC\server\share, \\?\C:, \\.\...).
 func windowsVolumePrefix(p string) string {
 	if len(p) >= 2 && p[1] == ':' && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) {
 		return p[:2]
 	}
+	if len(p) < 2 || !isWindowsSlash(p[0]) || !isWindowsSlash(p[1]) {
+		return ""
+	}
+	if len(p) >= 4 && (p[2] == '?' || p[2] == '.') && isWindowsSlash(p[3]) {
+		rest := p[4:]
+		if len(rest) >= 4 && strings.EqualFold(rest[:3], "UNC") && isWindowsSlash(rest[3]) {
+			if n := uncServerShareLen(rest[4:]); n > 0 {
+				return p[:8+n]
+			}
+			return ""
+		}
+		i := 0
+		for i < len(rest) && !isWindowsSlash(rest[i]) {
+			i++
+		}
+		if i == 0 {
+			return ""
+		}
+		return p[:4+i]
+	}
+	if n := uncServerShareLen(p[2:]); n > 0 {
+		return p[:2+n]
+	}
 	return ""
+}
+
+// uncServerShareLen returns the byte length of "server\share" (or
+// "server/share") at the start of s, or 0 if either component is missing.
+func uncServerShareLen(s string) int {
+	i := 0
+	for i < len(s) && !isWindowsSlash(s[i]) {
+		i++
+	}
+	if i == 0 || i >= len(s) {
+		return 0
+	}
+	j := i + 1
+	for j < len(s) && !isWindowsSlash(s[j]) {
+		j++
+	}
+	if j == i+1 {
+		return 0
+	}
+	return j
 }

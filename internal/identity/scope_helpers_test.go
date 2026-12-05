@@ -591,3 +591,28 @@ func TestInspectCredentialHelpers(t *testing.T) {
 	require.Len(t, report.Overridable, 1)
 	assert.Equal(t, "osxkeychain", report.Overridable[0].Value)
 }
+
+func TestDiscoverChildRepoScopeDirsFindsNestedStandaloneRepos(t *testing.T) {
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not found in PATH")
+	}
+
+	ctx := context.Background()
+	gc := &git.Client{GitPath: gitPath}
+	workDir := filepath.Join(t.TempDir(), "work")
+	outerRepo := filepath.Join(workDir, "outer")
+	nestedRepo := filepath.Join(outerRepo, "nested")
+	require.NoError(t, os.MkdirAll(nestedRepo, 0o755))
+	runGit(t, gitPath, outerRepo, "init", "-q")
+	runGit(t, gitPath, nestedRepo, "init", "-q")
+
+	discovery := DiscoverChildRepoScopeDirs(ctx, gc, workDir)
+	canonOuter, err := CanonicalizeFSPath(outerRepo)
+	require.NoError(t, err)
+	canonNested, err := CanonicalizeFSPath(nestedRepo)
+	require.NoError(t, err)
+	assert.Contains(t, discovery.ScopeDirs, canonOuter)
+	assert.Contains(t, discovery.ScopeDirs, canonNested)
+	assert.False(t, discovery.Partial)
+}

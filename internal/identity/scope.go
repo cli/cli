@@ -162,6 +162,47 @@ func (p *ScopeProvider) resolveContext(ctx context.Context) (string, rawRepoRevP
 	return p.cwdCanon, p.probe, p.repoErr
 }
 
+// HasMoreSpecificBinding reports whether targetDir (a repository or worktree
+// beneath dirScopePath) is already governed for host by a higher-precedence
+// binding in bindings: either a repository binding on targetDir's repository
+// or a directory binding strictly deeper than dirScopePath.
+func HasMoreSpecificBinding(ctx context.Context, gitClient *git.Client, bindings []Binding, host, dirScopePath, targetDir string) bool {
+	normHost, err := NormalizeHost(host)
+	if err != nil || len(bindings) == 0 {
+		return false
+	}
+	var hostBindings []Binding
+	for _, b := range bindings {
+		if strings.EqualFold(b.Host, normHost) {
+			hostBindings = append(hostBindings, b)
+		}
+	}
+	if len(hostBindings) == 0 {
+		return false
+	}
+	canonTarget, err := CanonicalizeFSPath(targetDir)
+	if err != nil {
+		return false
+	}
+	probe, err := probeGitRepo(ctx, gitClient, canonTarget)
+	if err != nil || !probe.inRepo || probe.isBare || probe.isModuleSubmodule {
+		return false
+	}
+	for _, b := range hostBindings {
+		if b.Kind == ScopeRepository && pathsEqual(isWindowsPlatform, b.Path, probe.commonDir) {
+			return true
+		}
+	}
+	if probe.mainWorktreeRoot == "" {
+		return false
+	}
+	best := matchDeepestDirectory(hostBindings, probe.mainWorktreeRoot)
+	if best == nil {
+		return false
+	}
+	return pathDepth(isWindowsPlatform, best.Path) > pathDepth(isWindowsPlatform, dirScopePath)
+}
+
 func matchDeepestDirectory(bindings []Binding, candidate string) *Binding {
 	var best *Binding
 	bestDepth := -1

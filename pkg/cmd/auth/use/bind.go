@@ -40,6 +40,7 @@ func bindRun(ctx context.Context, opts *UseOptions) error {
 		scopePath              string
 		repoDir                string
 		inspectDirs            []string
+		childScopeDirs         []string
 		partialChildInspection bool
 	)
 	if opts.Directory != "" {
@@ -54,7 +55,8 @@ func bindRun(ctx context.Context, opts *UseOptions) error {
 		scopeKind = idstore.ScopeDirectory
 		scopePath = canonDir
 		discovery := idstore.DiscoverChildRepoScopeDirs(ctx, opts.GitClient, canonDir)
-		inspectDirs = append([]string{canonDir}, discovery.ScopeDirs...)
+		inspectDirs = []string{canonDir}
+		childScopeDirs = discovery.ScopeDirs
 		partialChildInspection = discovery.Partial
 	} else {
 		cwd, err := resolveCwd(opts)
@@ -106,6 +108,22 @@ func bindRun(ctx context.Context, opts *UseOptions) error {
 
 	// 4. Inspect Git >= 2.26 and effective Git credential helpers before any
 	// disk write (blocking conflicts fail; overridable helpers warn and ask).
+	// For directory scopes, skip child repositories already governed for
+	// resolvedID.Host by a repository binding or a strictly deeper directory
+	// binding, since the new parent binding will not take precedence there.
+	if scopeKind == idstore.ScopeDirectory && len(childScopeDirs) > 0 {
+		existingBindings, err := store.ListBindings()
+		if err != nil {
+			return err
+		}
+		for _, childDir := range childScopeDirs {
+			if idstore.HasMoreSpecificBinding(ctx, opts.GitClient, existingBindings, resolvedID.Host, scopePath, childDir) {
+				continue
+			}
+			inspectDirs = append(inspectDirs, childDir)
+		}
+	}
+
 	inspectHelpers := opts.InspectHelpers
 	if inspectHelpers == nil {
 		inspectHelpers = idstore.InspectCredentialHelpers
