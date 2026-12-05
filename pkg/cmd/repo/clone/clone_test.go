@@ -1,13 +1,18 @@
 package clone
 
 import (
+	"context"
 	"net/http"
 	"net/url"
+	"os/exec"
+	"path/filepath"
 	"testing"
 
 	"github.com/cli/cli/v2/git"
+	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/cli/cli/v2/internal/config"
 	"github.com/cli/cli/v2/internal/gh"
+	"github.com/cli/cli/v2/internal/identity"
 	"github.com/cli/cli/v2/internal/run"
 	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/cli/cli/v2/pkg/httpmock"
@@ -560,4 +565,145 @@ func TestSimplifyURL(t *testing.T) {
 			assert.Equal(t, tt.expectedRaw, result.String())
 		})
 	}
+}
+
+func TestSSHCloneCommandModifiers(t *testing.T) {
+	cfg, _ := config.NewIsolatedTestConfig(t, "")
+	_, err := cfg.Authentication().Login("github.com", "alice", "ALICE_TOK", "ssh", false)
+	require.NoError(t, err)
+	_, err = cfg.Authentication().Login("github.com", "bob", "BOB_TOK", "ssh", false)
+	require.NoError(t, err)
+	require.NoError(t, cfg.Authentication().SwitchUser("github.com", "alice"))
+
+	tmp := t.TempDir()
+	store := identity.NewStore(identity.StoreOptions{
+		ConfigDir:       filepath.Join(tmp, "gh-config"),
+		GhPath:          "/usr/local/bin/gh",
+		GlobalGitConfig: filepath.Join(tmp, "global.gitconfig"),
+		GlobalIncludeUpdater: func(context.Context, string, bool) error {
+			return nil
+		},
+	})
+	_, err = store.CreateIdentity(t.Context(), identity.Identity{
+		Name:    "work-ssh",
+		Host:    "github.com",
+		Account: "bob",
+		SSHHost: "github-work",
+	})
+	require.NoError(t, err)
+	_, err = store.CreateIdentity(t.Context(), identity.Identity{
+		Name:    "https-only",
+		Host:    "github.com",
+		Account: "alice",
+	})
+	require.NoError(t, err)
+	require.NoError(t, store.SetBinding(t.Context(), identity.Binding{
+		Identity: "work-ssh",
+		Host:     "github.com",
+		Kind:     identity.ScopeOwner,
+		Path:     "acme",
+	}))
+	require.NoError(t, store.SetBinding(t.Context(), identity.Binding{
+		Identity: "https-only",
+		Host:     "github.com",
+		Kind:     identity.ScopeOwner,
+		Path:     "plain",
+	}))
+
+	newOpts := func(sel authresolve.Selection, env map[string]string) *CloneOptions {
+		r := authresolve.New(func() (gh.Config, error) { return cfg, nil })
+		r.SetScopeProvider(identity.NewScopeProvider(store, nil, func() (string, error) { return tmp, nil }))
+		r.SetSelection(sel)
+		return &CloneOptions{
+			AccountResolver: r,
+			IdentityStore:   func() *identity.Store { return store },
+			ExecutablePath:  "/usr/local/bin/gh",
+			EnvLookup: func(k string) (string, bool) {
+				v, ok := env[k]
+				return v, ok
+			},
+		}
+	}
+
+	t.Run("SSH clone for owner bound to SSHHost injects GIT_SSH_COMMAND and preserves pre-existing command", func(t *testing.T) {
+		opts := newOpts(authresolve.Selection{}, map[string]string{
+			"GIT_SSH_COMMAND": "ssh -o BatchMode=yes",
+		})
+		mods, idName, err := sshCloneCommandModifiers(t.Context(), opts, cfg, "github.com", "acme", "ssh", "")
+		require.NoError(t, err)
+		assert.Equal(t, "work-ssh", idName)
+		require.Len(t, mods, 1)
+
+		cmd := &git.Command{Cmd: &exec.Cmd{Env: []string{"PATH=/usr/bin", "GIT_SSH_COMMAND=ssh -o BatchMode=yes"}}}
+		mods[0](cmd)
+		assert.Contains(t, cmd.Env, "GIT_SSH_COMMAND="+identity.FormatGitSSHCommand("/usr/local/bin/gh"))
+		assert.Contains(t, cmd.Env, identity.EnvIdentitySSHCommand+"=ssh -o BatchMode=yes")
+		assert.Contains(t, cmd.Env, "GIT_SSH_VARIANT=ssh")
+	})
+
+	t.Run("does not copy existing gh auth git-ssh into GH_IDENTITY_SSH_COMMAND and passes fallbackIdentity for fork upstream", func(t *testing.T) {
+		opts := newOpts(authresolve.Selection{}, map[string]string{
+			"GIT_SSH_COMMAND": "gh auth git-ssh",
+		})
+		mods, idName, err := sshCloneCommandModifiers(t.Context(), opts, cfg, "github.com", "unbound-upstream", "ssh", "work-ssh")
+		require.NoError(t, err)
+		assert.Equal(t, "work-ssh", idName)
+		require.Len(t, mods, 1)
+
+		cmd := &git.Command{Cmd: &exec.Cmd{Env: []string{"PATH=/usr/bin", "GIT_SSH_COMMAND=gh auth git-ssh"}}}
+		mods[0](cmd)
+		for _, kv := range cmd.Env {
+			assert.NotContains(t, kv, identity.EnvIdentitySSHCommand+"=")
+		}
+		assert.Contains(t, cmd.Env, identity.EnvIdentitySSHIdentity+"=work-ssh")
+
+		// Upstream owner with an explicit HTTPS-only binding (SSHHost == "") must fail closed rather than falling back to work-ssh.
+		_, _, err = sshCloneCommandModifiers(t.Context(), opts, cfg, "github.com", "plain", "ssh", "work-ssh")
+		require.ErrorContains(t, err, `identity "https-only" has no SSH host alias`)
+	})
+
+	t.Run("SSH clone with --account matching SSHHost injects GIT_SSH_COMMAND", func(t *testing.T) {
+		opts := newOpts(authresolve.Selection{Account: "bob", Source: authresolve.SourceFlag}, nil)
+		mods, idName, err := sshCloneCommandModifiers(t.Context(), opts, cfg, "github.com", "unbound-org", "ssh", "")
+		require.NoError(t, err)
+		assert.Equal(t, "work-ssh", idName)
+		require.Len(t, mods, 1)
+	})
+
+	t.Run("SSH clone with GH_TOKEN fails closed when SSH-enabled identity governs", func(t *testing.T) {
+		t.Setenv("GH_TOKEN", "ENV_TOK")
+		opts := newOpts(authresolve.Selection{}, nil)
+		_, _, err := sshCloneCommandModifiers(t.Context(), opts, cfg, "github.com", "acme", "ssh", "")
+		require.ErrorContains(t, err, "cannot be applied to SSH")
+
+		// Unbound org with no SSH identity still returns nil without error.
+		mods, idName, err := sshCloneCommandModifiers(t.Context(), opts, cfg, "github.com", "unbound-org", "ssh", "")
+		require.NoError(t, err)
+		assert.Empty(t, mods)
+		assert.Empty(t, idName)
+	})
+
+	t.Run("HTTPS clone and identities without SSHHost produce zero modifiers", func(t *testing.T) {
+		opts := newOpts(authresolve.Selection{}, nil)
+		mods, idName, err := sshCloneCommandModifiers(t.Context(), opts, cfg, "github.com", "acme", "https", "")
+		require.NoError(t, err)
+		assert.Empty(t, mods)
+		assert.Empty(t, idName)
+
+		mods, idName, err = sshCloneCommandModifiers(t.Context(), opts, cfg, "github.com", "plain", "ssh", "")
+		require.NoError(t, err)
+		assert.Empty(t, mods)
+		assert.Empty(t, idName)
+
+		mods, idName, err = sshCloneCommandModifiers(t.Context(), opts, cfg, "github.com", "unbound-org", "ssh", "")
+		require.NoError(t, err)
+		assert.Empty(t, mods)
+		assert.Empty(t, idName)
+
+		optsNoSSH := newOpts(authresolve.Selection{Account: "alice", Source: authresolve.SourceFlag}, nil)
+		mods, idName, err = sshCloneCommandModifiers(t.Context(), optsNoSSH, cfg, "github.com", "acme", "ssh", "")
+		require.NoError(t, err)
+		assert.Empty(t, mods)
+		assert.Empty(t, idName)
+	})
 }

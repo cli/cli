@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"os"
 	"os/exec"
 	"slices"
 
@@ -91,5 +92,20 @@ func WithStdin(stdin io.Reader) CommandModifier {
 func WithRepoDir(repoDir string) CommandModifier {
 	return func(gc *Command) {
 		gc.setRepoDir(repoDir)
+	}
+}
+
+// WithEnv merges environment overrides (KEY=VALUE) onto the command's
+// environment, preserving any existing entries set on gc.Env or os.Environ().
+func WithEnv(overrides ...string) CommandModifier {
+	return func(gc *Command) {
+		if len(overrides) == 0 {
+			return
+		}
+		base := gc.Env
+		if base == nil {
+			base = os.Environ()
+		}
+		gc.Env = mergeEnv(base, overrides)
 	}
 }
