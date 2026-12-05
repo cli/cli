@@ -6,6 +6,7 @@ import (
 
 	"github.com/MakeNowJust/heredoc"
 	idstore "github.com/cli/cli/v2/internal/identity"
+	"github.com/cli/cli/v2/internal/text"
 	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/cli/cli/v2/pkg/iostreams"
 	"github.com/spf13/cobra"
@@ -18,7 +19,7 @@ type deletePrompter interface {
 // DeleteOptions holds flags and dependencies for `gh auth identity delete`.
 type DeleteOptions struct {
 	IO       *iostreams.IOStreams
-	Store    func() *idstore.Store
+	Store    *idstore.Store
 	Prompter deletePrompter
 	Context  context.Context
 
@@ -30,7 +31,7 @@ type DeleteOptions struct {
 func NewCmdDelete(f *cmdutil.Factory, runF func(*DeleteOptions) error) *cobra.Command {
 	opts := &DeleteOptions{
 		IO:       f.IOStreams,
-		Store:    defaultStoreFunc(f),
+		Store:    f.IdentityStore,
 		Prompter: f.Prompter,
 	}
 
@@ -77,11 +78,8 @@ func NewCmdDelete(f *cmdutil.Factory, runF func(*DeleteOptions) error) *cobra.Co
 }
 
 func deleteRun(opts *DeleteOptions) error {
-	store := opts.Store()
+	store := opts.Store
 	ctx := opts.Context
-	if ctx == nil {
-		ctx = context.Background()
-	}
 
 	cs := opts.IO.ColorScheme()
 	var (
@@ -96,9 +94,6 @@ func deleteRun(opts *DeleteOptions) error {
 			return err
 		}
 	} else {
-		if !opts.IO.CanPrompt() {
-			return cmdutil.FlagErrorf("`--yes` required when not running interactively")
-		}
 		id, err := store.GetIdentity(opts.Name)
 		if err != nil {
 			return err
@@ -109,8 +104,8 @@ func deleteRun(opts *DeleteOptions) error {
 		}
 
 		if len(bindings) > 0 {
-			fmt.Fprintf(opts.IO.ErrOut, "%s Deleting identity %s will also remove %d %s:\n",
-				cs.WarningIcon(), cs.Bold(id.Name), len(bindings), pluralize(len(bindings), "binding", "bindings"))
+			fmt.Fprintf(opts.IO.ErrOut, "%s Deleting identity %s will also remove %s:\n",
+				cs.WarningIcon(), cs.Bold(id.Name), text.Pluralize(len(bindings), "binding"))
 			for _, b := range bindings {
 				fmt.Fprintf(opts.IO.ErrOut, "  - %s: %s\n", b.Kind, b.Path)
 			}
@@ -118,8 +113,8 @@ func deleteRun(opts *DeleteOptions) error {
 
 		prompt := fmt.Sprintf("Delete identity %q (%s account %s)?", id.Name, id.Host, id.Account)
 		if len(bindings) > 0 {
-			prompt = fmt.Sprintf("Delete identity %q (%s account %s) and remove %d %s?",
-				id.Name, id.Host, id.Account, len(bindings), pluralize(len(bindings), "binding", "bindings"))
+			prompt = fmt.Sprintf("Delete identity %q (%s account %s) and remove %s?",
+				id.Name, id.Host, id.Account, text.Pluralize(len(bindings), "binding"))
 		}
 
 		confirmed, err := opts.Prompter.Confirm(prompt, false)
@@ -137,8 +132,8 @@ func deleteRun(opts *DeleteOptions) error {
 	}
 
 	if len(removed) > 0 {
-		fmt.Fprintf(opts.IO.ErrOut, "%s Deleted identity %s and removed %d %s\n",
-			cs.SuccessIcon(), cs.Bold(deleted.Name), len(removed), pluralize(len(removed), "binding", "bindings"))
+		fmt.Fprintf(opts.IO.ErrOut, "%s Deleted identity %s and removed %s\n",
+			cs.SuccessIcon(), cs.Bold(deleted.Name), text.Pluralize(len(removed), "binding"))
 		for _, b := range removed {
 			fmt.Fprintf(opts.IO.ErrOut, "  - %s: %s\n", b.Kind, b.Path)
 		}

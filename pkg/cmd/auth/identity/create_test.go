@@ -240,17 +240,6 @@ func TestCreateRun(t *testing.T) {
 			wantErrMsg: "not logged in to enterprise.internal; run `gh auth login --hostname enterprise.internal` first",
 		},
 		{
-			name: "non-TTY direct call without account fails",
-			opts: CreateOptions{
-				Name: "work",
-			},
-			tty: false,
-			accounts: []testAccount{
-				{host: "github.com", user: "alice", active: true},
-			},
-			wantErrMsg: "`--account` is required when not running interactively",
-		},
-		{
 			name: "account not logged in on target host fails",
 			opts: CreateOptions{
 				Name:    "work",
@@ -321,7 +310,7 @@ func TestCreateRun(t *testing.T) {
 			opts := tt.opts
 			opts.IO = ios
 			opts.Config = func() (gh.Config, error) { return cfg, nil }
-			opts.Store = func() *idstore.Store { return store }
+			opts.Store = store
 			opts.Prompter = pm
 			opts.Context = t.Context()
 

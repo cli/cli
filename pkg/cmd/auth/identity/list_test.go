@@ -293,7 +293,7 @@ func TestListRun(t *testing.T) {
 				Config:    func() (gh.Config, error) { return cfg, nil },
 			}, func(opts *ListOptions) error {
 				parsed = opts
-				parsed.Store = func() *idstore.Store { return store }
+				parsed.Store = store
 				return listRun(parsed)
 			})
 			cmd.Flags().BoolP("help", "x", false, "")

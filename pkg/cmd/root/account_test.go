@@ -9,10 +9,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cli/cli/v2/git"
 	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/cli/cli/v2/internal/browser"
 	"github.com/cli/cli/v2/internal/config"
 	"github.com/cli/cli/v2/internal/gh"
+	"github.com/cli/cli/v2/internal/identity"
 	"github.com/cli/cli/v2/internal/telemetry"
 	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/cli/cli/v2/pkg/extensions"
@@ -32,10 +34,13 @@ func newTestRootFactory(t *testing.T, cfg gh.Config) *cmdutil.Factory {
 		cfg = mc
 	}
 	cfgFunc := func() (gh.Config, error) { return cfg, nil }
+	gc := &git.Client{}
 	return &cmdutil.Factory{
 		IOStreams:       ios,
 		Config:          cfgFunc,
 		AccountResolver: authresolve.New(cfgFunc),
+		GitClient:       gc,
+		IdentityStore:   identity.NewStore(identity.StoreOptions{GitClient: gc}),
 		Browser:         &browser.Stub{},
 		ExtensionManager: &extensions.ExtensionManagerMock{
 			ListFunc: func() []extensions.Extension { return nil },
