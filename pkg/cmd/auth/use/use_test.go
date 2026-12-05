@@ -376,6 +376,38 @@ func TestUseRun(t *testing.T) {
 			},
 		},
 		{
+			name: "hybrid maps GHE.com gist.<tenant>.ghe.com clone remote to <tenant>.ghe.com",
+			accounts: []testAcct{
+				{host: "acme.ghe.com", user: "bob", active: true},
+			},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				runGitCmd(t, env.gitPath, env.repoDir, "remote", "add", "origin", "https://gist.acme.ghe.com/octo/abc123.git")
+				return []string{"bob"}, env.repoDir
+			},
+			wantStderr: []string{"Created identity bob for acme.ghe.com account bob", "Bound repository"},
+			assertAfter: func(t *testing.T, env *useTestEnv, _, _ string) {
+				id, err := env.store.GetIdentity("bob")
+				require.NoError(t, err)
+				assert.Equal(t, "acme.ghe.com", id.Host)
+			},
+		},
+		{
+			name: "list surfaces IdentityErrs instead of showing empty account as logged out",
+			accounts: []testAcct{
+				{host: "github.com", user: "bob", active: true},
+			},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				_, err := env.store.CreateIdentityAndBind(context.Background(),
+					idstore.Identity{Name: "work", Host: "github.com", Account: "bob"},
+					idstore.Binding{Kind: idstore.ScopeDirectory, Path: env.workDir},
+				)
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(env.store.IdentityPath("work"), []byte("[broken\n"), 0o600))
+				return []string{"--list"}, env.workDir
+			},
+			wantErrMsg: `loading bound identity "work"`,
+		},
+		{
 			name: "hybrid maps default :443 HTTPS remote port to bare host",
 			accounts: []testAcct{
 				{host: "corp.example", user: "bob", active: true},
@@ -746,6 +778,103 @@ func TestUseRun(t *testing.T) {
 			wantStderr: []string{"conflicting Git credential settings take precedence", "wrong-user"},
 		},
 		{
+			name: "directory binding inspects nested standalone repository inside child repo",
+			tty:  false,
+			accounts: []testAcct{
+				{host: "github.com", user: "bob", active: true},
+			},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				outerRepo := filepath.Join(env.workDir, "outer")
+				nestedRepo := filepath.Join(outerRepo, "nested")
+				require.NoError(t, os.MkdirAll(nestedRepo, 0o755))
+				runGitCmd(t, env.gitPath, outerRepo, "init", "-q")
+				runGitCmd(t, env.gitPath, nestedRepo, "init", "-q")
+				runGitCmd(t, env.gitPath, nestedRepo, "config", "--local", "credential.https://github.com.username", "nested-wrong")
+				return []string{"bob", "--directory", env.workDir, "--override-git-credential-helper"}, filepath.Dir(env.workDir)
+			},
+			wantErrIs:  cmdutil.SilentError,
+			wantStderr: []string{"conflicting Git credential settings take precedence", "nested-wrong"},
+		},
+		{
+			name: "directory binding skips child repo governed by a more-specific repository binding",
+			tty:  false,
+			accounts: []testAcct{
+				{host: "github.com", user: "alice", active: true},
+				{host: "github.com", user: "bob"},
+			},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				childRepo := filepath.Join(env.workDir, "child-app")
+				require.NoError(t, os.MkdirAll(childRepo, 0o755))
+				runGitCmd(t, env.gitPath, childRepo, "init", "-q")
+				runGitCmd(t, env.gitPath, childRepo, "config", "--local", "credential.https://github.com.username", "alice")
+
+				_, err := env.store.CreateIdentity(t.Context(), idstore.Identity{Name: "alice-id", Host: "github.com", Account: "alice"})
+				require.NoError(t, err)
+				childScope, err := idstore.ResolveRepoScope(t.Context(), env.gc, childRepo)
+				require.NoError(t, err)
+				require.NoError(t, env.store.SetBinding(t.Context(), idstore.Binding{
+					Identity: "alice-id",
+					Host:     "github.com",
+					Kind:     idstore.ScopeRepository,
+					Path:     childScope.CommonDir,
+				}))
+				return []string{"bob", "--directory", env.workDir}, filepath.Dir(env.workDir)
+			},
+			wantStderr: []string{"Created identity bob", "Bound directory"},
+			assertAfter: func(t *testing.T, env *useTestEnv, _, _ string) {
+				bindings, err := env.store.ListBindings()
+				require.NoError(t, err)
+				require.Len(t, bindings, 2)
+				childRepo := filepath.Join(env.workDir, "child-app")
+				sp := idstore.NewScopeProvider(env.store, env.gc, func() (string, error) { return childRepo, nil })
+				match, ok, err := sp.ResolveScope(t.Context(), "github.com")
+				require.NoError(t, err)
+				require.True(t, ok)
+				assert.Equal(t, "alice-id", match.Identity)
+				assert.Equal(t, "alice", match.Account)
+			},
+		},
+		{
+			name: "directory binding skips child repo governed by a strictly deeper directory binding",
+			tty:  false,
+			accounts: []testAcct{
+				{host: "github.com", user: "alice", active: true},
+				{host: "github.com", user: "bob"},
+			},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				teamDir := filepath.Join(env.workDir, "team")
+				childRepo := filepath.Join(teamDir, "app")
+				require.NoError(t, os.MkdirAll(childRepo, 0o755))
+				runGitCmd(t, env.gitPath, childRepo, "init", "-q")
+				runGitCmd(t, env.gitPath, childRepo, "config", "--local", "credential.https://github.com.username", "alice")
+
+				_, err := env.store.CreateIdentity(t.Context(), idstore.Identity{Name: "alice-team", Host: "github.com", Account: "alice"})
+				require.NoError(t, err)
+				canonTeam, err := idstore.CanonicalizeScopePath(teamDir)
+				require.NoError(t, err)
+				require.NoError(t, env.store.SetBinding(t.Context(), idstore.Binding{
+					Identity: "alice-team",
+					Host:     "github.com",
+					Kind:     idstore.ScopeDirectory,
+					Path:     canonTeam,
+				}))
+				return []string{"bob", "--directory", env.workDir}, filepath.Dir(env.workDir)
+			},
+			wantStderr: []string{"Created identity bob", "Bound directory"},
+			assertAfter: func(t *testing.T, env *useTestEnv, _, _ string) {
+				bindings, err := env.store.ListBindings()
+				require.NoError(t, err)
+				require.Len(t, bindings, 2)
+				childRepo := filepath.Join(env.workDir, "team", "app")
+				sp := idstore.NewScopeProvider(env.store, env.gc, func() (string, error) { return childRepo, nil })
+				match, ok, err := sp.ResolveScope(t.Context(), "github.com")
+				require.NoError(t, err)
+				require.True(t, ok)
+				assert.Equal(t, "alice-team", match.Identity)
+				assert.Equal(t, "alice", match.Account)
+			},
+		},
+		{
 			name: "unset on current repo removes repository binding cleanly",
 			accounts: []testAcct{
 				{host: "github.com", user: "bob", active: true},
@@ -1098,24 +1227,20 @@ func TestUseRun(t *testing.T) {
 		assert.Empty(t, bindings)
 	})
 
-	t.Run("resolveDirectoryPath handles Windows rooted, drive-relative, and UNC paths", func(t *testing.T) {
-		for _, tc := range []struct {
-			name string
-			cwd  string
-			dir  string
-			want string
-		}{
-			{name: "drive-rooted backslash", cwd: `D:\users\alice`, dir: `\work`, want: `D:\work`},
-			{name: "drive-rooted slash", cwd: `D:\users\alice`, dir: `/work`, want: `D:/work`},
-			{name: "absolute drive path", cwd: `D:\users\alice`, dir: `C:\repos`, want: `C:\repos`},
-			{name: "UNC path", cwd: `D:\users\alice`, dir: `\\server\share\work`, want: `\\server\share\work`},
-			{name: "relative path preserves link/..", cwd: `D:\users\alice`, dir: `link\..`, want: `D:\users\alice\link\..`},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				got, err := resolveDirectoryPath(true, tc.cwd, tc.dir)
-				require.NoError(t, err)
-				assert.Equal(t, tc.want, got)
-			})
-		}
+	t.Run("resolveDirectoryArg preserves absolute paths and relative symlink traversal", func(t *testing.T) {
+		tmp := t.TempDir()
+		gotAbs, err := resolveDirectoryArg(&UseOptions{
+			Directory: tmp,
+			Cwd:       func() (string, error) { return "/unused", nil },
+		})
+		require.NoError(t, err)
+		assert.Equal(t, tmp, gotAbs)
+
+		gotRel, err := resolveDirectoryArg(&UseOptions{
+			Directory: filepath.Join("link", ".."),
+			Cwd:       func() (string, error) { return tmp, nil },
+		})
+		require.NoError(t, err)
+		assert.Equal(t, tmp+string(filepath.Separator)+filepath.Join("link", ".."), gotRel)
 	})
 }

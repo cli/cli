@@ -322,12 +322,12 @@ type ChildRepoDiscovery struct {
 }
 
 // DiscoverChildRepoScopeDirs performs a bounded, non-symlink-following walk
-// beneath rootDir to find existing child Git repositories (and their linked
-// worktrees) so credential-helper inspection catches gitdir-conditional
-// includes and repo-local overrides when binding a directory scope. Only real
-// ".git" directories are treated as child repositories; stale ".git" files,
-// symlinked ".git" entries, and external linked worktrees are skipped without
-// descending into them.
+// beneath rootDir to find existing child Git repositories (including nested
+// standalone repositories and their linked worktrees) so credential-helper
+// inspection catches gitdir-conditional includes and repo-local overrides when
+// binding a directory scope. Only real ".git" directories are treated as child
+// repositories; stale ".git" files, symlinked ".git" entries, and external
+// linked worktrees are skipped without descending into them.
 func DiscoverChildRepoScopeDirs(ctx context.Context, gitClient *git.Client, rootDir string) ChildRepoDiscovery {
 	if rootDir == "" {
 		return ChildRepoDiscovery{}
@@ -350,7 +350,7 @@ func DiscoverChildRepoScopeDirs(ctx context.Context, gitClient *git.Client, root
 
 	var walk func(dir string, depth int)
 	walk = func(dir string, depth int) {
-		if ctx != nil && ctx.Err() != nil {
+		if ctx.Err() != nil {
 			res.Partial = true
 			return
 		}
@@ -373,18 +373,21 @@ func DiscoverChildRepoScopeDirs(ctx context.Context, gitClient *git.Client, root
 			}
 			child := filepath.Join(dir, name)
 			if dotGitInfo, statErr := os.Lstat(filepath.Join(child, ".git")); statErr == nil {
-				if dotGitInfo.IsDir() {
-					repoCount++
-					addDir(child)
-					if worktrees, wtErr := listWorktreePaths(ctx, gitClient, child); wtErr == nil {
-						for _, wt := range worktrees {
-							addDir(wt)
-						}
+				if !dotGitInfo.IsDir() {
+					// Skip gitfiles (linked worktrees or stale .git files) and
+					// symlinked .git entries without descending into them.
+					continue
+				}
+				repoCount++
+				addDir(child)
+				if worktrees, wtErr := listWorktreePaths(ctx, gitClient, child); wtErr == nil {
+					for _, wt := range worktrees {
+						addDir(wt)
 					}
 				}
-				// Stop descending at any .git boundary (repo dir, linked
-				// worktree gitfile, stale gitfile, or symlinked .git).
-				continue
+				// Continue scanning subdirectories of standalone repositories so
+				// nested standalone repositories (e.g. work/outer/nested/.git)
+				// are also inspected; skippedChildWalkDirs excludes ".git".
 			}
 			if depth >= maxChildRepoWalkDepth {
 				res.Partial = true

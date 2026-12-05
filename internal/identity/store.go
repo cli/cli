@@ -570,9 +570,8 @@ func (s *Store) SetBindingIfIdentityUnchanged(ctx context.Context, b Binding, ex
 	if err != nil {
 		return err
 	}
-	if id.Name != expected.Name || id.Host != expected.Host || id.Account != expected.Account {
-		return fmt.Errorf("%w: identity %q changed from %s (%s) to %s (%s); retry the command",
-			ErrIdentityChanged, b.Identity, expected.Host, expected.Account, id.Host, id.Account)
+	if id != expected {
+		return errIdentityChanged(b.Identity, expected, id)
 	}
 	return s.applyBindingLocked(ctx, id, b, nil)
 }

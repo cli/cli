@@ -3,18 +3,12 @@ package use
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/cli/cli/v2/internal/authresolve"
 	idstore "github.com/cli/cli/v2/internal/identity"
 	"github.com/cli/cli/v2/internal/tableprinter"
 	"github.com/cli/cli/v2/pkg/cmdutil"
-)
-
-const (
-	statusLoggedIn  = "logged in"
-	statusLoggedOut = "logged out"
 )
 
 type bindingExport struct {
@@ -31,14 +25,7 @@ func (e bindingExport) ExportData(fields []string) map[string]any {
 }
 
 func viewRun(ctx context.Context, opts *UseOptions) error {
-	var flagHost string
-	if opts.Hostname != "" {
-		var err error
-		flagHost, err = idstore.NormalizeHost(opts.Hostname)
-		if err != nil {
-			return cmdutil.FlagErrorWrap(err)
-		}
-	}
+	flagHost := opts.Hostname
 
 	cfg, err := opts.Config()
 	if err != nil {
@@ -46,49 +33,52 @@ func viewRun(ctx context.Context, opts *UseOptions) error {
 	}
 	authCfg := cfg.Authentication()
 
-	store := opts.Store
-	snap, err := store.LoadSnapshot(ctx)
+	sp := idstore.NewScopeProvider(opts.Store, opts.GitClient, opts.Cwd)
+	allHosts, err := sp.BoundHosts(ctx)
 	if err != nil {
 		return err
 	}
 
-	hostSet := map[string]struct{}{}
-	for _, b := range snap.Bindings {
-		if flagHost != "" && !strings.EqualFold(b.Host, flagHost) {
+	var hosts []string
+	for _, h := range allHosts {
+		if flagHost != "" && !strings.EqualFold(h, flagHost) {
 			continue
 		}
-		hostSet[b.Host] = struct{}{}
-	}
-	hosts := make([]string, 0, len(hostSet))
-	for h := range hostSet {
 		hosts = append(hosts, h)
 	}
-	slices.Sort(hosts)
 
-	rows := make([]bindingExport, 0, len(hosts))
-	if len(hosts) > 0 {
-		sp := idstore.NewScopeProvider(store, opts.GitClient, opts.Cwd)
-		for _, host := range hosts {
-			match, ok, err := sp.ResolveScope(ctx, host)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				continue
-			}
-			rows = append(rows, bindingExport{
+	type viewRow struct {
+		export bindingExport
+		source authresolve.Source
+	}
+	rows := make([]viewRow, 0, len(hosts))
+	for _, host := range hosts {
+		match, ok, err := sp.ResolveScope(ctx, host)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			continue
+		}
+		rows = append(rows, viewRow{
+			export: bindingExport{
 				Identity: match.Identity,
 				Host:     match.Host,
 				Account:  match.Account,
-				Kind:     scopeKindFromSource(match.Source),
+				Kind:     match.Source.ScopeLabel(),
 				Path:     match.ScopePath,
 				LoggedIn: authresolve.IsAccountLoggedIn(authCfg, match.Host, match.Account),
-			})
-		}
+			},
+			source: match.Source,
+		})
 	}
 
 	if opts.Exporter != nil {
-		return opts.Exporter.Write(opts.IO, rows)
+		exports := make([]bindingExport, len(rows))
+		for i, r := range rows {
+			exports[i] = r.export
+		}
+		return opts.Exporter.Write(opts.IO, exports)
 	}
 
 	if len(rows) == 0 {
@@ -99,13 +89,14 @@ func viewRun(ctx context.Context, opts *UseOptions) error {
 	}
 
 	cs := opts.IO.ColorScheme()
-	for i, row := range rows {
+	for i, r := range rows {
+		row := r.export
 		if i > 0 {
 			fmt.Fprintln(opts.IO.Out)
 		}
-		statusText := cs.Green(statusLoggedIn)
+		statusText := cs.Green(idstore.StatusLoggedIn)
 		if !row.LoggedIn {
-			statusText = cs.Yellow(statusLoggedOut)
+			statusText = cs.Yellow(idstore.StatusLoggedOut)
 		}
 		fmt.Fprintf(opts.IO.Out, "Identity: %s\n", cs.Bold(row.Identity))
 		fmt.Fprintf(opts.IO.Out, "Host:     %s\n", row.Host)
@@ -114,14 +105,8 @@ func viewRun(ctx context.Context, opts *UseOptions) error {
 		fmt.Fprintf(opts.IO.Out, "Scope:    %s\n", row.Kind)
 		fmt.Fprintf(opts.IO.Out, "Path:     %s\n", row.Path)
 		if !row.LoggedIn {
-			var src authresolve.Source
-			if row.Kind == string(idstore.ScopeRepository) {
-				src = authresolve.SourceBindingRepository
-			} else if row.Kind == string(idstore.ScopeDirectory) {
-				src = authresolve.SourceBindingDirectory
-			}
 			fmt.Fprintf(opts.IO.ErrOut, "%s Account %s is not logged in on %[3]s; run `gh auth login --hostname %[3]s` or `%[4]s`.\n",
-				cs.WarningIcon(), cs.Bold(row.Account), row.Host, authresolve.FormatUnsetCommand(src, row.Path, row.Host))
+				cs.WarningIcon(), cs.Bold(row.Account), row.Host, authresolve.FormatUnsetCommand(r.source, row.Path, row.Host))
 		}
 	}
 
@@ -129,14 +114,7 @@ func viewRun(ctx context.Context, opts *UseOptions) error {
 }
 
 func listRun(ctx context.Context, opts *UseOptions) error {
-	var flagHost string
-	if opts.Hostname != "" {
-		var err error
-		flagHost, err = idstore.NormalizeHost(opts.Hostname)
-		if err != nil {
-			return cmdutil.FlagErrorWrap(err)
-		}
-	}
+	flagHost := opts.Hostname
 
 	cfg, err := opts.Config()
 	if err != nil {
@@ -144,8 +122,7 @@ func listRun(ctx context.Context, opts *UseOptions) error {
 	}
 	authCfg := cfg.Authentication()
 
-	store := opts.Store
-	snap, err := store.LoadSnapshot(ctx)
+	snap, err := opts.Store.LoadSnapshotReadOnly()
 	if err != nil {
 		return err
 	}
@@ -154,6 +131,9 @@ func listRun(ctx context.Context, opts *UseOptions) error {
 	for _, b := range snap.Bindings {
 		if flagHost != "" && !strings.EqualFold(b.Host, flagHost) {
 			continue
+		}
+		if idErr, failed := snap.IdentityErrs[b.Identity]; failed {
+			return fmt.Errorf("loading bound identity %q for %s: %w", b.Identity, b.Path, idErr)
 		}
 		id := snap.Identities[b.Identity]
 		loggedIn := id.Account != "" && authresolve.IsAccountLoggedIn(authCfg, b.Host, id.Account)
@@ -193,23 +173,12 @@ func listRun(ctx context.Context, opts *UseOptions) error {
 		tp.AddField(row.Kind)
 		tp.AddField(row.Path)
 		if row.LoggedIn {
-			tp.AddField(statusLoggedIn, tableprinter.WithColor(cs.Green))
+			tp.AddField(idstore.StatusLoggedIn, tableprinter.WithColor(cs.Green))
 		} else {
-			tp.AddField(statusLoggedOut, tableprinter.WithColor(cs.Yellow))
+			tp.AddField(idstore.StatusLoggedOut, tableprinter.WithColor(cs.Yellow))
 		}
 		tp.EndRow()
 	}
 
 	return tp.Render()
-}
-
-func scopeKindFromSource(src authresolve.Source) string {
-	switch src {
-	case authresolve.SourceBindingRepository:
-		return string(idstore.ScopeRepository)
-	case authresolve.SourceBindingDirectory:
-		return string(idstore.ScopeDirectory)
-	default:
-		return string(src)
-	}
 }

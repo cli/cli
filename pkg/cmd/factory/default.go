@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"os"
 	"regexp"
 	"sync"
 	"time"
@@ -53,7 +54,7 @@ func New(appVersion string, invokingAgent string, cfgFunc func() (gh.Config, err
 		GhPath:    f.ExecutablePath,
 		GitClient: f.GitClient,
 	})
-	f.AccountResolver.SetScopeProvider(identity.NewScopeProvider(f.IdentityStore, f.GitClient, nil))
+	f.AccountResolver.SetScopeProvider(identity.NewScopeProvider(f.IdentityStore, f.GitClient, os.Getwd))
 	f.Remotes = remotesFunc(f) // Depends on Config, and GitClient
 	f.BaseRepo = BaseRepoFunc(f.Remotes)
 	f.Prompter = newPrompter(f)              // Depends on Config and IOStreams

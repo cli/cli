@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 
 	"github.com/MakeNowJust/heredoc"
@@ -56,19 +55,19 @@ var bindingJSONFields = []string{
 // NewCmdUse returns the `gh auth use` command.
 func NewCmdUse(f *cmdutil.Factory, runF func(*UseOptions) error) *cobra.Command {
 	opts := &UseOptions{
-		IO:               f.IOStreams,
-		Config:           f.Config,
-		GitClient:        f.GitClient,
-		Store:            f.IdentityStore,
-		Prompter:         f.Prompter,
-		Cwd:              os.Getwd,
+		IO:        f.IOStreams,
+		Config:    f.Config,
+		GitClient: f.GitClient,
+		Store:     f.IdentityStore,
+		Prompter:  f.Prompter,
+		Cwd:       os.Getwd,
 		RepoRemoteHosts: func(ctx context.Context, gc *git.Client, dir string) ([]string, error) {
 			return idstore.RepoRemoteHosts(ctx, gc, dir, ghssh.NewTranslator())
 		},
 		DetectSSHRemotes: func(ctx context.Context, gc *git.Client, dir, host string) ([]idstore.SSHRemote, error) {
 			return idstore.DetectSSHRemotes(ctx, gc, dir, host, ghssh.NewTranslator())
 		},
-		InspectHelpers:   idstore.InspectCredentialHelpers,
+		InspectHelpers: idstore.InspectCredentialHelpers,
 	}
 
 	cmd := &cobra.Command{
@@ -121,8 +120,15 @@ func NewCmdUse(f *cmdutil.Factory, runF func(*UseOptions) error) *cobra.Command 
 				opts.Target = args[0]
 			}
 
-			if cmd.Flags().Changed("hostname") && strings.TrimSpace(opts.Hostname) == "" {
-				return cmdutil.FlagErrorf("`--hostname` cannot be empty")
+			if cmd.Flags().Changed("hostname") {
+				if strings.TrimSpace(opts.Hostname) == "" {
+					return cmdutil.FlagErrorf("`--hostname` cannot be empty")
+				}
+				normHost, err := idstore.NormalizeHost(opts.Hostname)
+				if err != nil {
+					return cmdutil.FlagErrorWrap(err)
+				}
+				opts.Hostname = normHost
 			}
 			if cmd.Flags().Changed("directory") && strings.TrimSpace(opts.Directory) == "" {
 				return cmdutil.FlagErrorf("`--directory` cannot be empty")
@@ -181,69 +187,29 @@ func useRun(opts *UseOptions) error {
 	}
 }
 
-func resolveCwd(opts *UseOptions) (string, error) {
-	if opts.Cwd != nil {
-		return opts.Cwd()
-	}
-	return os.Getwd()
-}
-
 func resolveDirectoryArg(opts *UseOptions) (string, error) {
-	cwd, err := resolveCwd(opts)
+	dir := opts.Directory
+	if filepath.IsAbs(dir) {
+		return dir, nil
+	}
+	// On Windows, a drive-relative path (such as `C:work` or `C:`) has a
+	// non-empty volume name without being absolute; resolve it via filepath.Abs
+	// instead of joining it onto cwd.
+	if filepath.VolumeName(dir) != "" {
+		return filepath.Abs(dir)
+	}
+	cwd, err := opts.Cwd()
 	if err != nil {
 		return "", err
 	}
-	return resolveDirectoryPath(runtime.GOOS == "windows", cwd, opts.Directory)
-}
-
-func resolveDirectoryPath(isWindows bool, cwd, dir string) (string, error) {
-	if !isWindows {
-		if strings.HasPrefix(dir, "/") {
-			return dir, nil
-		}
-		if strings.HasSuffix(cwd, "/") {
-			return cwd + dir, nil
-		}
-		// Preserve physical ".." resolution through symlinks (avoid lexical filepath.Join).
-		return cwd + "/" + dir, nil
+	// On Windows, a rooted path without a drive/UNC prefix (such as `\work`)
+	// resolves against cwd's volume name.
+	if vol := filepath.VolumeName(cwd); vol != "" && (strings.HasPrefix(dir, `\`) || strings.HasPrefix(dir, "/")) {
+		return vol + dir, nil
 	}
-
-	// UNC paths (\\server\share\...) and drive-rooted absolute paths (C:\... or C:/...)
-	// are already absolute.
-	if strings.HasPrefix(dir, `\\`) || strings.HasPrefix(dir, "//") {
-		return dir, nil
-	}
-	dirVol := windowsVolumePrefix(dir)
-	if dirVol != "" {
-		rest := dir[len(dirVol):]
-		if strings.HasPrefix(rest, `\`) || strings.HasPrefix(rest, "/") {
-			return dir, nil
-		}
-		// Drive-relative path such as "C:work".
-		if runtime.GOOS == "windows" {
-			return filepath.Abs(dir)
-		}
-		if strings.EqualFold(dirVol, windowsVolumePrefix(cwd)) {
-			if strings.HasSuffix(cwd, `\`) || strings.HasSuffix(cwd, "/") {
-				return cwd + rest, nil
-			}
-			return cwd + `\` + rest, nil
-		}
-		return dirVol + `\` + rest, nil
-	}
-	// Rooted path without drive letter (such as "\work" or "/work"): prepend cwd's drive/volume.
-	if strings.HasPrefix(dir, `\`) || strings.HasPrefix(dir, "/") {
-		return windowsVolumePrefix(cwd) + dir, nil
-	}
-	if strings.HasSuffix(cwd, `\`) || strings.HasSuffix(cwd, "/") {
+	if strings.HasSuffix(cwd, string(filepath.Separator)) || strings.HasSuffix(cwd, "/") {
 		return cwd + dir, nil
 	}
-	return cwd + `\` + dir, nil
-}
-
-func windowsVolumePrefix(p string) string {
-	if len(p) >= 2 && p[1] == ':' && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) {
-		return p[:2]
-	}
-	return ""
+	// Preserve physical ".." resolution through symlinks (avoid lexical filepath.Join).
+	return cwd + string(filepath.Separator) + dir, nil
 }

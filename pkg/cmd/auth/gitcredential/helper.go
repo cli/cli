@@ -129,9 +129,7 @@ func helperRun(opts *CredentialOptions) error {
 	if !explicitOverride && !hasEnvToken {
 		boundMatch, hasBound, boundErr = resolveBoundScopeForGitHost(ctx, opts.Resolver.ScopeProvider(), opts.Config, lookupHost)
 		if boundErr != nil {
-			fmt.Fprint(opts.IO.Out, "quit=true\n")
-			fmt.Fprintln(opts.IO.ErrOut, boundErr)
-			return cmdutil.SilentError
+			return failClosedError(opts.IO, boundErr)
 		}
 	}
 
@@ -144,48 +142,40 @@ func helperRun(opts *CredentialOptions) error {
 		// A persistent binding applies to this host: reject conflicting URL
 		// usernames (such as https://alice@host/... inside a bob-bound repo)
 		// and fail closed whenever the bound account has no usable credential.
-		if wants["username"] != "" &&
+		urlUserConflictsWithBinding := wants["username"] != "" &&
 			!strings.EqualFold(wants["username"], tokenUser) &&
-			!strings.EqualFold(wants["username"], boundMatch.Account) {
-			fmt.Fprint(opts.IO.Out, "quit=true\n")
-			fmt.Fprintf(opts.IO.ErrOut,
-				"remote URL username conflicts with bound identity %q (%s account %s); update the remote URL or run `%s`\n",
+			!strings.EqualFold(wants["username"], boundMatch.Account)
+		if urlUserConflictsWithBinding {
+			return failClosedError(opts.IO, fmt.Errorf(
+				"remote URL username conflicts with bound identity %q (%s account %s); update the remote URL or run `%s`",
 				boundMatch.Identity, boundMatch.Host, boundMatch.Account,
 				authresolve.FormatUnsetCommand(boundMatch.Source, boundMatch.ScopePath, boundMatch.Host),
-			)
-			return cmdutil.SilentError
+			))
 		}
 
 		// Resolve directly against boundMatch.Host so a subdomain binding
 		// (such as gist.github.com) never falls back to a parent host's credentials.
 		res, err = resolveDirectGitHost(ctx, opts.Resolver, boundMatch.Host)
 		if err != nil {
-			fmt.Fprint(opts.IO.Out, "quit=true\n")
 			if expiredErr, ok := errors.AsType[*authresolve.ExpiredTokenError](err); ok {
-				fmt.Fprintf(opts.IO.ErrOut, "the token for %s has expired; please run 'gh auth login' to re-authenticate\n", expiredErr.Host)
-				return cmdutil.SilentError
+				return reportExpiredToken(opts.IO, expiredErr.Host, true)
 			}
-			fmt.Fprintln(opts.IO.ErrOut, err)
-			return cmdutil.SilentError
+			return failClosedError(opts.IO, err)
 		}
 		if res.RefreshStatus == gh.RefreshStatusExpired {
-			fmt.Fprint(opts.IO.Out, "quit=true\n")
-			fmt.Fprintf(opts.IO.ErrOut, "the token for %s has expired; please run 'gh auth login' to re-authenticate\n", res.Host)
-			return cmdutil.SilentError
+			return reportExpiredToken(opts.IO, res.Host, true)
 		}
-		if res.Credential.Token == "" ||
-			(res.Source != authresolve.SourceEnvToken &&
-				(!strings.EqualFold(res.Host, boundMatch.Host) || !strings.EqualFold(res.Account, boundMatch.Account))) {
-			boundMissing := &authresolve.BoundAccountMissingError{
+		boundCredentialMismatch := res.Credential.Token == "" ||
+			!strings.EqualFold(res.Host, boundMatch.Host) ||
+			!strings.EqualFold(res.Account, boundMatch.Account)
+		if boundCredentialMismatch {
+			return failClosedError(opts.IO, &authresolve.BoundAccountMissingError{
 				Host:      boundMatch.Host,
 				Account:   boundMatch.Account,
 				Identity:  boundMatch.Identity,
 				Source:    boundMatch.Source,
 				ScopePath: boundMatch.ScopePath,
-			}
-			fmt.Fprint(opts.IO.Out, "quit=true\n")
-			fmt.Fprintln(opts.IO.ErrOut, boundMissing)
-			return cmdutil.SilentError
+			})
 		}
 	} else if useGitRequestedUser {
 		// Unbound repository/directory with an explicit username in Git:
@@ -200,8 +190,7 @@ func helperRun(opts *CredentialOptions) error {
 		res, err = resolveGitHost(ctx, userResolver, opts.Config, lookupHost)
 		if err != nil {
 			if expiredErr, ok := errors.AsType[*authresolve.ExpiredTokenError](err); ok {
-				fmt.Fprintf(opts.IO.ErrOut, "the token for %s has expired; please run 'gh auth login' to re-authenticate\n", expiredErr.Host)
-				return cmdutil.SilentError
+				return reportExpiredToken(opts.IO, expiredErr.Host, false)
 			}
 			if notFound, ok := errors.AsType[*authresolve.AccountNotFoundError](err); ok {
 				// Legacy single-account hosts.yml entries store user + oauth_token
@@ -211,8 +200,7 @@ func helperRun(opts *CredentialOptions) error {
 					res, err = resolveGitHost(ctx, opts.Resolver, opts.Config, lookupHost)
 					if err != nil {
 						if expiredErr, ok := errors.AsType[*authresolve.ExpiredTokenError](err); ok {
-							fmt.Fprintf(opts.IO.ErrOut, "the token for %s has expired; please run 'gh auth login' to re-authenticate\n", expiredErr.Host)
-							return cmdutil.SilentError
+							return reportExpiredToken(opts.IO, expiredErr.Host, false)
 						}
 						fmt.Fprintln(opts.IO.ErrOut, err)
 						return cmdutil.SilentError
@@ -229,36 +217,31 @@ func helperRun(opts *CredentialOptions) error {
 		res, err = resolveGitHost(ctx, opts.Resolver, opts.Config, lookupHost)
 		if err != nil {
 			_, isBoundMissing := errors.AsType[*authresolve.BoundAccountMissingError](err)
-			if explicitOverride || isBoundMissing {
-				// Tell git credential fill to stop immediately when an explicit
-				// account selection or persistent scope binding fails.
-				fmt.Fprint(opts.IO.Out, "quit=true\n")
-			}
+			failClosed := explicitOverride || isBoundMissing
 			if expiredErr, ok := errors.AsType[*authresolve.ExpiredTokenError](err); ok {
-				fmt.Fprintf(opts.IO.ErrOut, "the token for %s has expired; please run 'gh auth login' to re-authenticate\n", expiredErr.Host)
-				return cmdutil.SilentError
+				return reportExpiredToken(opts.IO, expiredErr.Host, failClosed)
+			}
+			if failClosed {
+				return failClosedError(opts.IO, err)
 			}
 			fmt.Fprintln(opts.IO.ErrOut, err)
 			return cmdutil.SilentError
 		}
 		// If an explicit GH_ACCOUNT override returned no credential because
 		// all accounts on a bound GHES host were logged out, fail closed.
-		if explicitOverride && !hasEnvToken && res.Credential.Token == "" && res.RefreshStatus != gh.RefreshStatusExpired {
+		overrideFoundNoCredential := explicitOverride && !hasEnvToken && res.Credential.Token == "" && res.RefreshStatus != gh.RefreshStatusExpired
+		if overrideFoundNoCredential {
 			boundForOverride, hasBoundForOverride, overrideBoundErr := resolveBoundScopeForGitHost(ctx, opts.Resolver.ScopeProvider(), opts.Config, lookupHost)
 			if overrideBoundErr != nil {
-				fmt.Fprint(opts.IO.Out, "quit=true\n")
-				fmt.Fprintln(opts.IO.ErrOut, overrideBoundErr)
-				return cmdutil.SilentError
+				return failClosedError(opts.IO, overrideBoundErr)
 			}
 			if hasBoundForOverride {
 				sel := opts.Resolver.Selection()
-				fmt.Fprint(opts.IO.Out, "quit=true\n")
-				fmt.Fprintln(opts.IO.ErrOut, &authresolve.AccountNotFoundError{
+				return failClosedError(opts.IO, &authresolve.AccountNotFoundError{
 					Host:    boundForOverride.Host,
 					Account: sel.Account,
 					Source:  sel.Source,
 				})
-				return cmdutil.SilentError
 			}
 		}
 	}
@@ -267,11 +250,7 @@ func helperRun(opts *CredentialOptions) error {
 	// A rejected refresh token can only be recovered by re-authenticating. Notify the user on
 	// stderr, which git surfaces, and hand git no credential rather than one that is already dead.
 	if res.RefreshStatus == gh.RefreshStatusExpired {
-		if explicitOverride || res.Source == authresolve.SourceBindingRepository || res.Source == authresolve.SourceBindingDirectory {
-			fmt.Fprint(opts.IO.Out, "quit=true\n")
-		}
-		fmt.Fprintf(opts.IO.ErrOut, "the token for %s has expired; please run 'gh auth login' to re-authenticate\n", res.Host)
-		return cmdutil.SilentError
+		return reportExpiredToken(opts.IO, res.Host, explicitOverride || res.Source.IsBinding())
 	}
 	gotToken := cred.Token
 	var gotUser string
@@ -347,14 +326,28 @@ func hasAuthorityHost(hostPort string) bool {
 	return strings.TrimSpace(h) != ""
 }
 
-// normalizeHTTPSLookupHost strips an explicit default HTTPS port (numeric 443)
+func failClosedError(ios *iostreams.IOStreams, err error) error {
+	fmt.Fprint(ios.Out, "quit=true\n")
+	fmt.Fprintln(ios.ErrOut, err)
+	return cmdutil.SilentError
+}
+
+func reportExpiredToken(ios *iostreams.IOStreams, host string, quit bool) error {
+	if quit {
+		fmt.Fprint(ios.Out, "quit=true\n")
+	}
+	fmt.Fprintf(ios.ErrOut, "the token for %s has expired; please run 'gh auth login' to re-authenticate\n", host)
+	return cmdutil.SilentError
+}
+
+// normalizeHTTPSLookupHost strips an explicit default HTTPS port (443)
 // from hostPort for account and scope lookup.
 func normalizeHTTPSLookupHost(hostPort string) string {
 	h, port, err := net.SplitHostPort(hostPort)
 	if err != nil {
 		return hostPort
 	}
-	if n, convErr := strconv.Atoi(port); convErr == nil && n == 443 {
+	if p, err := strconv.Atoi(port); err == nil && p == 443 {
 		return h
 	}
 	return hostPort
@@ -379,11 +372,9 @@ func hasAuthoritativeEnvToken(fullConfig func() (gh.Config, error), lookupHost s
 			return true
 		}
 	}
-	if strings.HasPrefix(strings.ToLower(lookupHost), "gist.") {
-		if stripped := lookupHost[len("gist."):]; stripped != "" {
-			if _, ok := auth.EnvToken(stripped); ok {
-				return true
-			}
+	if parent, ok := authresolve.GistParentHost(lookupHost); ok {
+		if _, ok := auth.EnvToken(parent); ok {
+			return true
 		}
 	}
 	return false
@@ -400,12 +391,10 @@ func gitCredentialHostCandidates(fullConfig func() (gh.Config, error), lookupHos
 	if norm := ghauth.NormalizeHostname(lookupHost); norm != "" && !strings.EqualFold(norm, lookupHost) {
 		candidates = append(candidates, norm)
 	}
-	if strings.HasPrefix(strings.ToLower(lookupHost), "gist.") {
-		if stripped := lookupHost[len("gist."):]; stripped != "" && !slices.ContainsFunc(candidates, func(c string) bool {
-			return strings.EqualFold(c, stripped)
-		}) {
-			candidates = append(candidates, stripped)
-		}
+	if parent, ok := authresolve.GistParentHost(lookupHost); ok && !slices.ContainsFunc(candidates, func(c string) bool {
+		return strings.EqualFold(c, parent)
+	}) {
+		candidates = append(candidates, parent)
 	}
 	return candidates
 }
@@ -414,7 +403,7 @@ func gitCredentialHostCandidates(fullConfig func() (gh.Config, error), lookupHos
 // directory for lookupHost (or its parent host when gist.<host> is not directly
 // configured in hosts.yml/keyring).
 func resolveBoundScopeForGitHost(ctx context.Context, sp authresolve.ScopeProvider, fullConfig func() (gh.Config, error), lookupHost string) (authresolve.ScopeMatch, bool, error) {
-	if sp == nil || lookupHost == "" {
+	if lookupHost == "" {
 		return authresolve.ScopeMatch{}, false, nil
 	}
 	for _, h := range gitCredentialHostCandidates(fullConfig, lookupHost) {
@@ -472,23 +461,23 @@ func hasDirectConfiguredHost(fullConfig func() (gh.Config, error), host string) 
 // api_host applies only to API requests.
 func resolveGitHost(ctx context.Context, resolver *authresolve.Resolver, fullConfig func() (gh.Config, error), host string) (authresolve.Resolution, error) {
 	res, err := resolveDirectGitHost(ctx, resolver, host)
-	if !strings.HasPrefix(strings.ToLower(host), "gist.") {
+	stripped, isGist := authresolve.GistParentHost(host)
+	if !isGist {
 		return res, err
 	}
 	// Do not fall back to the parent host on errors (such as expired tokens,
 	// missing selected accounts on a directly configured gist host, or storage
 	// errors), when a usable or expired credential was already resolved, when
-	// stripping leaves an empty host, when host already normalizes to the
-	// stripped host (for example gist.github.com -> github.com), or when
-	// gist.<host> has a direct configured/unreadable entry of its own.
+	// host already normalizes to the stripped host (for example
+	// gist.github.com -> github.com), or when gist.<host> has a direct
+	// configured/unreadable entry of its own.
 	if err != nil {
 		return authresolve.Resolution{}, err
 	}
 	if res.Credential.Token != "" || res.RefreshStatus == gh.RefreshStatusExpired {
 		return res, nil
 	}
-	stripped := host[len("gist."):]
-	if stripped == "" || strings.EqualFold(ghauth.NormalizeHostname(host), ghauth.NormalizeHostname(stripped)) {
+	if strings.EqualFold(ghauth.NormalizeHostname(host), ghauth.NormalizeHostname(stripped)) {
 		return res, nil
 	}
 	if hasDirectConfiguredHost(fullConfig, host) {

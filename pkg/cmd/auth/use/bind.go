@@ -24,15 +24,7 @@ func bindRun(ctx context.Context, opts *UseOptions) error {
 	if target == "" {
 		return cmdutil.FlagErrorf("identity or account name cannot be empty")
 	}
-
-	var flagHost string
-	if opts.Hostname != "" {
-		var err error
-		flagHost, err = idstore.NormalizeHost(opts.Hostname)
-		if err != nil {
-			return cmdutil.FlagErrorWrap(err)
-		}
-	}
+	flagHost := opts.Hostname
 
 	// 1. Resolve target scope first (read-only) so repo remote hosts can inform
 	// hybrid host selection when binding a repository without --hostname.
@@ -41,6 +33,7 @@ func bindRun(ctx context.Context, opts *UseOptions) error {
 		scopePath              string
 		repoDir                string
 		inspectDirs            []string
+		childScopeDirs         []string
 		partialChildInspection bool
 	)
 	if opts.Directory != "" {
@@ -55,10 +48,11 @@ func bindRun(ctx context.Context, opts *UseOptions) error {
 		scopeKind = idstore.ScopeDirectory
 		scopePath = canonDir
 		discovery := idstore.DiscoverChildRepoScopeDirs(ctx, opts.GitClient, canonDir)
-		inspectDirs = append([]string{canonDir}, discovery.ScopeDirs...)
+		inspectDirs = []string{canonDir}
+		childScopeDirs = discovery.ScopeDirs
 		partialChildInspection = discovery.Partial
 	} else {
-		cwd, err := resolveCwd(opts)
+		cwd, err := opts.Cwd()
 		if err != nil {
 			return err
 		}
@@ -103,11 +97,23 @@ func bindRun(ctx context.Context, opts *UseOptions) error {
 
 	// 4. Inspect Git >= 2.26 and effective Git credential helpers before any
 	// disk write (blocking conflicts fail; overridable helpers warn and ask).
-	inspectHelpers := opts.InspectHelpers
-	if inspectHelpers == nil {
-		inspectHelpers = idstore.InspectCredentialHelpers
+	// For directory scopes, skip child repositories already governed for
+	// resolvedID.Host by a repository binding or a strictly deeper directory
+	// binding, since the new parent binding will not take precedence there.
+	if scopeKind == idstore.ScopeDirectory && len(childScopeDirs) > 0 {
+		existingBindings, err := store.ListBindings()
+		if err != nil {
+			return err
+		}
+		for _, childDir := range childScopeDirs {
+			if idstore.HasMoreSpecificBinding(ctx, opts.GitClient, existingBindings, resolvedID.Host, scopePath, childDir) {
+				continue
+			}
+			inspectDirs = append(inspectDirs, childDir)
+		}
 	}
-	report, err := inspectHelpers(ctx, store, opts.GitClient, idstore.InspectOptions{
+
+	report, err := opts.InspectHelpers(ctx, store, opts.GitClient, idstore.InspectOptions{
 		Host:      resolvedID.Host,
 		Account:   resolvedID.Account,
 		ScopeDirs: inspectDirs,
@@ -123,7 +129,7 @@ func bindRun(ctx context.Context, opts *UseOptions) error {
 	}
 	if len(report.Blocking) > 0 {
 		fmt.Fprintf(opts.IO.ErrOut, "%s Cannot bind %s for %s because conflicting Git credential settings take precedence:\n",
-			cs.FailureIcon(), scopeKindLabel(scopeKind), resolvedID.Host)
+			cs.FailureIcon(), string(scopeKind), resolvedID.Host)
 		for _, c := range report.Blocking {
 			safeKey := sanitizeCredentialKey(c.Key)
 			if strings.HasSuffix(c.Key, ".helper") {
@@ -180,7 +186,7 @@ func bindRun(ctx context.Context, opts *UseOptions) error {
 			cs.Bold(fmt.Sprintf("gh auth identity view %s", created.Name)),
 			cs.Bold(fmt.Sprintf("gh auth identity delete %s", created.Name)))
 		fmt.Fprintf(opts.IO.ErrOut, "%s Bound %s (%s) to identity %s (%s account %s)\n",
-			cs.SuccessIcon(), scopeKindLabel(scopeKind), scopePath, cs.Bold(created.Name), created.Host, cs.Bold(created.Account))
+			cs.SuccessIcon(), string(scopeKind), scopePath, cs.Bold(created.Name), created.Host, cs.Bold(created.Account))
 		return nil
 	}
 
@@ -188,7 +194,7 @@ func bindRun(ctx context.Context, opts *UseOptions) error {
 		return err
 	}
 	fmt.Fprintf(opts.IO.ErrOut, "%s Bound %s (%s) to identity %s (%s account %s)\n",
-		cs.SuccessIcon(), scopeKindLabel(scopeKind), scopePath, cs.Bold(resolvedID.Name), resolvedID.Host, cs.Bold(resolvedID.Account))
+		cs.SuccessIcon(), string(scopeKind), scopePath, cs.Bold(resolvedID.Name), resolvedID.Host, cs.Bold(resolvedID.Account))
 	return nil
 }
 
@@ -297,9 +303,9 @@ func resolveHostForHybridAccount(
 }
 
 // mapRemoteHostsForHybridAccount normalizes repository remote hosts and maps
-// gist.github.com clones back to github.com when gist.github.com is not
-// independently configured in hosts.yml. Non-default ports (such as :8443)
-// are rejected.
+// distinct gist subdomains (such as gist.github.com and gist.<tenant>.ghe.com)
+// back to their parent host when the gist host is not independently configured.
+// Non-default ports (such as :8443) are rejected.
 func mapRemoteHostsForHybridAccount(authCfg gh.AuthConfig, hosts []string) ([]string, error) {
 	seen := map[string]struct{}{}
 	var out []string
@@ -308,8 +314,10 @@ func mapRemoteHostsForHybridAccount(authCfg gh.AuthConfig, hosts []string) ([]st
 		if err != nil {
 			return nil, fmt.Errorf("invalid remote hostname %q: %w", raw, err)
 		}
-		if norm == "gist.github.com" && !hasDirectHostAccounts(authCfg, norm) {
-			norm = "github.com"
+		if parent, ok := authresolve.GistParentHost(norm); ok && !authCfg.HasStoredHostConfig(norm) {
+			if gistHost, hasGist := idstore.GistCredentialHost(parent); hasGist && gistHost == norm {
+				norm = parent
+			}
 		}
 		if _, exists := seen[norm]; exists {
 			continue
@@ -319,13 +327,6 @@ func mapRemoteHostsForHybridAccount(authCfg gh.AuthConfig, hosts []string) ([]st
 	}
 	slices.Sort(out)
 	return out, nil
-}
-
-func hasDirectHostAccounts(authCfg gh.AuthConfig, host string) bool {
-	if len(authresolve.LoggedInUsersForHost(authCfg, host)) > 0 {
-		return true
-	}
-	return authresolve.ActiveUserForHost(authCfg, host) != ""
 }
 
 func detectSSHAcrossWorktrees(
@@ -440,15 +441,4 @@ func formatSSHRefusalError(host string, remotes []idstore.SSHRemote) error {
 	}
 	b.WriteString("\nSwitch the remote URL to HTTPS to use Core HTTPS identity bindings.")
 	return errors.New(b.String())
-}
-
-func scopeKindLabel(kind idstore.ScopeKind) string {
-	switch kind {
-	case idstore.ScopeRepository:
-		return "repository"
-	case idstore.ScopeDirectory:
-		return "directory"
-	default:
-		return string(kind)
-	}
 }
