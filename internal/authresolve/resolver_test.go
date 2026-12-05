@@ -576,6 +576,66 @@ func TestResolverPrecedence(t *testing.T) {
 			host:      "github.com",
 			wantErrAs: new(*BoundAccountMissingError),
 		},
+		{
+			name:      "zero saved hosts rejects selected account on built-in github.com",
+			auth:      &fakeAuthProvider{},
+			selection: Selection{Account: "alice", Source: SourceFlag},
+			host:      "github.com",
+			wantErrAs: new(*AccountNotFoundError),
+		},
+		{
+			name:      "zero saved hosts rejects selected account on tenancy ghe.com host",
+			auth:      &fakeAuthProvider{},
+			selection: Selection{Account: "alice", Source: SourceFlag},
+			host:      "acme.ghe.com",
+			wantErrAs: new(*AccountNotFoundError),
+		},
+		{
+			name:       "zero saved hosts keeps external gist.githubusercontent.com anonymous when override is set",
+			auth:       &fakeAuthProvider{},
+			selection:  Selection{Account: "alice", Source: SourceFlag},
+			host:       "gist.githubusercontent.com",
+			wantHost:   "gist.githubusercontent.com",
+			wantSource: SourceActive,
+			wantToken:  "",
+		},
+		{
+			name: "GH_TOKEN through api_host gateway takes precedence over scope-provider error",
+			auth: &fakeAuthProvider{
+				envTokens:     map[string]gh.Credential{"github.com": {Token: "tok-env", Source: "GH_TOKEN"}},
+				apiHostToHost: map[string]string{"gateway.internal": "github.com"},
+			},
+			scope:      &stubScopeProvider{err: errors.New("scope store unavailable")},
+			host:       "gateway.internal",
+			wantHost:   "github.com",
+			wantSource: SourceEnvToken,
+			wantToken:  "tok-env",
+		},
+		{
+			name: "malformed refresh response from server still verifies and reuses stored token",
+			auth: &fakeAuthProvider{
+				activeUsers: map[string]string{"github.com": "alice"},
+				users:       map[string][]string{"github.com": {"alice", "bob"}},
+				userTokens: map[string]map[string]gh.Credential{
+					"github.com": {
+						"alice": {Token: "tok-alice", Source: gh.TokenSourceKeyring},
+						"bob":   {Token: "tok-bob-usable", Source: gh.TokenSourceKeyring, RefreshToken: "rtok"},
+					},
+				},
+				userStatus: map[string]map[string]gh.RefreshStatus{
+					"github.com": {"bob": gh.RefreshStatusFailed},
+				},
+				userErr: map[string]map[string]error{
+					"github.com": {"bob": errors.New("the server returned an invalid credential: access token is empty")},
+				},
+			},
+			selection:   Selection{Account: "bob", Source: SourceFlag},
+			host:        "github.com",
+			wantHost:    "github.com",
+			wantAccount: "bob",
+			wantSource:  SourceFlag,
+			wantToken:   "tok-bob-usable",
+		},
 	}
 
 	for _, tt := range tests {

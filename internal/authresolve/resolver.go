@@ -480,14 +480,19 @@ func resolveCanonicalHost(ctx context.Context, auth AuthProvider, host string, s
 			}
 		}
 	} else if scopeProvider != nil {
-		scopeMatch, matchedScope, scopeErr := scopeProvider.ResolveScope(ctx, normalized)
-		if scopeErr != nil {
-			return "", false, nil, scopeErr
-		}
-		if matchedScope && scopeMatchesHost(scopeMatch.Host, normalized) {
-			if matchedUser, found := matchSavedUser(auth.UsersForHost(normalized), scopeMatch.Account); found {
-				if cred, tokErr := auth.TokenForUser(normalized, matchedUser); tokErr == nil && cred.Token != "" {
-					return normalized, false, &scopeMatch, nil
+		// If the mapped host already has an authoritative env token (such as GH_TOKEN),
+		// skip querying scopeProvider on the gateway so a scope-provider error cannot
+		// block env-token authentication (matching direct host behavior).
+		if _, hasMappedEnv := auth.EnvToken(mapped); !hasMappedEnv {
+			scopeMatch, matchedScope, scopeErr := scopeProvider.ResolveScope(ctx, normalized)
+			if scopeErr != nil {
+				return "", false, nil, scopeErr
+			}
+			if matchedScope && scopeMatchesHost(scopeMatch.Host, normalized) {
+				if matchedUser, found := matchSavedUser(auth.UsersForHost(normalized), scopeMatch.Account); found {
+					if cred, tokErr := auth.TokenForUser(normalized, matchedUser); tokErr == nil && cred.Token != "" {
+						return normalized, false, &scopeMatch, nil
+					}
 				}
 			}
 		}
@@ -515,7 +520,7 @@ func isKnownHost(auth AuthProvider, host string, mappedViaAPIHost bool) bool {
 	if host == "" {
 		return false
 	}
-	if mappedViaAPIHost {
+	if mappedViaAPIHost || isBuiltInGitHubHost(host) {
 		return true
 	}
 	if len(auth.UsersForHost(host)) > 0 {
@@ -527,6 +532,12 @@ func isKnownHost(auth AuthProvider, host string, mappedViaAPIHost bool) bool {
 		return true
 	}
 	return hasActiveStoredCredential(auth, host)
+}
+
+func isBuiltInGitHubHost(host string) bool {
+	return strings.EqualFold(host, "github.com") ||
+		strings.EqualFold(host, "github.localhost") ||
+		ghauth.IsTenancy(host)
 }
 
 func scopeMatchesHost(scopeHost, canonicalHost string) bool {
@@ -607,6 +618,11 @@ func isCredentialStorageError(err error, status gh.RefreshStatus) bool {
 		}
 	}
 	msg := strings.ToLower(err.Error())
+	// A malformed response from the token refresh server leaves the local stored
+	// credential intact, so let lookupUserTokenStrict verify and retain it.
+	if strings.Contains(msg, "the server returned an invalid credential") {
+		return false
+	}
 	for _, sub := range []string{
 		"could not reload configuration",
 		"no refreshable credentials found",
