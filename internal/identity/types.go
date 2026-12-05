@@ -11,6 +11,13 @@ import (
 	ghauth "github.com/cli/go-gh/v2/pkg/auth"
 )
 
+const (
+	// StatusLoggedIn labels a saved identity or binding whose account is logged in.
+	StatusLoggedIn = "logged in"
+	// StatusLoggedOut labels a saved identity or binding whose account is not logged in.
+	StatusLoggedOut = "logged out"
+)
+
 // ScopeKind identifies whether a persistent binding targets a directory tree or
 // a repository family (main checkout and all linked worktrees).
 type ScopeKind string

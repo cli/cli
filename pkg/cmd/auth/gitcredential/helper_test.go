@@ -1401,6 +1401,46 @@ func Test_helperRun(t *testing.T) {
 			`),
 		},
 		{
+			name: "zero-padded :0443 default HTTPS port normalizes to github.com and ignores GH_ENTERPRISE_TOKEN",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				t.Setenv("GH_ENTERPRISE_TOKEN", "GHE_SECRET_TOKEN")
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "alice", "ALICE_TOKEN", "", false)
+				require.NoError(t, err)
+				_, err = cfg.Authentication().Login("github.com", "bob", "BOB_TOKEN", "", false)
+				require.NoError(t, err)
+				require.NoError(t, cfg.Authentication().SwitchUser("github.com", "alice"))
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				r := authresolve.New(cfgFunc)
+				r.SetScopeProvider(&stubScopeProvider{
+					matches: map[string]authresolve.ScopeMatch{
+						"github.com": {
+							Identity:  "work",
+							Host:      "github.com",
+							Account:   "bob",
+							Source:    authresolve.SourceBindingRepository,
+							ScopePath: "/work/repo/.git",
+						},
+					},
+				})
+				return r, cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=github.com:0443
+			`),
+			wantStdout: heredoc.Doc(`
+				protocol=https
+				host=github.com:0443
+				username=bob
+				password=BOB_TOKEN
+			`),
+		},
+		{
 			name: "directly configured gist.corp.example is not overridden by parent corp.example binding",
 			opts: CredentialOptions{
 				Operation: "get",
@@ -1642,6 +1682,9 @@ func Test_helperRun(t *testing.T) {
 			if tt.setupResolver != nil {
 				opts.Resolver, opts.Config = tt.setupResolver(t)
 			}
+			if opts.Resolver != nil && opts.Resolver.ScopeProvider() == nil {
+				opts.Resolver.SetScopeProvider(&stubScopeProvider{})
+			}
 			if err := helperRun(opts); (err != nil) != tt.wantErr {
 				t.Fatalf("helperRun() error = %v, wantErr %v", err, tt.wantErr)
 			}
@@ -1816,7 +1859,7 @@ func TestHelperProcess(t *testing.T) {
 	resolver := authresolve.New(cfgFunc)
 	gc := &git.Client{}
 	store := identity.NewStore(identity.StoreOptions{ConfigDir: os.Getenv("GH_CONFIG_DIR"), GitClient: gc})
-	resolver.SetScopeProvider(identity.NewScopeProvider(store, gc, nil))
+	resolver.SetScopeProvider(identity.NewScopeProvider(store, gc, os.Getwd))
 	if acc := strings.TrimSpace(os.Getenv("GH_ACCOUNT")); acc != "" {
 		resolver.SetSelection(authresolve.Selection{Account: acc, Source: authresolve.SourceEnvAccount})
 	}

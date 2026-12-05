@@ -37,6 +37,36 @@ const (
 	SourceActive Source = "active"
 )
 
+// IsBinding reports whether s represents a persistent identity binding.
+func (s Source) IsBinding() bool {
+	return s == SourceBindingRepository || s == SourceBindingDirectory
+}
+
+// ScopeLabel returns the human-readable binding scope name for s
+// ("repository" or "directory"), or "scope" for non-binding sources.
+func (s Source) ScopeLabel() string {
+	switch s {
+	case SourceBindingRepository:
+		return "repository"
+	case SourceBindingDirectory:
+		return "directory"
+	default:
+		return "scope"
+	}
+}
+
+// GistParentHost strips a case-insensitive leading "gist." subdomain prefix
+// from host (covering gist.github.com, gist.<tenant>.ghe.com, and gist.<ghes>)
+// and returns the remaining parent hostname.
+func GistParentHost(host string) (string, bool) {
+	lower := strings.ToLower(host)
+	stripped, ok := strings.CutPrefix(lower, "gist.")
+	if !ok || stripped == "" {
+		return "", false
+	}
+	return host[len("gist."):], true
+}
+
 // AccountEnvVar is the environment variable selecting a saved GitHub account
 // login for a single command invocation.
 const AccountEnvVar = "GH_ACCOUNT"
@@ -165,16 +195,9 @@ type BoundAccountMissingError struct {
 }
 
 func (e *BoundAccountMissingError) Error() string {
-	scopeLabel := "scope"
-	switch e.Source {
-	case SourceBindingRepository:
-		scopeLabel = "repository"
-	case SourceBindingDirectory:
-		scopeLabel = "directory"
-	}
 	return fmt.Sprintf(
 		"identity %[1]q binds this %[2]s to %[3]s account %[4]q, which is not logged in; run `gh auth login --hostname %[3]s` or `%[5]s`",
-		e.Identity, scopeLabel, e.Host, e.Account, FormatUnsetCommand(e.Source, e.ScopePath, e.Host),
+		e.Identity, e.Source.ScopeLabel(), e.Host, e.Account, FormatUnsetCommand(e.Source, e.ScopePath, e.Host),
 	)
 }
 

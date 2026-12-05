@@ -893,7 +893,7 @@ func TestHostUserLookupHelpers(t *testing.T) {
 	assert.False(t, IsAccountLoggedIn(auth, "enterprise.internal", "ghost"))
 }
 
-func TestFormatUnsetCommandForOS(t *testing.T) {
+func TestFormatUnsetCommandAndHelpers(t *testing.T) {
 	assert.Equal(t, "gh auth use --unset --hostname github.com",
 		formatUnsetCommandForOS(false, SourceBindingRepository, "/repo/.git", "github.com"))
 	assert.Equal(t, "gh auth use --unset --directory '/tmp/my work' --hostname github.com",
@@ -902,4 +902,30 @@ func TestFormatUnsetCommandForOS(t *testing.T) {
 		formatUnsetCommandForOS(true, SourceBindingDirectory, `C:\My Work`, "github.com"))
 	assert.Equal(t, `gh auth use --unset --directory C:\work --hostname github.com`,
 		formatUnsetCommandForOS(true, SourceBindingDirectory, `C:\work`, "github.com"))
+	assert.Equal(t, `gh auth use --unset --directory "C:\R&D" --hostname github.com`,
+		formatUnsetCommandForOS(true, SourceBindingDirectory, `C:\R&D`, "github.com"))
+
+	assert.True(t, SourceBindingRepository.IsBinding())
+	assert.True(t, SourceBindingDirectory.IsBinding())
+	assert.False(t, SourceActive.IsBinding())
+	assert.Equal(t, "repository", SourceBindingRepository.ScopeLabel())
+	assert.Equal(t, "directory", SourceBindingDirectory.ScopeLabel())
+	assert.Equal(t, "scope", SourceActive.ScopeLabel())
+
+	parent, ok := GistParentHost("gist.github.com")
+	assert.True(t, ok)
+	assert.Equal(t, "github.com", parent)
+
+	parent, ok = GistParentHost("GIST.acme.ghe.com")
+	assert.True(t, ok)
+	assert.Equal(t, "acme.ghe.com", parent)
+
+	parent, ok = GistParentHost("gist.corp.example")
+	assert.True(t, ok)
+	assert.Equal(t, "corp.example", parent)
+
+	_, ok = GistParentHost("gist.")
+	assert.False(t, ok)
+	_, ok = GistParentHost("github.com")
+	assert.False(t, ok)
 }

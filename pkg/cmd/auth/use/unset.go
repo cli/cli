@@ -6,18 +6,10 @@ import (
 	"fmt"
 
 	idstore "github.com/cli/cli/v2/internal/identity"
-	"github.com/cli/cli/v2/pkg/cmdutil"
 )
 
 func unsetRun(ctx context.Context, opts *UseOptions) error {
-	var flagHost string
-	if opts.Hostname != "" {
-		var err error
-		flagHost, err = idstore.NormalizeHost(opts.Hostname)
-		if err != nil {
-			return cmdutil.FlagErrorWrap(err)
-		}
-	}
+	flagHost := opts.Hostname
 
 	store := opts.Store
 	var (
@@ -32,7 +24,7 @@ func unsetRun(ctx context.Context, opts *UseOptions) error {
 		scopeKind = idstore.ScopeDirectory
 		scopePath = dirArg
 	} else {
-		cwd, err := resolveCwd(opts)
+		cwd, err := opts.Cwd()
 		if err != nil {
 			return err
 		}
@@ -48,9 +40,9 @@ func unsetRun(ctx context.Context, opts *UseOptions) error {
 	if err != nil {
 		if errors.Is(err, idstore.ErrBindingNotFound) {
 			if flagHost != "" {
-				return fmt.Errorf("no identity binding found for %s (%s) on %s", scopeKindLabel(scopeKind), scopePath, flagHost)
+				return fmt.Errorf("no identity binding found for %s (%s) on %s", string(scopeKind), scopePath, flagHost)
 			}
-			return fmt.Errorf("no identity binding found for %s (%s)", scopeKindLabel(scopeKind), scopePath)
+			return fmt.Errorf("no identity binding found for %s (%s)", string(scopeKind), scopePath)
 		}
 		return err
 	}
@@ -58,7 +50,7 @@ func unsetRun(ctx context.Context, opts *UseOptions) error {
 	cs := opts.IO.ColorScheme()
 	for _, b := range removed {
 		fmt.Fprintf(opts.IO.ErrOut, "%s Removed %s binding (%s) for %s identity %s\n",
-			cs.SuccessIcon(), scopeKindLabel(b.Kind), b.Path, b.Host, cs.Bold(b.Identity))
+			cs.SuccessIcon(), string(b.Kind), b.Path, b.Host, cs.Bold(b.Identity))
 	}
 	return nil
 }
