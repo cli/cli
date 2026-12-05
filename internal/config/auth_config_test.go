@@ -121,6 +121,64 @@ func TestTokenStoredInEnv(t *testing.T) {
 	require.Equal(t, "GH_TOKEN", source)
 }
 
+func TestEnvToken(t *testing.T) {
+	t.Run("returns env token only for matching host and rejects empty host", func(t *testing.T) {
+		authCfg := newTestAuthConfig(t)
+		_, err := authCfg.Login("github.com", "alice", "stored-token", "", false)
+		require.NoError(t, err)
+
+		_, ok := authCfg.EnvToken("github.com")
+		require.False(t, ok)
+
+		t.Setenv("GH_TOKEN", "env-gh-token")
+		cred, ok := authCfg.EnvToken("github.com")
+		require.True(t, ok)
+		require.Equal(t, "env-gh-token", cred.Token)
+		require.Equal(t, "GH_TOKEN", cred.Source)
+
+		_, ok = authCfg.EnvToken("enterprise.internal")
+		require.False(t, ok)
+
+		t.Setenv("GH_ENTERPRISE_TOKEN", "env-ghe-token")
+		cred, ok = authCfg.EnvToken("enterprise.internal")
+		require.True(t, ok)
+		require.Equal(t, "env-ghe-token", cred.Token)
+		require.Equal(t, "GH_ENTERPRISE_TOKEN", cred.Source)
+
+		// Empty hostname must never be treated as an enterprise host.
+		_, ok = authCfg.EnvToken("")
+		require.False(t, ok)
+	})
+
+	t.Run("zero-value AuthConfig guards nil cfg safely", func(t *testing.T) {
+		t.Setenv("GH_ENTERPRISE_TOKEN", "env-ghe-token")
+		var stub AuthConfig
+		require.Nil(t, stub.UsersForHost("github.com"))
+		_, err := stub.ActiveUser("github.com")
+		require.Error(t, err)
+		_, ok := stub.HostForAPIHost("gateway.internal")
+		require.False(t, ok)
+		_, ok = stub.EnvToken("")
+		require.False(t, ok)
+		_, ok = stub.HostOAuthToken("github.com")
+		require.False(t, ok)
+	})
+
+	t.Run("HostOAuthToken reads exact host key without subdomain normalization", func(t *testing.T) {
+		authCfg := newTestAuthConfig(t)
+		_, err := authCfg.Login("github.com", "alice", "TOK_GITHUB", "", false)
+		require.NoError(t, err)
+
+		_, ok := authCfg.HostOAuthToken("garage.github.com")
+		require.False(t, ok)
+
+		authCfg.cfg.Set([]string{hostsKey, "garage.github.com", oauthTokenKey}, "TOK_GARAGE")
+		tok, ok := authCfg.HostOAuthToken("garage.github.com")
+		require.True(t, ok)
+		require.Equal(t, "TOK_GARAGE", tok)
+	})
+}
+
 func TestTokenStoredInKeyring(t *testing.T) {
 	// When the user has logged in securely
 	authCfg := newTestAuthConfig(t)

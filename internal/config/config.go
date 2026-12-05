@@ -414,6 +414,27 @@ func (c *AuthConfig) HasEnvToken() bool {
 	return token != ""
 }
 
+// EnvToken retrieves a credential supplied via environment variables for hostname.
+// When tokenOverride is installed by tests, only sources ending in "_TOKEN" are treated
+// as environment tokens so test mocks stay isolated from ambient environment variables.
+func (c *AuthConfig) EnvToken(hostname string) (gh.Credential, bool) {
+	if hostname == "" {
+		return gh.Credential{}, false
+	}
+	if c.tokenOverride != nil {
+		token, source := c.tokenOverride(hostname)
+		if token != "" && strings.HasSuffix(source, "_TOKEN") {
+			return gh.Credential{Token: token, Source: source}, true
+		}
+		return gh.Credential{}, false
+	}
+	token, source := ghauth.TokenFromEnvOrConfig(hostname)
+	if token != "" && strings.HasSuffix(source, "_TOKEN") {
+		return gh.Credential{Token: token, Source: source}, true
+	}
+	return gh.Credential{}, false
+}
+
 // SetActiveToken will override any token resolution and return the given
 // token and source for all calls to ActiveToken. Use for testing purposes only.
 func (c *AuthConfig) SetActiveToken(token, source string) {
@@ -426,6 +447,19 @@ func (c *AuthConfig) SetActiveToken(token, source string) {
 // only searching in encrypted storage.
 func (c *AuthConfig) TokenFromKeyring(hostname string) (string, error) {
 	return keyring.Get(keyringServiceName(hostname), "")
+}
+
+// HostOAuthToken reads the host-level plaintext oauth_token stored directly
+// under hostname without normalizing subdomains through go-gh.
+func (c *AuthConfig) HostOAuthToken(hostname string) (string, bool) {
+	if hostname == "" || c.cfg == nil {
+		return "", false
+	}
+	token, err := c.cfg.Get([]string{hostsKey, hostname, oauthTokenKey})
+	if err != nil || token == "" {
+		return "", false
+	}
+	return token, true
 }
 
 // TokenFromKeyringForUser will retrieve the auth token for the given hostname
@@ -445,6 +479,9 @@ func (c *AuthConfig) TokenFromKeyringForUser(hostname, username string) (string,
 // ActiveUser will retrieve the username for the active user at the given hostname.
 // This will not be accurate if the oauth token is set from an environment variable.
 func (c *AuthConfig) ActiveUser(hostname string) (string, error) {
+	if c.cfg == nil {
+		return "", errors.New("no configuration loaded")
+	}
 	return c.cfg.Get([]string{hostsKey, hostname, userKey})
 }
 
@@ -481,7 +518,7 @@ func (c *AuthConfig) APIHostForHost(host string) (string, bool) {
 // A misconfiguration where several hosts share one api_host resolves to the
 // first match in lexical Hosts order.
 func (c *AuthConfig) HostForAPIHost(apiHost string) (string, bool) {
-	if apiHost == "" {
+	if apiHost == "" || c.cfg == nil {
 		return "", false
 	}
 	hosts := slices.Clone(c.Hosts())
@@ -743,6 +780,9 @@ func (c *AuthConfig) setActiveCredential(hostname, user string) (bool, error) {
 }
 
 func (c *AuthConfig) UsersForHost(hostname string) []string {
+	if c.cfg == nil {
+		return nil
+	}
 	users, err := c.cfg.Keys([]string{hostsKey, hostname, usersKey})
 	if err != nil {
 		return nil

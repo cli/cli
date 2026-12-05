@@ -248,6 +248,10 @@ type AuthConfig interface {
 	// HasEnvToken returns true when a token has been specified in an environment variable, else returns false.
 	HasEnvToken() bool
 
+	// EnvToken retrieves an authentication credential supplied via environment variables for the given hostname.
+	// It returns false when no environment variable token applies to hostname.
+	EnvToken(hostname string) (Credential, bool)
+
 	// TokenFromKeyring will retrieve the auth token for the given hostname, only searching in encrypted storage.
 	TokenFromKeyring(hostname string) (token string, err error)
 
