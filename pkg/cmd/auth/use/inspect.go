@@ -113,13 +113,20 @@ func viewRun(ctx context.Context, opts *UseOptions) error {
 		fmt.Fprintf(opts.IO.Out, "Account:  %s\n", row.Account)
 		fmt.Fprintf(opts.IO.Out, "Status:   %s\n", statusText)
 		fmt.Fprintf(opts.IO.Out, "Scope:    %s\n", row.Kind)
-		fmt.Fprintf(opts.IO.Out, "Path:     %s\n", row.Path)
+		if row.Kind == string(idstore.ScopeOwner) {
+			fmt.Fprintf(opts.IO.Out, "Owner:    %s\n", row.Path)
+		} else {
+			fmt.Fprintf(opts.IO.Out, "Path:     %s\n", row.Path)
+		}
 		if !row.LoggedIn {
 			var src authresolve.Source
-			if row.Kind == string(idstore.ScopeRepository) {
+			switch row.Kind {
+			case string(idstore.ScopeRepository):
 				src = authresolve.SourceRepository
-			} else if row.Kind == string(idstore.ScopeDirectory) {
+			case string(idstore.ScopeDirectory):
 				src = authresolve.SourceDirectory
+			case string(idstore.ScopeOwner):
+				src = authresolve.SourceOwner
 			}
 			fmt.Fprintf(opts.IO.ErrOut, "%s Account %s is not logged in on %s; run `gh auth login --hostname %s` or `%s`.\n",
 				cs.WarningIcon(), cs.Bold(row.Account), row.Host, row.Host, authresolve.FormatUnsetCommand(src, row.Path, row.Host))
@@ -210,6 +217,8 @@ func scopeKindFromSource(src authresolve.Source) string {
 		return string(idstore.ScopeRepository)
 	case authresolve.SourceDirectory:
 		return string(idstore.ScopeDirectory)
+	case authresolve.SourceOwner:
+		return string(idstore.ScopeOwner)
 	default:
 		return string(src)
 	}

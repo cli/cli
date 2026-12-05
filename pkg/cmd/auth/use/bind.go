@@ -40,7 +40,17 @@ func bindRun(ctx context.Context, opts *UseOptions) error {
 		childScopeDirs         []string
 		partialChildInspection bool
 	)
-	if opts.Directory != "" {
+	if opts.Owner != "" {
+		normOwner, err := idstore.NormalizeOwner(opts.Owner)
+		if err != nil {
+			return cmdutil.FlagErrorWrap(err)
+		}
+		if err := idstore.CheckGitVersionForOwner(ctx, opts.GitClient); err != nil {
+			return err
+		}
+		scopeKind = idstore.ScopeOwner
+		scopePath = normOwner
+	} else if opts.Directory != "" {
 		dirArg, err := resolveDirectoryArg(opts)
 		if err != nil {
 			return err
@@ -126,9 +136,10 @@ func bindRun(ctx context.Context, opts *UseOptions) error {
 		inspectHelpers = idstore.InspectCredentialHelpers
 	}
 	report, err := inspectHelpers(ctx, store, opts.GitClient, idstore.InspectOptions{
-		Host:      resolvedID.Host,
-		Account:   resolvedID.Account,
-		ScopeDirs: inspectDirs,
+		Host:       resolvedID.Host,
+		Account:    resolvedID.Account,
+		ScopeDirs:  inspectDirs,
+		GlobalOnly: scopeKind == idstore.ScopeOwner,
 	})
 	if err != nil {
 		return err
@@ -374,6 +385,8 @@ func scopeKindLabel(kind idstore.ScopeKind) string {
 		return "repository"
 	case idstore.ScopeDirectory:
 		return "directory"
+	case idstore.ScopeOwner:
+		return "owner"
 	default:
 		return string(kind)
 	}

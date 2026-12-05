@@ -34,6 +34,15 @@ func explainRun(ctx context.Context, opts *UseOptions) error {
 		}
 	}
 
+	var flagOwner string
+	if opts.Owner != "" {
+		var err error
+		flagOwner, err = idstore.NormalizeOwner(opts.Owner)
+		if err != nil {
+			return cmdutil.FlagErrorWrap(err)
+		}
+	}
+
 	cfg, err := opts.Config()
 	if err != nil {
 		return err
@@ -45,6 +54,7 @@ func explainRun(ctx context.Context, opts *UseOptions) error {
 		GitClient:        opts.GitClient,
 		Cwd:              opts.Cwd,
 		Hostname:         flagHost,
+		Owner:            flagOwner,
 		EnvLookup:        opts.EnvLookup,
 		RepoRemoteHosts:  opts.RepoRemoteHosts,
 		DetectSSHRemotes: opts.DetectSSHRemotes,
@@ -97,7 +107,11 @@ func renderExplainHuman(ios *iostreams.IOStreams, report idstore.ExplainReport) 
 		fmt.Fprintf(w, "  Status:   %s\n", colorExplainStatus(cs, report.Effective.Status))
 	}
 	if report.Effective.ScopePath != "" {
-		fmt.Fprintf(w, "  Path:     %s\n", report.Effective.ScopePath)
+		if report.Effective.Source == idstore.ExplainLevelOwnerBinding {
+			fmt.Fprintf(w, "  Owner:    %s\n", report.Effective.ScopePath)
+		} else {
+			fmt.Fprintf(w, "  Path:     %s\n", report.Effective.ScopePath)
+		}
 	}
 	if report.Effective.ConfigFile != "" {
 		fmt.Fprintf(w, "  Config:   %s\n", report.Effective.ConfigFile)
@@ -115,7 +129,11 @@ func renderExplainHuman(ios *iostreams.IOStreams, report idstore.ExplainReport) 
 		}
 		fmt.Fprintf(w, "  %s %d. %-21s %s\n", marker, i+1, formatLevelLabel(lvl.Level)+":", formatLevelSummary(cs, lvl))
 		if lvl.ScopePath != "" {
-			fmt.Fprintf(w, "                             path: %s\n", lvl.ScopePath)
+			if lvl.Level == idstore.ExplainLevelOwnerBinding {
+				fmt.Fprintf(w, "                             owner: %s\n", lvl.ScopePath)
+			} else {
+				fmt.Fprintf(w, "                             path: %s\n", lvl.ScopePath)
+			}
 		}
 		if lvl.ConfigFile != "" {
 			fmt.Fprintf(w, "                             config: %s\n", lvl.ConfigFile)
@@ -142,8 +160,14 @@ func renderExplainHuman(ios *iostreams.IOStreams, report idstore.ExplainReport) 
 		if report.Git.EffectiveUsername != nil {
 			u := report.Git.EffectiveUsername
 			fmt.Fprintf(w, "  Username:  %s [%s] (%s)\n", cs.Bold(u.Value), u.Scope, u.Origin)
+		} else if report.Effective.Source == idstore.ExplainLevelOwnerBinding && report.Git.UseHTTPPath != nil {
+			fmt.Fprintln(w, "  Username:  selected via path (useHttpPath = true)")
 		} else {
 			fmt.Fprintln(w, "  Username:  none")
+		}
+		if report.Git.UseHTTPPath != nil {
+			u := report.Git.UseHTTPPath
+			fmt.Fprintf(w, "  HTTP path: %s [%s] (%s)\n", cs.Bold(u.Value), u.Scope, u.Origin)
 		}
 
 		if report.Git.UserName != nil {
@@ -228,6 +252,8 @@ func formatEffectiveSource(src string) string {
 		return "repository binding"
 	case idstore.ExplainLevelDirectoryBinding:
 		return "directory binding"
+	case idstore.ExplainLevelOwnerBinding:
+		return "owner binding"
 	case idstore.ExplainLevelActiveAccount:
 		return "active account"
 	case idstore.ExplainStatusError:
@@ -247,6 +273,8 @@ func formatLevelLabel(level string) string {
 		return "Repository binding"
 	case idstore.ExplainLevelDirectoryBinding:
 		return "Directory binding"
+	case idstore.ExplainLevelOwnerBinding:
+		return "Owner binding"
 	case idstore.ExplainLevelActiveAccount:
 		return "Active account"
 	default:
@@ -271,7 +299,10 @@ func formatLevelSummary(cs *iostreams.ColorScheme, lvl idstore.ExplainPrecedence
 			summary += fmt.Sprintf(" [%s]", lvl.Detail)
 		}
 		return summary
-	case idstore.ExplainLevelRepositoryBinding, idstore.ExplainLevelDirectoryBinding:
+	case idstore.ExplainLevelRepositoryBinding, idstore.ExplainLevelDirectoryBinding, idstore.ExplainLevelOwnerBinding:
+		if lvl.Status == idstore.ExplainStatusError && lvl.Detail != "" {
+			return fmt.Sprintf("%s (%s)", colorExplainStatus(cs, lvl.Status), lvl.Detail)
+		}
 		if lvl.Account != "" {
 			return fmt.Sprintf("%s (account %s, %s)", cs.Bold(lvl.Identity), cs.Bold(lvl.Account), colorExplainStatus(cs, lvl.Status))
 		}

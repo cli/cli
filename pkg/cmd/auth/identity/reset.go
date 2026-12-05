@@ -124,6 +124,10 @@ func resetRun(opts *ResetOptions) error {
 		fmt.Fprintf(opts.IO.ErrOut, "  Removed %d identity %s: %s\n",
 			len(res.RemovedIdentities), pluralize(len(res.RemovedIdentities), "profile", "profiles"), strings.Join(res.RemovedIdentities, ", "))
 	}
+	if len(res.RemovedAttributionFiles) > 0 {
+		fmt.Fprintf(opts.IO.ErrOut, "  Removed %d attribution %s\n",
+			len(res.RemovedAttributionFiles), pluralize(len(res.RemovedAttributionFiles), "config", "configs"))
+	}
 	if res.AuthConfigRemoved {
 		if res.BindingsParseable {
 			fmt.Fprintf(opts.IO.ErrOut, "  Removed auth.gitconfig (%d %s)\n",
@@ -146,6 +150,11 @@ func resetRun(opts *ResetOptions) error {
 
 func formatInspectIdentities(inspect idstore.ResetInspectResult) string {
 	if len(inspect.IdentityFiles) == 0 {
+		if len(inspect.AttributionFiles) > 0 {
+			return fmt.Sprintf("%d attribution %s",
+				len(inspect.AttributionFiles),
+				pluralize(len(inspect.AttributionFiles), "config", "configs"))
+		}
 		return "none found"
 	}
 	summary := fmt.Sprintf("%d %s: %s",
@@ -154,6 +163,11 @@ func formatInspectIdentities(inspect idstore.ResetInspectResult) string {
 		strings.Join(inspect.IdentityFiles, ", "))
 	if len(inspect.MalformedIdentities) > 0 {
 		summary += fmt.Sprintf("; %d malformed", len(inspect.MalformedIdentities))
+	}
+	if len(inspect.AttributionFiles) > 0 {
+		summary += fmt.Sprintf("; %d attribution %s",
+			len(inspect.AttributionFiles),
+			pluralize(len(inspect.AttributionFiles), "config", "configs"))
 	}
 	return summary
 }

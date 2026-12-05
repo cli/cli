@@ -87,22 +87,33 @@ func TestNewCmdReset(t *testing.T) {
 
 func TestResetRun(t *testing.T) {
 	tests := []struct {
-		name          string
-		opts          ResetOptions
-		tty           bool
-		setupState    bool
-		corruptFiles  bool
-		prompterStubs func(t *testing.T, pm *prompter.PrompterMock)
-		wantErrIs     error
-		wantErrMsg    string
-		wantCleared   bool
-		wantStderr    []string
+		name           string
+		opts           ResetOptions
+		tty            bool
+		setupState     bool
+		orphanAttrOnly bool
+		corruptFiles   bool
+		prompterStubs  func(t *testing.T, pm *prompter.PrompterMock)
+		wantErrIs      error
+		wantErrMsg     string
+		wantCleared    bool
+		wantStderr     []string
 	}{
 		{
 			name: "nothing to reset prints friendly message and exits cleanly",
 			opts: ResetOptions{Confirmed: true},
 			wantStderr: []string{
 				"Nothing to reset",
+			},
+		},
+		{
+			name:           "orphaned attribution config is detected and removed instead of reporting nothing to reset",
+			opts:           ResetOptions{Confirmed: true},
+			orphanAttrOnly: true,
+			wantStderr: []string{
+				"1 attribution config",
+				"Reset `gh` multi-account configuration",
+				"Removed 1 attribution config",
 			},
 		},
 		{
@@ -211,6 +222,12 @@ func TestResetRun(t *testing.T) {
 				}
 			}
 
+			if tt.orphanAttrOnly {
+				attrPath := store.IdentityAttributionPath("orphan")
+				require.NoError(t, os.MkdirAll(filepath.Dir(attrPath), 0o700))
+				require.NoError(t, os.WriteFile(attrPath, []byte("[user]\n\tname = Orphan\n"), 0o600))
+			}
+
 			ios, _, stdout, stderr := iostreams.Test()
 			ios.SetStdinTTY(tt.tty)
 			ios.SetStdoutTTY(tt.tty)
@@ -260,6 +277,12 @@ func TestResetRun(t *testing.T) {
 					_, statErr = os.Stat(store.IdentityPath("work"))
 					require.NoError(t, statErr)
 				}
+			}
+
+			if tt.orphanAttrOnly {
+				_, statErr := os.Stat(store.IdentityAttributionPath("orphan"))
+				require.ErrorIs(t, statErr, os.ErrNotExist)
+				assert.NotContains(t, stderr.String(), "Nothing to reset")
 			}
 
 			// Saved account and credentials must always remain intact.
