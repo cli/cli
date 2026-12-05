@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/MakeNowJust/heredoc"
+	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/cli/cli/v2/internal/gh"
 	idstore "github.com/cli/cli/v2/internal/identity"
 	"github.com/cli/cli/v2/internal/tableprinter"
@@ -18,7 +19,7 @@ import (
 type ListOptions struct {
 	IO       *iostreams.IOStreams
 	Config   func() (gh.Config, error)
-	Store    func() *idstore.Store
+	Store    *idstore.Store
 	Exporter cmdutil.Exporter
 
 	Hostname string
@@ -29,7 +30,7 @@ func NewCmdList(f *cmdutil.Factory, runF func(*ListOptions) error) *cobra.Comman
 	opts := &ListOptions{
 		IO:     f.IOStreams,
 		Config: f.Config,
-		Store:  defaultStoreFunc(f),
+		Store:  f.IdentityStore,
 	}
 
 	cmd := &cobra.Command{
@@ -86,7 +87,7 @@ func listRun(opts *ListOptions) error {
 	}
 	authCfg := cfg.Authentication()
 
-	store := opts.Store()
+	store := opts.Store
 	identities, err := store.ListIdentities()
 	if err != nil {
 		return err
@@ -106,7 +107,7 @@ func listRun(opts *ListOptions) error {
 		if filterHost != "" && !strings.EqualFold(id.Host, filterHost) {
 			continue
 		}
-		loggedIn := isAccountLoggedIn(authCfg, id.Host, id.Account)
+		loggedIn := authresolve.IsAccountLoggedIn(authCfg, id.Host, id.Account)
 		rows = append(rows, buildIdentityExport(store, id, bindingsByIdentity[id.Name], loggedIn))
 	}
 

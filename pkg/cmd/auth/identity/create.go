@@ -6,8 +6,8 @@ import (
 	"strings"
 
 	"github.com/MakeNowJust/heredoc"
+	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/cli/cli/v2/internal/gh"
-	"github.com/cli/cli/v2/internal/ghinstance"
 	idstore "github.com/cli/cli/v2/internal/identity"
 	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/cli/cli/v2/pkg/iostreams"
@@ -22,7 +22,7 @@ type createPrompter interface {
 type CreateOptions struct {
 	IO       *iostreams.IOStreams
 	Config   func() (gh.Config, error)
-	Store    func() *idstore.Store
+	Store    *idstore.Store
 	Prompter createPrompter
 	Context  context.Context
 
@@ -36,7 +36,7 @@ func NewCmdCreate(f *cmdutil.Factory, runF func(*CreateOptions) error) *cobra.Co
 	opts := &CreateOptions{
 		IO:       f.IOStreams,
 		Config:   f.Config,
-		Store:    defaultStoreFunc(f),
+		Store:    f.IdentityStore,
 		Prompter: f.Prompter,
 	}
 
@@ -109,9 +109,6 @@ func createRun(opts *CreateOptions) error {
 	hostFromFlag := rawHost != ""
 	if !hostFromFlag {
 		rawHost, _ = authCfg.DefaultHost()
-		if rawHost == "" {
-			rawHost = ghinstance.Default()
-		}
 	}
 	host, err := idstore.NormalizeHost(rawHost)
 	if err != nil {
@@ -121,28 +118,25 @@ func createRun(opts *CreateOptions) error {
 		return fmt.Errorf("invalid default hostname %q: %w", rawHost, err)
 	}
 
-	users := loggedInUsersForHost(authCfg, host)
+	users := authresolve.LoggedInUsersForHost(authCfg, host)
 
 	var account string
 	if opts.Account != "" {
 		if err := idstore.ValidateAccount(opts.Account); err != nil {
 			return cmdutil.FlagErrorWrap(err)
 		}
-		matched, ok := matchLoggedInUser(users, opts.Account)
+		matched, ok := authresolve.MatchLoggedInUser(users, opts.Account)
 		if !ok {
-			return fmt.Errorf("account %q is not logged in on %s; run `gh auth login --hostname %s` first", opts.Account, host, host)
+			return fmt.Errorf("account %q is not logged in on %[2]s; run `gh auth login --hostname %[2]s` first", opts.Account, host)
 		}
 		account = matched
 	} else {
-		if !opts.IO.CanPrompt() {
-			return cmdutil.FlagErrorf("`--account` is required when not running interactively")
-		}
 		if len(users) == 0 {
-			return fmt.Errorf("not logged in to %s; run `gh auth login --hostname %s` first", host, host)
+			return fmt.Errorf("not logged in to %[1]s; run `gh auth login --hostname %[1]s` first", host)
 		}
 		defaultUser := ""
-		if activeUser := activeUserForHost(authCfg, host); activeUser != "" {
-			if matched, ok := matchLoggedInUser(users, activeUser); ok {
+		if activeUser := authresolve.ActiveUserForHost(authCfg, host); activeUser != "" {
+			if matched, ok := authresolve.MatchLoggedInUser(users, activeUser); ok {
 				defaultUser = matched
 			}
 		}
@@ -157,13 +151,7 @@ func createRun(opts *CreateOptions) error {
 		account = users[selected]
 	}
 
-	ctx := opts.Context
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	store := opts.Store()
-	created, err := store.CreateIdentity(ctx, idstore.Identity{
+	created, err := opts.Store.CreateIdentity(opts.Context, idstore.Identity{
 		Name:    opts.Name,
 		Host:    host,
 		Account: account,
@@ -175,7 +163,7 @@ func createRun(opts *CreateOptions) error {
 	cs := opts.IO.ColorScheme()
 	fmt.Fprintf(opts.IO.ErrOut, "%s Created identity %s for %s account %s\n",
 		cs.SuccessIcon(), cs.Bold(created.Name), created.Host, cs.Bold(created.Account))
-	fmt.Fprintf(opts.IO.ErrOut, "  Config file: %s\n", store.IdentityPath(created.Name))
+	fmt.Fprintf(opts.IO.ErrOut, "  Config file: %s\n", opts.Store.IdentityPath(created.Name))
 
 	return nil
 }

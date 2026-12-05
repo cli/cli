@@ -562,6 +562,57 @@ func TestResolverPrecedence(t *testing.T) {
 			wantToken:       "tok-bob-usable",
 			wantNonFatalErr: "the server returned an invalid credential",
 		},
+		{
+			name: "account override resolves user stored under case-equivalent host key",
+			auth: &fakeAuthProvider{
+				activeUsers: map[string]string{"enterprise.internal": "bob"},
+				users: map[string][]string{
+					"Enterprise.Internal": {"alice"},
+					"enterprise.internal": {"bob"},
+				},
+				userTokens: map[string]map[string]gh.Credential{
+					"Enterprise.Internal": {"alice": {Token: "tok-alice", Source: gh.TokenSourceOAuthToken}},
+					"enterprise.internal": {"bob": {Token: "tok-bob", Source: gh.TokenSourceOAuthToken}},
+				},
+			},
+			selection:   Selection{Account: "alice", Source: SourceFlag},
+			host:        "enterprise.internal",
+			wantHost:    "enterprise.internal",
+			wantAccount: "alice",
+			wantSource:  SourceFlag,
+			wantToken:   "tok-alice",
+		},
+		{
+			name: "persistent scope binding resolves user stored under case-equivalent host key",
+			auth: &fakeAuthProvider{
+				activeUsers: map[string]string{"enterprise.internal": "bob"},
+				users: map[string][]string{
+					"Enterprise.Internal": {"alice"},
+					"enterprise.internal": {"bob"},
+				},
+				userTokens: map[string]map[string]gh.Credential{
+					"Enterprise.Internal": {"alice": {Token: "tok-alice", Source: gh.TokenSourceOAuthToken}},
+					"enterprise.internal": {"bob": {Token: "tok-bob", Source: gh.TokenSourceOAuthToken}},
+				},
+			},
+			scope: &stubScopeProvider{
+				matches: map[string]ScopeMatch{
+					"enterprise.internal": {
+						Identity:  "corp-alice",
+						Host:      "enterprise.internal",
+						Account:   "alice",
+						Source:    SourceBindingDirectory,
+						ScopePath: "/work",
+					},
+				},
+			},
+			host:         "enterprise.internal",
+			wantHost:     "enterprise.internal",
+			wantAccount:  "alice",
+			wantSource:   SourceBindingDirectory,
+			wantIdentity: "corp-alice",
+			wantToken:    "tok-alice",
+		},
 	}
 
 	for _, tt := range tests {
@@ -818,4 +869,26 @@ func TestResolverDisableAPIHost(t *testing.T) {
 		assert.Equal(t, "alice", res.Account)
 		assert.Equal(t, "TOK_GITHUB", res.Credential.Token)
 	})
+}
+
+func TestHostUserLookupHelpers(t *testing.T) {
+	cfg, _ := config.NewIsolatedTestConfig(t, "")
+	_, err := cfg.Authentication().Login("enterprise.internal", "alice", "TOK_A", "", false)
+	require.NoError(t, err)
+	_, err = cfg.Authentication().Login("Enterprise.Internal", "Bob", "TOK_B", "", false)
+	require.NoError(t, err)
+	_, err = cfg.Authentication().Login("Enterprise.Internal", "ALICE", "TOK_A2", "", false)
+	require.NoError(t, err)
+
+	auth := cfg.Authentication()
+	assert.Equal(t, []string{"enterprise.internal", "Enterprise.Internal"}, MatchingHostKeys(auth, "enterprise.internal"))
+	assert.Equal(t, []string{"Bob", "alice"}, LoggedInUsersForHost(auth, "enterprise.internal"))
+	assert.Equal(t, "alice", ActiveUserForHost(auth, "enterprise.internal"))
+
+	matched, ok := MatchLoggedInUser(LoggedInUsersForHost(auth, "enterprise.internal"), "bob")
+	require.True(t, ok)
+	assert.Equal(t, "Bob", matched)
+
+	assert.True(t, IsAccountLoggedIn(auth, "enterprise.internal", "BOB"))
+	assert.False(t, IsAccountLoggedIn(auth, "enterprise.internal", "ghost"))
 }

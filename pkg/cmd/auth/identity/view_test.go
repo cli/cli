@@ -264,7 +264,7 @@ func TestViewRun(t *testing.T) {
 				IOStreams: ios,
 				Config:    func() (gh.Config, error) { return cfg, nil },
 			}, func(opts *ViewOptions) error {
-				opts.Store = func() *idstore.Store { return store }
+				opts.Store = store
 				return viewRun(opts)
 			})
 

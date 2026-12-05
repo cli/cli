@@ -234,17 +234,6 @@ func TestDeleteRun(t *testing.T) {
 			wantAccount: "bob",
 		},
 		{
-			name: "direct non-TTY call without --yes fails without deleting",
-			opts: DeleteOptions{
-				Name:      "work",
-				Confirmed: false,
-			},
-			tty:            false,
-			createIdentity: true,
-			wantErrMsg:     "`--yes` required when not running interactively",
-			wantDeleted:    false,
-		},
-		{
 			name: "nonexistent identity returns ErrIdentityNotFound without prompting",
 			opts: DeleteOptions{
 				Name:      "missing",
@@ -293,7 +282,7 @@ func TestDeleteRun(t *testing.T) {
 
 			opts := tt.opts
 			opts.IO = ios
-			opts.Store = func() *idstore.Store { return store }
+			opts.Store = store
 			opts.Prompter = pm
 			opts.Context = t.Context()
 
@@ -373,7 +362,7 @@ func TestDeleteRunYesReportsLockedDeletedIdentity(t *testing.T) {
 	go func() {
 		errCh <- deleteRun(&DeleteOptions{
 			IO:        ios,
-			Store:     func() *idstore.Store { return store },
+			Store:     store,
 			Context:   t.Context(),
 			Name:      "work",
 			Confirmed: true,

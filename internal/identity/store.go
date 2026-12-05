@@ -699,6 +699,11 @@ func (s *Store) DeleteIdentityIfUnchanged(ctx context.Context, name string, expe
 	return s.deleteIdentity(ctx, name, true, expected, expectedBindings)
 }
 
+func errIdentityChanged(name string, expected, current Identity) error {
+	return fmt.Errorf("%w: identity %q changed from %s (%s) to %s (%s); retry the command",
+		ErrIdentityChanged, name, expected.Host, expected.Account, current.Host, current.Account)
+}
+
 func (s *Store) deleteIdentity(ctx context.Context, name string, checkExpected bool, expected Identity, expectedBindings []Binding) (Identity, []Binding, error) {
 	if err := ValidateName(name); err != nil {
 		return Identity{}, nil, err
@@ -728,9 +733,8 @@ func (s *Store) deleteIdentity(ctx context.Context, name string, checkExpected b
 	}
 
 	if checkExpected {
-		if current.Name != expected.Name || current.Host != expected.Host || current.Account != expected.Account {
-			return Identity{}, nil, fmt.Errorf("%w: identity %q changed from %s (%s) to %s (%s); retry the command",
-				ErrIdentityChanged, name, expected.Host, expected.Account, current.Host, current.Account)
+		if current != expected {
+			return Identity{}, nil, errIdentityChanged(name, expected, current)
 		}
 		if !bindingsMatch(removed, expectedBindings) {
 			return Identity{}, nil, fmt.Errorf("%w: bindings for identity %q changed while awaiting confirmation; retry the command",

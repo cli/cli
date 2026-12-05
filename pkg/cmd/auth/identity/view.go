@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/MakeNowJust/heredoc"
+	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/cli/cli/v2/internal/gh"
 	idstore "github.com/cli/cli/v2/internal/identity"
 	"github.com/cli/cli/v2/pkg/cmdutil"
@@ -15,7 +16,7 @@ import (
 type ViewOptions struct {
 	IO       *iostreams.IOStreams
 	Config   func() (gh.Config, error)
-	Store    func() *idstore.Store
+	Store    *idstore.Store
 	Exporter cmdutil.Exporter
 
 	Name string
@@ -26,7 +27,7 @@ func NewCmdView(f *cmdutil.Factory, runF func(*ViewOptions) error) *cobra.Comman
 	opts := &ViewOptions{
 		IO:     f.IOStreams,
 		Config: f.Config,
-		Store:  defaultStoreFunc(f),
+		Store:  f.IdentityStore,
 	}
 
 	cmd := &cobra.Command{
@@ -62,7 +63,7 @@ func NewCmdView(f *cmdutil.Factory, runF func(*ViewOptions) error) *cobra.Comman
 }
 
 func viewRun(opts *ViewOptions) error {
-	store := opts.Store()
+	store := opts.Store
 	id, err := store.GetIdentity(opts.Name)
 	if err != nil {
 		return err
@@ -76,7 +77,7 @@ func viewRun(opts *ViewOptions) error {
 	if err != nil {
 		return err
 	}
-	loggedIn := isAccountLoggedIn(cfg.Authentication(), id.Host, id.Account)
+	loggedIn := authresolve.IsAccountLoggedIn(cfg.Authentication(), id.Host, id.Account)
 	export := buildIdentityExport(store, id, bindings, loggedIn)
 
 	if opts.Exporter != nil {
@@ -104,8 +105,8 @@ func viewRun(opts *ViewOptions) error {
 	}
 
 	if !export.LoggedIn {
-		fmt.Fprintf(opts.IO.ErrOut, "%s Account %s is not logged in on %s; run `gh auth login --hostname %s` to re-authenticate.\n",
-			cs.WarningIcon(), cs.Bold(export.Account), export.Host, export.Host)
+		fmt.Fprintf(opts.IO.ErrOut, "%s Account %s is not logged in on %[3]s; run `gh auth login --hostname %[3]s` to re-authenticate.\n",
+			cs.WarningIcon(), cs.Bold(export.Account), export.Host)
 	}
 
 	return nil
