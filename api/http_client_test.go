@@ -279,6 +279,177 @@ func TestNewHTTPClientRejectsConfigAndRefreshingConfig(t *testing.T) {
 	require.EqualError(t, err, "provide either Config or RefreshingConfig, not both")
 }
 
+type funcTokenResolver func(ctx context.Context, host string) (auth.Credential, error)
+
+func (f funcTokenResolver) ResolveToken(ctx context.Context, host string) (auth.Credential, error) {
+	return f(ctx, host)
+}
+
+type closeRecordingBody struct {
+	io.Reader
+	closed bool
+}
+
+func (b *closeRecordingBody) Close() error {
+	b.closed = true
+	return nil
+}
+
+func TestNewHTTPClientTokenResolver(t *testing.T) {
+	t.Run("rejects combining TokenResolver with Config or RefreshingConfig", func(t *testing.T) {
+		resolver := funcTokenResolver(func(context.Context, string) (auth.Credential, error) {
+			return auth.Credential{}, nil
+		})
+		_, err := NewHTTPClient(HTTPClientOptions{
+			TokenResolver:    resolver,
+			RefreshingConfig: tinyConfig{},
+		})
+		require.EqualError(t, err, "provide at most one of Config, RefreshingConfig, or TokenResolver")
+
+		_, err = NewHTTPClient(HTTPClientOptions{
+			TokenResolver: resolver,
+			Config:        legacyConfig{},
+		})
+		require.EqualError(t, err, "provide at most one of Config, RefreshingConfig, or TokenResolver")
+	})
+
+	t.Run("attaches resolved token without mutating caller request or detaching trailers", func(t *testing.T) {
+		var gotAuth string
+		var gotTrailer http.Header
+		base := &funcTripper{roundTrip: func(req *http.Request) (*http.Response, error) {
+			gotAuth = req.Header.Get(authorization)
+			gotTrailer = req.Trailer
+			return &http.Response{StatusCode: http.StatusNoContent, Body: io.NopCloser(strings.NewReader(""))}, nil
+		}}
+
+		client := &http.Client{
+			Transport: AddAuthTokenHeaderWithResolver(base, funcTokenResolver(func(_ context.Context, host string) (auth.Credential, error) {
+				assert.Equal(t, "github.com", host)
+				return auth.Credential{Token: "RESOLVED-TOKEN"}, nil
+			})),
+		}
+
+		req, err := http.NewRequest("POST", "https://api.github.com/upload", strings.NewReader("payload"))
+		require.NoError(t, err)
+		trailers := http.Header{"X-Checksum": nil}
+		req.Trailer = trailers
+
+		res, err := client.Do(req)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusNoContent, res.StatusCode)
+		assert.Equal(t, "token RESOLVED-TOKEN", gotAuth)
+		assert.Empty(t, req.Header.Get(authorization), "caller request header must not be mutated")
+		trailers.Set("X-Checksum", "abc123")
+		assert.Equal(t, "abc123", gotTrailer.Get("X-Checksum"), "streaming trailer map must remain shared")
+	})
+
+	t.Run("propagates resolver error, closes request body, and skips transport", func(t *testing.T) {
+		called := false
+		base := &funcTripper{roundTrip: func(req *http.Request) (*http.Response, error) {
+			called = true
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
+		}}
+
+		client := &http.Client{
+			Transport: AddAuthTokenHeaderWithResolver(base, funcTokenResolver(func(_ context.Context, _ string) (auth.Credential, error) {
+				return auth.Credential{}, fmt.Errorf("account not logged in")
+			})),
+		}
+
+		body := &closeRecordingBody{Reader: strings.NewReader("body")}
+		req, err := http.NewRequest("POST", "https://api.github.com/items", body)
+		require.NoError(t, err)
+
+		_, err = client.Do(req)
+		require.ErrorContains(t, err, "account not logged in")
+		assert.False(t, called, "request must not reach underlying transport on resolver error")
+		assert.True(t, body.closed, "request body must be closed on resolver error")
+	})
+
+	t.Run("multi-hop redirect to external host never re-attaches credentials or invokes resolver", func(t *testing.T) {
+		var hop1Auth, hop2Auth, hop3Auth string
+		var resolvedHosts []string
+
+		hop1Server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hop1Auth = r.Header.Get(authorization)
+			http.Redirect(w, r, "http://external.example/step1", http.StatusFound)
+		}))
+		defer hop1Server.Close()
+
+		externalServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/step1" {
+				hop2Auth = r.Header.Get(authorization)
+				http.Redirect(w, r, "http://external.example/step2", http.StatusFound)
+				return
+			}
+			hop3Auth = r.Header.Get(authorization)
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer externalServer.Close()
+
+		hostToAddr := map[string]string{
+			"api.github.com":   hop1Server.Listener.Addr().String(),
+			"external.example": externalServer.Listener.Addr().String(),
+		}
+		dialer := &net.Dialer{}
+		baseTransport := &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if host, _, err := net.SplitHostPort(addr); err == nil {
+					if mapped, ok := hostToAddr[host]; ok {
+						addr = mapped
+					}
+				}
+				return dialer.DialContext(ctx, network, addr)
+			},
+		}
+
+		client := &http.Client{
+			Transport: AddAuthTokenHeaderWithResolver(baseTransport, funcTokenResolver(func(_ context.Context, host string) (auth.Credential, error) {
+				resolvedHosts = append(resolvedHosts, host)
+				if host != "github.com" {
+					return auth.Credential{}, fmt.Errorf("unexpected host %s", host)
+				}
+				return auth.Credential{Token: "GH-TOKEN"}, nil
+			})),
+		}
+
+		req, err := http.NewRequest("GET", "http://api.github.com/download", nil)
+		require.NoError(t, err)
+
+		res, err := client.Do(req)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusNoContent, res.StatusCode)
+		assert.Equal(t, "token GH-TOKEN", hop1Auth)
+		assert.Empty(t, hop2Auth)
+		assert.Empty(t, hop3Auth)
+		assert.Equal(t, []string{"github.com"}, resolvedHosts)
+	})
+
+	t.Run("incomplete redirect chain with nil Response.Request skips credential attachment", func(t *testing.T) {
+		var gotAuth string
+		resolverCalled := false
+		base := &funcTripper{roundTrip: func(req *http.Request) (*http.Response, error) {
+			gotAuth = req.Header.Get(authorization)
+			return &http.Response{StatusCode: http.StatusNoContent, Body: io.NopCloser(strings.NewReader(""))}, nil
+		}}
+
+		tr := AddAuthTokenHeaderWithResolver(base, funcTokenResolver(func(_ context.Context, _ string) (auth.Credential, error) {
+			resolverCalled = true
+			return auth.Credential{Token: "SECRET"}, nil
+		}))
+
+		req, err := http.NewRequest("GET", "https://api.github.com/items", nil)
+		require.NoError(t, err)
+		req.Response = &http.Response{Request: nil}
+
+		res, err := tr.RoundTrip(req)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusNoContent, res.StatusCode)
+		assert.Empty(t, gotAuth)
+		assert.False(t, resolverCalled)
+	})
+}
+
 func TestAddAuthTokenHeaderLegacyConfig(t *testing.T) {
 	// Regression: the primitive config seam that external callers implement must keep attaching tokens, including the
 	// api_host fallback, exactly as it did before refresh support was added.
