@@ -474,7 +474,7 @@ func TestUseRun(t *testing.T) {
 			},
 		},
 		{
-			name: "hybrid auto-creates identity from logged-in account using repo remote host and prints view/delete hints",
+			name: "hybrid auto-creates identity from logged-in account using repo remote host and prints view/edit/delete hints",
 			accounts: []testAcct{
 				{host: "github.com", user: "alice", active: true},
 				{host: "Enterprise.Internal", user: "bob"},
@@ -486,11 +486,11 @@ func TestUseRun(t *testing.T) {
 			wantStderr: []string{
 				"Created identity bob for enterprise.internal account bob",
 				"gh auth identity view bob",
+				"gh auth identity edit bob",
 				"gh auth identity delete bob",
 				"Bound repository",
 			},
-			assertAfter: func(t *testing.T, env *useTestEnv, _, stderr string) {
-				assert.NotContains(t, stderr, "identity edit")
+			assertAfter: func(t *testing.T, env *useTestEnv, _, _ string) {
 				id, err := env.store.GetIdentity("bob")
 				require.NoError(t, err)
 				assert.Equal(t, idstore.Identity{Name: "bob", Host: "enterprise.internal", Account: "bob"}, id)
@@ -547,6 +547,75 @@ func TestUseRun(t *testing.T) {
 				return []string{"--list"}, env.workDir
 			},
 			wantErrMsg: `loading bound identity "work"`,
+		},
+		{
+			name: "binding repo under attributed ancestor directory warns on nested Git attribution inheritance",
+			accounts: []testAcct{
+				{host: "github.com", user: "alice", active: true},
+				{host: "github.com", user: "bob"},
+			},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				_, err := env.store.CreateIdentity(t.Context(), idstore.Identity{
+					Name:     "parent",
+					Host:     "github.com",
+					Account:  "alice",
+					GitName:  "Parent Author",
+					GitEmail: "parent@corp.example",
+				})
+				require.NoError(t, err)
+				require.NoError(t, env.store.SetBinding(t.Context(), idstore.Binding{
+					Identity: "parent",
+					Host:     "github.com",
+					Kind:     idstore.ScopeDirectory,
+					Path:     filepath.Dir(env.repoDir),
+				}))
+				_, err = env.store.CreateIdentity(t.Context(), idstore.Identity{
+					Name:    "child",
+					Host:    "github.com",
+					Account: "bob",
+				})
+				require.NoError(t, err)
+				return []string{"child"}, env.repoDir
+			},
+			wantStderr: []string{
+				"Bound repository",
+				`Nested Git attribution:`,
+				`will inherit user.name "Parent Author"`,
+				`will inherit user.email "parent@corp.example"`,
+			},
+		},
+		{
+			name: "binding repo with conflicting cross-host Git attribution fails cleanly",
+			accounts: []testAcct{
+				{host: "github.com", user: "alice", active: true},
+				{host: "enterprise.internal", user: "bob"},
+			},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				_, err := env.store.CreateIdentity(t.Context(), idstore.Identity{
+					Name:     "gh-id",
+					Host:     "github.com",
+					Account:  "alice",
+					GitEmail: "alice@public.example",
+				})
+				require.NoError(t, err)
+				repoScope, err := idstore.ResolveRepoScope(t.Context(), env.gc, env.repoDir)
+				require.NoError(t, err)
+				require.NoError(t, env.store.SetBinding(t.Context(), idstore.Binding{
+					Identity: "gh-id",
+					Host:     "github.com",
+					Kind:     idstore.ScopeRepository,
+					Path:     repoScope.CommonDir,
+				}))
+				_, err = env.store.CreateIdentity(t.Context(), idstore.Identity{
+					Name:     "ghe-id",
+					Host:     "enterprise.internal",
+					Account:  "bob",
+					GitEmail: "bob@corp.example",
+				})
+				require.NoError(t, err)
+				return []string{"ghe-id"}, env.repoDir
+			},
+			wantErrMsg: "conflicting Git user.email",
 		},
 		{
 			name: "hybrid maps default :443 HTTPS remote port to bare host",

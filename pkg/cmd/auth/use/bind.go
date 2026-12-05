@@ -178,11 +178,15 @@ func bindRun(ctx context.Context, opts *UseOptions) error {
 		}
 		fmt.Fprintf(opts.IO.ErrOut, "%s Created identity %s for %s account %s\n",
 			cs.SuccessIcon(), cs.Bold(created.Name), created.Host, cs.Bold(created.Account))
-		fmt.Fprintf(opts.IO.ErrOut, "  Inspect or remove it later with %s or %s\n",
+		fmt.Fprintf(opts.IO.ErrOut, "  Inspect, edit, or remove it later with %s, %s, or %s\n",
 			cs.Bold(fmt.Sprintf("gh auth identity view %s", created.Name)),
+			cs.Bold(fmt.Sprintf("gh auth identity edit %s", created.Name)),
 			cs.Bold(fmt.Sprintf("gh auth identity delete %s", created.Name)))
 		fmt.Fprintf(opts.IO.ErrOut, "%s Bound %s (%s) to identity %s (%s account %s)\n",
 			cs.SuccessIcon(), string(scopeKind), scopePath, cs.Bold(created.Name), created.Host, cs.Bold(created.Account))
+		for _, warn := range store.NestedAttributionWarnings(created, []idstore.Binding{binding}) {
+			fmt.Fprintf(opts.IO.ErrOut, "%s %s\n", cs.WarningIcon(), warn)
+		}
 		return nil
 	}
 
@@ -191,6 +195,9 @@ func bindRun(ctx context.Context, opts *UseOptions) error {
 	}
 	fmt.Fprintf(opts.IO.ErrOut, "%s Bound %s (%s) to identity %s (%s account %s)\n",
 		cs.SuccessIcon(), string(scopeKind), scopePath, cs.Bold(resolvedID.Name), resolvedID.Host, cs.Bold(resolvedID.Account))
+	for _, warn := range store.NestedAttributionWarnings(resolvedID, []idstore.Binding{binding}) {
+		fmt.Fprintf(opts.IO.ErrOut, "%s %s\n", cs.WarningIcon(), warn)
+	}
 	return nil
 }
 
