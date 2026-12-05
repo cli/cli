@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
 	"os"
 	"runtime"
 	"slices"
@@ -83,6 +84,7 @@ type OwnerScopeProvider interface {
 	ScopeProvider
 	HasOwnerBindings(host string) bool
 	ResolveScopeForOwner(ctx context.Context, host, owner string) (ScopeMatch, bool, error)
+	ExtractRequestOwners(req *http.Request) ([]string, error)
 }
 
 // AuthProvider is the minimal authentication storage seam required by Resolver.
@@ -246,9 +248,11 @@ func (e *ExpiredTokenError) Error() string {
 type Resolver struct {
 	authFunc func() (AuthProvider, error)
 
-	mu            sync.RWMutex
-	selection     Selection
-	scopeProvider ScopeProvider
+	mu               sync.RWMutex
+	selection        Selection
+	scopeProvider    ScopeProvider
+	defaultOwnerHost string
+	defaultOwner     string
 
 	warningsMu sync.Mutex
 	warnings   []string
@@ -290,7 +294,7 @@ func (r *Resolver) Selection() Selection {
 	return r.selection
 }
 
-// SetScopeProvider attaches a persistent scope provider (repository/directory bindings).
+// SetScopeProvider attaches a persistent scope provider (repository/directory/owner bindings).
 func (r *Resolver) SetScopeProvider(provider ScopeProvider) {
 	if r == nil {
 		return
@@ -298,6 +302,20 @@ func (r *Resolver) SetScopeProvider(provider ScopeProvider) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.scopeProvider = provider
+}
+
+// SetDefaultOwner sets the fallback repository owner (for example from -R or
+// GH_REPO) used by ResolveRequestToken when an outgoing HTTP request carries
+// no owner (such as an ID-only GraphQL mutation) and owner bindings exist for
+// the request's host. It has no effect when no owner bindings exist.
+func (r *Resolver) SetDefaultOwner(host, owner string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.defaultOwnerHost = strings.TrimSpace(host)
+	r.defaultOwner = strings.TrimSpace(owner)
 }
 
 // ScopeProvider returns the attached persistent scope provider, if any.
@@ -331,6 +349,167 @@ func (r *Resolver) addWarning(msg string) {
 // ResolveToken resolves a refresh-aware credential for host and satisfies api.TokenResolver.
 func (r *Resolver) ResolveToken(ctx context.Context, host string) (gh.Credential, error) {
 	res, err := r.Resolve(ctx, Target{Host: host})
+	if err != nil {
+		return gh.Credential{}, err
+	}
+	return res.Credential, nil
+}
+
+// ResolveRequestToken resolves a refresh-aware credential for host using
+// optional request-level owner extraction and satisfies api.RequestTokenResolver.
+//
+// Zero-blast-radius fast path: req is only inspected (and req.GetBody() is only
+// called) when no env token or --account/GH_ACCOUNT override applies AND the
+// attached OwnerScopeProvider reports HasOwnerBindings(canonicalHost) == true.
+func (r *Resolver) ResolveRequestToken(ctx context.Context, host string, req *http.Request) (gh.Credential, error) {
+	if req == nil || r == nil || r.authFunc == nil {
+		return r.ResolveToken(ctx, host)
+	}
+
+	r.mu.RLock()
+	sel := r.selection
+	sp := r.scopeProvider
+	defOwnerHost := r.defaultOwnerHost
+	defOwner := r.defaultOwner
+	r.mu.RUnlock()
+
+	if sel.Account != "" || sp == nil {
+		return r.ResolveToken(ctx, host)
+	}
+	osp, ok := sp.(OwnerScopeProvider)
+	if !ok {
+		return r.ResolveToken(ctx, host)
+	}
+
+	auth, err := r.authFunc()
+	if err != nil || auth == nil {
+		return r.ResolveToken(ctx, host)
+	}
+
+	canonicalHost := fastCanonicalHostForOwnerCheck(auth, host)
+	if _, hasEnv := auth.EnvToken(canonicalHost); hasEnv {
+		return r.ResolveToken(ctx, host)
+	}
+
+	matchedOwnerHost := ""
+	if osp.HasOwnerBindings(canonicalHost) {
+		matchedOwnerHost = canonicalHost
+	} else if normalized := ghauth.NormalizeHostname(host); !strings.EqualFold(normalized, canonicalHost) && osp.HasOwnerBindings(normalized) {
+		matchedOwnerHost = normalized
+	}
+	if matchedOwnerHost == "" {
+		return r.ResolveToken(ctx, host)
+	}
+
+	owners, err := osp.ExtractRequestOwners(req)
+	if err != nil {
+		return gh.Credential{}, err
+	}
+	if len(owners) == 0 {
+		if defOwner != "" && defaultOwnerMatchesHost(defOwnerHost, matchedOwnerHost, host) {
+			res, err := r.Resolve(ctx, Target{Host: host, Owner: defOwner})
+			if err != nil {
+				return gh.Credential{}, err
+			}
+			return res.Credential, nil
+		}
+		return r.ResolveToken(ctx, host)
+	}
+	if len(owners) == 1 {
+		res, err := r.Resolve(ctx, Target{Host: host, Owner: owners[0]})
+		if err != nil {
+			return gh.Credential{}, err
+		}
+		return res.Credential, nil
+	}
+
+	return r.resolveMultiOwnerRequestToken(ctx, osp, host, matchedOwnerHost, owners)
+}
+
+func defaultOwnerMatchesHost(defHost, matchedOwnerHost, rawHost string) bool {
+	if defHost == "" {
+		return true
+	}
+	if strings.EqualFold(defHost, matchedOwnerHost) || strings.EqualFold(defHost, rawHost) {
+		return true
+	}
+	normDef := ghauth.NormalizeHostname(defHost)
+	return strings.EqualFold(normDef, matchedOwnerHost) || strings.EqualFold(normDef, ghauth.NormalizeHostname(rawHost))
+}
+
+func fastCanonicalHostForOwnerCheck(auth AuthProvider, host string) string {
+	normalized := ghauth.NormalizeHostname(host)
+	if mapped, ok := auth.HostForAPIHost(normalized); ok && !hasActiveStoredCredential(auth, normalized) {
+		return mapped
+	}
+	return normalized
+}
+
+func (r *Resolver) resolveMultiOwnerRequestToken(
+	ctx context.Context,
+	osp OwnerScopeProvider,
+	rawHost, matchedOwnerHost string,
+	owners []string,
+) (gh.Credential, error) {
+	// If a higher-precedence repository or directory binding already applies to
+	// cwd, it governs the entire request uniformly regardless of owner arguments.
+	firstMatch, hasFirst, err := osp.ResolveScopeForOwner(ctx, matchedOwnerHost, owners[0])
+	if err != nil {
+		return gh.Credential{}, err
+	}
+	if hasFirst && (firstMatch.Source == SourceRepository || firstMatch.Source == SourceDirectory) {
+		res, err := r.Resolve(ctx, Target{Host: rawHost, Owner: owners[0]})
+		if err != nil {
+			return gh.Credential{}, err
+		}
+		return res.Credential, nil
+	}
+
+	var (
+		matchedOwners     []string
+		matchedIdentities []string
+		matchedAccounts   []string
+	)
+	for _, o := range owners {
+		match, ok, scopeErr := osp.ResolveScopeForOwner(ctx, matchedOwnerHost, o)
+		if scopeErr != nil {
+			return gh.Credential{}, scopeErr
+		}
+		if !ok {
+			continue
+		}
+		if !slices.Contains(matchedOwners, match.ScopePath) {
+			matchedOwners = append(matchedOwners, match.ScopePath)
+		}
+		if !slices.Contains(matchedIdentities, match.Identity) {
+			matchedIdentities = append(matchedIdentities, match.Identity)
+		}
+		if !slices.ContainsFunc(matchedAccounts, func(a string) bool { return strings.EqualFold(a, match.Account) }) {
+			matchedAccounts = append(matchedAccounts, match.Account)
+		}
+	}
+
+	if len(matchedOwners) == 0 {
+		// None of the requested owners matched an owner binding. Pass owners[0]
+		// so higher-precedence repo/dir bindings still apply while avoiding
+		// falling back to unrelated cwd remote owners.
+		res, err := r.Resolve(ctx, Target{Host: rawHost, Owner: owners[0]})
+		if err != nil {
+			return gh.Credential{}, err
+		}
+		return res.Credential, nil
+	}
+	if len(matchedAccounts) > 1 {
+		slices.Sort(matchedOwners)
+		slices.Sort(matchedIdentities)
+		return gh.Credential{}, &AmbiguousOwnerBindingError{
+			Host:       matchedOwnerHost,
+			Owners:     matchedOwners,
+			Identities: matchedIdentities,
+		}
+	}
+
+	res, err := r.Resolve(ctx, Target{Host: rawHost, Owner: matchedOwners[0]})
 	if err != nil {
 		return gh.Credential{}, err
 	}

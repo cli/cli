@@ -3,6 +3,7 @@ package identity
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"slices"
 	"strings"
@@ -72,6 +73,12 @@ func (p *ScopeProvider) HasOwnerBindings(host string) bool {
 		}
 	}
 	return false
+}
+
+// ExtractRequestOwners extracts candidate repository/organization owners from
+// an outgoing GitHub HTTP request without consuming req.Body.
+func (p *ScopeProvider) ExtractRequestOwners(req *http.Request) ([]string, error) {
+	return RequestOwners(req)
 }
 
 // ResolveScope resolves the highest-precedence persistent identity binding for

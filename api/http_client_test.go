@@ -448,6 +448,79 @@ func TestNewHTTPClientTokenResolver(t *testing.T) {
 		assert.Empty(t, gotAuth)
 		assert.False(t, resolverCalled)
 	})
+
+	t.Run("prefers RequestTokenResolver when implemented by TokenResolver", func(t *testing.T) {
+		var gotAuth, gotPath string
+		base := &funcTripper{roundTrip: func(req *http.Request) (*http.Response, error) {
+			gotAuth = req.Header.Get(authorization)
+			return &http.Response{StatusCode: http.StatusNoContent, Body: io.NopCloser(strings.NewReader(""))}, nil
+		}}
+
+		tr := AddAuthTokenHeaderWithResolver(base, funcRequestTokenResolver(func(_ context.Context, host string, req *http.Request) (auth.Credential, error) {
+			assert.Equal(t, "github.com", host)
+			gotPath = req.URL.Path
+			return auth.Credential{Token: "OWNER-SCOPED-TOKEN"}, nil
+		}))
+
+		client := &http.Client{Transport: tr}
+		req, err := http.NewRequest("GET", "https://api.github.com/repos/acme/app", nil)
+		require.NoError(t, err)
+
+		res, err := client.Do(req)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusNoContent, res.StatusCode)
+		assert.Equal(t, "/repos/acme/app", gotPath)
+		assert.Equal(t, "token OWNER-SCOPED-TOKEN", gotAuth)
+	})
+
+	t.Run("same-host redirect carries forward previous Authorization without re-resolving ownerless path", func(t *testing.T) {
+		var hop2Auth string
+		resolveCalls := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/repos/acme/app" {
+				http.Redirect(w, r, "/repositories/12345", http.StatusMovedPermanently)
+				return
+			}
+			hop2Auth = r.Header.Get(authorization)
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer srv.Close()
+
+		tr := AddAuthTokenHeaderWithResolver(http.DefaultTransport, funcRequestTokenResolver(func(_ context.Context, _ string, req *http.Request) (auth.Credential, error) {
+			resolveCalls++
+			if strings.HasPrefix(req.URL.Path, "/repos/acme/") {
+				return auth.Credential{Token: "BOB-OWNER-TOKEN"}, nil
+			}
+			return auth.Credential{Token: "ALICE-ACTIVE-TOKEN"}, nil
+		}))
+
+		client := &http.Client{
+			Transport: tr,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				// Simulate stripping Authorization before transport runs so our roundTripper carry-forward is exercised.
+				req.Header.Del(authorization)
+				return nil
+			},
+		}
+		req, err := http.NewRequest("GET", srv.URL+"/repos/acme/app", nil)
+		require.NoError(t, err)
+
+		res, err := client.Do(req)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusNoContent, res.StatusCode)
+		assert.Equal(t, "token BOB-OWNER-TOKEN", hop2Auth)
+		assert.Equal(t, 1, resolveCalls, "same-host redirect should carry forward Authorization instead of re-resolving")
+	})
+}
+
+type funcRequestTokenResolver func(ctx context.Context, host string, req *http.Request) (auth.Credential, error)
+
+func (f funcRequestTokenResolver) ResolveToken(_ context.Context, _ string) (auth.Credential, error) {
+	return auth.Credential{}, fmt.Errorf("unexpected fallback to ResolveToken")
+}
+
+func (f funcRequestTokenResolver) ResolveRequestToken(ctx context.Context, host string, req *http.Request) (auth.Credential, error) {
+	return f(ctx, host, req)
 }
 
 func TestAddAuthTokenHeaderLegacyConfig(t *testing.T) {

@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -1012,4 +1015,174 @@ func TestFormatUnsetCommandForOS(t *testing.T) {
 		Identities: []string{"acme-id", "beta-id"},
 	}
 	assert.Contains(t, ambigErr.Error(), "gh auth use <identity>")
+}
+
+type stubOwnerScopeProvider struct {
+	hasOwners     map[string]bool
+	scopeByKey    map[string]ScopeMatch // "host" or "host:owner"
+	extractFn     func(*http.Request) ([]string, error)
+	extractCalled int
+}
+
+func (s *stubOwnerScopeProvider) HasOwnerBindings(host string) bool {
+	return s.hasOwners[host]
+}
+
+func (s *stubOwnerScopeProvider) ResolveScope(_ context.Context, host string) (ScopeMatch, bool, error) {
+	m, ok := s.scopeByKey[host]
+	return m, ok, nil
+}
+
+func (s *stubOwnerScopeProvider) ResolveScopeForOwner(_ context.Context, host, owner string) (ScopeMatch, bool, error) {
+	if m, ok := s.scopeByKey[host]; ok && (m.Source == SourceRepository || m.Source == SourceDirectory) {
+		return m, true, nil
+	}
+	if owner != "" {
+		if m, ok := s.scopeByKey[host+":"+strings.ToLower(owner)]; ok {
+			return m, true, nil
+		}
+		return ScopeMatch{}, false, nil
+	}
+	m, ok := s.scopeByKey[host]
+	return m, ok, nil
+}
+
+func (s *stubOwnerScopeProvider) ExtractRequestOwners(req *http.Request) ([]string, error) {
+	s.extractCalled++
+	if s.extractFn != nil {
+		return s.extractFn(req)
+	}
+	return nil, nil
+}
+
+func TestResolveRequestTokenZeroBlastRadiusAndMultiOwner(t *testing.T) {
+	makeCfg := func(t *testing.T) gh.Config {
+		t.Helper()
+		cfg, _ := config.NewIsolatedTestConfig(t, "")
+		_, err := cfg.Authentication().Login("github.com", "alice", "TOK_ALICE", "https", false)
+		require.NoError(t, err)
+		_, err = cfg.Authentication().Login("github.com", "bob", "TOK_BOB", "https", false)
+		require.NoError(t, err)
+		_, err = cfg.Authentication().Login("github.com", "carol", "TOK_CAROL", "https", false)
+		require.NoError(t, err)
+		require.NoError(t, cfg.Authentication().SwitchUser("github.com", "alice"))
+		return cfg
+	}
+
+	t.Run("zero-blast-radius fast path never inspects request or GetBody when no owner bindings exist", func(t *testing.T) {
+		cfg := makeCfg(t)
+		r := New(func() (gh.Config, error) { return cfg, nil })
+		sp := &stubOwnerScopeProvider{
+			hasOwners:  map[string]bool{},
+			scopeByKey: map[string]ScopeMatch{},
+		}
+		r.SetScopeProvider(sp)
+
+		getBodyCalled := false
+		req, err := http.NewRequest(http.MethodPost, "https://api.github.com/graphql", strings.NewReader("{}"))
+		require.NoError(t, err)
+		req.GetBody = func() (io.ReadCloser, error) {
+			getBodyCalled = true
+			return io.NopCloser(strings.NewReader("{}")), nil
+		}
+
+		cred, err := r.ResolveRequestToken(context.Background(), "github.com", req)
+		require.NoError(t, err)
+		assert.Equal(t, "TOK_ALICE", cred.Token)
+		assert.Equal(t, 0, sp.extractCalled)
+		assert.False(t, getBodyCalled)
+	})
+
+	t.Run("fast path skips request inspection when GH_TOKEN or --account is set", func(t *testing.T) {
+		cfg := makeCfg(t)
+		sp := &stubOwnerScopeProvider{
+			hasOwners: map[string]bool{"github.com": true},
+			scopeByKey: map[string]ScopeMatch{
+				"github.com:acme": {Identity: "acme", Host: "github.com", Account: "bob", Source: SourceOwner, ScopePath: "acme"},
+			},
+			extractFn: func(*http.Request) ([]string, error) { return []string{"acme"}, nil },
+		}
+
+		req, err := http.NewRequest(http.MethodGet, "https://api.github.com/repos/acme/app", nil)
+		require.NoError(t, err)
+
+		rFlag := New(func() (gh.Config, error) { return cfg, nil })
+		rFlag.SetScopeProvider(sp)
+		rFlag.SetSelection(Selection{Account: "carol", Source: SourceFlag})
+		cred, err := rFlag.ResolveRequestToken(context.Background(), "github.com", req)
+		require.NoError(t, err)
+		assert.Equal(t, "TOK_CAROL", cred.Token)
+		assert.Equal(t, 0, sp.extractCalled)
+
+		t.Setenv("GH_TOKEN", "ENV_TOK")
+		rEnv := New(func() (gh.Config, error) { return cfg, nil })
+		rEnv.SetScopeProvider(sp)
+		cred, err = rEnv.ResolveRequestToken(context.Background(), "github.com", req)
+		require.NoError(t, err)
+		assert.Equal(t, "ENV_TOK", cred.Token)
+		assert.Equal(t, 0, sp.extractCalled)
+	})
+
+	t.Run("resolves single bound owner and fails closed on conflicting multi-owner GraphQL requests", func(t *testing.T) {
+		cfg := makeCfg(t)
+		sp := &stubOwnerScopeProvider{
+			hasOwners: map[string]bool{"github.com": true},
+			scopeByKey: map[string]ScopeMatch{
+				"github.com:acme": {Identity: "acme-id", Host: "github.com", Account: "bob", Source: SourceOwner, ScopePath: "acme"},
+				"github.com:beta": {Identity: "beta-id", Host: "github.com", Account: "carol", Source: SourceOwner, ScopePath: "beta"},
+			},
+		}
+		r := New(func() (gh.Config, error) { return cfg, nil })
+		r.SetScopeProvider(sp)
+
+		req, err := http.NewRequest(http.MethodGet, "https://api.github.com/repos/acme/app", nil)
+		require.NoError(t, err)
+
+		sp.extractFn = func(*http.Request) ([]string, error) { return []string{"acme"}, nil }
+		cred, err := r.ResolveRequestToken(context.Background(), "github.com", req)
+		require.NoError(t, err)
+		assert.Equal(t, "TOK_BOB", cred.Token)
+
+		// Request body read errors propagate instead of falling back to active account.
+		readErr := errors.New("body read failed")
+		sp.extractFn = func(*http.Request) ([]string, error) { return nil, readErr }
+		_, err = r.ResolveRequestToken(context.Background(), "github.com", req)
+		require.ErrorIs(t, err, readErr)
+
+		// Conflicting bound accounts fail closed with AmbiguousOwnerBindingError.
+		sp.extractFn = func(*http.Request) ([]string, error) { return []string{"acme", "beta"}, nil }
+		_, err = r.ResolveRequestToken(context.Background(), "github.com", req)
+		var ambigErr *AmbiguousOwnerBindingError
+		require.ErrorAs(t, err, &ambigErr)
+		assert.Equal(t, []string{"acme", "beta"}, ambigErr.Owners)
+
+		// Fork checkout: one bound owner alongside an unbound fork owner uses the single bound account.
+		sp.extractFn = func(*http.Request) ([]string, error) { return []string{"acme", "bob-fork"}, nil }
+		cred, err = r.ResolveRequestToken(context.Background(), "github.com", req)
+		require.NoError(t, err)
+		assert.Equal(t, "TOK_BOB", cred.Token)
+
+		// All-unbound multi-owner request does NOT fall back to cwd's owner binding (stays on active alice).
+		sp.scopeByKey["github.com"] = ScopeMatch{Identity: "cwd-acme", Host: "github.com", Account: "bob", Source: SourceOwner, ScopePath: "acme"}
+		sp.extractFn = func(*http.Request) ([]string, error) { return []string{"unbound-one", "unbound-two"}, nil }
+		cred, err = r.ResolveRequestToken(context.Background(), "github.com", req)
+		require.NoError(t, err)
+		assert.Equal(t, "TOK_ALICE", cred.Token)
+		delete(sp.scopeByKey, "github.com")
+
+		// Default owner from -R / GH_REPO governs ownerless ID-only GraphQL mutations.
+		r.SetDefaultOwner("github.com", "acme")
+		sp.extractFn = func(*http.Request) ([]string, error) { return nil, nil }
+		cred, err = r.ResolveRequestToken(context.Background(), "github.com", req)
+		require.NoError(t, err)
+		assert.Equal(t, "TOK_BOB", cred.Token)
+		r.SetDefaultOwner("", "")
+
+		// Repository binding overrides multi-owner GraphQL requests cleanly.
+		sp.scopeByKey["github.com"] = ScopeMatch{Identity: "repo-id", Host: "github.com", Account: "carol", Source: SourceRepository, ScopePath: "/repo/.git"}
+		sp.extractFn = func(*http.Request) ([]string, error) { return []string{"acme", "beta"}, nil }
+		cred, err = r.ResolveRequestToken(context.Background(), "github.com", req)
+		require.NoError(t, err)
+		assert.Equal(t, "TOK_CAROL", cred.Token)
+	})
 }
