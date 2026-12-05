@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -2064,7 +2065,7 @@ func TestParseWorktrees(t *testing.T) {
 				branch refs/heads/feature
 			`),
 			want: []Worktree{
-				{Path: "/path/to/bare", Ref: ""},
+				{Path: "/path/to/bare", Ref: "", Bare: true},
 				{Path: "/path/to/feature-wt", Ref: "refs/heads/feature"},
 			},
 		},
@@ -2151,6 +2152,38 @@ func TestClientWorktreesListsRepositoryWorktrees(t *testing.T) {
 		{Path: filepath.ToSlash(repo.dir), Ref: "refs/heads/trunk"},
 		{Path: filepath.ToSlash(worktreeDir), Ref: "refs/heads/feature"},
 	}, worktrees)
+}
+
+func TestParseWorktreesZ(t *testing.T) {
+	out := "worktree /repo/main\x00HEAD abc\x00branch refs/heads/main\x00\x00" +
+		"worktree /repo/wt\nline\x00HEAD def\x00branch refs/heads/feat\x00\x00" +
+		"worktree /repo/bare.git\x00bare\x00\x00"
+	got := parseWorktreesZ([]byte(out))
+	assert.Equal(t, []Worktree{
+		{Path: "/repo/main", Ref: "refs/heads/main"},
+		{Path: "/repo/wt\nline", Ref: "refs/heads/feat"},
+		{Path: "/repo/bare.git", Bare: true},
+	}, got)
+}
+
+func TestClientWorktreesPreservesNewlinePath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("newline in path is not valid on Windows")
+	}
+	repo := newTestRepo(t)
+	repo.run(t, "commit", "--quiet", "--allow-empty", "-m", "initial commit")
+	repo.run(t, "branch", "feature")
+	worktreeParent, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	worktreeDir := filepath.Join(worktreeParent, "wt\nline")
+	repo.run(t, "worktree", "add", "--quiet", worktreeDir, "feature")
+
+	worktrees, err := repo.client.Worktrees(t.Context())
+	require.NoError(t, err)
+	assert.Contains(t, worktrees, Worktree{
+		Path: filepath.ToSlash(worktreeDir),
+		Ref:  "refs/heads/feature",
+	})
 }
 
 func TestClientWorktreeRemoveRemovesOptionLikePath(t *testing.T) {
