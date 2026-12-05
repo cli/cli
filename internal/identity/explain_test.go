@@ -6,11 +6,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cli/cli/v2/git"
 	"github.com/cli/cli/v2/internal/config"
+	"github.com/cli/cli/v2/internal/gh"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -242,11 +245,85 @@ func TestExplainPrecedenceAndGitProvenance(t *testing.T) {
 		assert.Equal(t, "alice", report.Git.EffectiveUsername.Value)
 		require.Len(t, report.Git.CredentialHelpers, 1)
 		assert.Equal(t, "osxkeychain", report.Git.CredentialHelpers[0].Value)
+		assert.Empty(t, report.Git.ConditionalHelpers, "host-wide empty reset must clear earlier conditional helpers too")
+
+		// Unrelated path-scoped and user-scoped helpers stay out of active CredentialHelpers
+		// and are surfaced separately in ConditionalHelpers (sanitized).
+		runGit(t, gitPath, unboundRepo, "config", "--local", "credential.https://github.com/other-repo.helper", "store")
+		runGit(t, gitPath, unboundRepo, "config", "--local", "credential.https://other:SECRET_U@github.com.helper", "cache")
+		reportCond, err := Explain(ctx, baseOpts(unboundRepo))
+		require.NoError(t, err)
+		require.Len(t, reportCond.Git.CredentialHelpers, 1)
+		assert.Equal(t, "osxkeychain", reportCond.Git.CredentialHelpers[0].Value)
+		require.Len(t, reportCond.Git.ConditionalHelpers, 2)
+		assert.Equal(t, "store", reportCond.Git.ConditionalHelpers[0].Value)
+		assert.Equal(t, "cache", reportCond.Git.ConditionalHelpers[1].Value)
+		assert.Equal(t, "credential.https://github.com.helper", reportCond.Git.ConditionalHelpers[1].Key)
+		rawCond, err := json.Marshal(reportCond)
+		require.NoError(t, err)
+		assert.NotContains(t, string(rawCond), "SECRET_U")
 
 		runGit(t, gitPath, unboundRepo, "config", "--local", "--add", "credential.https://github.com.username", "")
 		reportCleared, err := Explain(ctx, baseOpts(unboundRepo))
 		require.NoError(t, err)
 		assert.Nil(t, reportCleared.Git.EffectiveUsername)
+	})
+
+	t.Run("read-only explain does not create identities.lock and works on read-only config dir", func(t *testing.T) {
+		roStore, roTmp, _ := newIsolatedTestStore(t)
+		roRepo := filepath.Join(roTmp, "ro-repo")
+		require.NoError(t, os.MkdirAll(roRepo, 0o755))
+		runGit(t, gitPath, roRepo, "init", "-q")
+		runGit(t, gitPath, roRepo, "remote", "add", "origin", "https://github.com/octo/ro.git")
+
+		_, err := roStore.CreateIdentity(ctx, Identity{Name: "ro-id", Host: "github.com", Account: "bob"})
+		require.NoError(t, err)
+		roScope, err := ResolveRepoScope(ctx, gc, roRepo)
+		require.NoError(t, err)
+		require.NoError(t, roStore.SetBinding(ctx, Binding{Identity: "ro-id", Host: "github.com", Kind: ScopeRepository, Path: roScope.CommonDir}))
+
+		// Remove identities.lock and make config dir read-only (on Unix) to prove Explain never writes.
+		lockFile := roStore.lockPath()
+		require.NoError(t, os.Remove(lockFile))
+		cfgDir := filepath.Dir(roStore.AuthConfigPath())
+		if runtime.GOOS != "windows" {
+			require.NoError(t, os.Chmod(cfgDir, 0o500))
+			t.Cleanup(func() { _ = os.Chmod(cfgDir, 0o700) })
+		}
+
+		opts := baseOpts(roRepo)
+		opts.Store = roStore
+		report, err := Explain(ctx, opts)
+		require.NoError(t, err)
+		assert.Equal(t, ExplainLevelRepositoryBinding, report.Effective.Source)
+		assert.Equal(t, "bob", report.Effective.Account)
+		_, statLockErr := os.Stat(lockFile)
+		assert.True(t, os.IsNotExist(statLockErr), "Explain must not create identities.lock")
+	})
+
+	t.Run("legacy token-only active credential without saved username resolves active_account tier", func(t *testing.T) {
+		legacyCfg, _ := config.NewIsolatedTestConfig(t, "")
+		legacyCfg.Set("github.com", "oauth_token", "LEGACY_TOK_NO_USER_SECRET")
+		require.NoError(t, legacyCfg.Write())
+		emptyStore, legacyTmp, _ := newIsolatedTestStore(t)
+		plainDir := filepath.Join(legacyTmp, "plain")
+		require.NoError(t, os.MkdirAll(plainDir, 0o755))
+
+		opts := baseOpts(plainDir)
+		opts.Store = emptyStore
+		opts.AuthConfig = legacyCfg.Authentication()
+		report, err := Explain(ctx, opts)
+		require.NoError(t, err)
+		assert.Equal(t, ExplainLevelActiveAccount, report.Effective.Source)
+		assert.Empty(t, report.Effective.Account)
+		assert.Equal(t, ExplainStatusLoggedIn, report.Effective.Status)
+		assert.True(t, report.Precedence[4].Active)
+		assert.Equal(t, "stored token (username unknown)", report.Precedence[4].Detail)
+		assert.Empty(t, report.Warnings)
+
+		raw, err := json.Marshal(report)
+		require.NoError(t, err)
+		assert.NotContains(t, string(raw), "LEGACY_TOK_NO_USER_SECRET")
 	})
 
 	t.Run("logged-out bound account warns with unset advice and does not fall back", func(t *testing.T) {
@@ -490,4 +567,61 @@ func TestSanitizeRemoteURLAndCredentialKey(t *testing.T) {
 
 	assert.Equal(t, "credential.https://github.com.helper", SanitizeCredentialKey("credential.https://github.com#secret.helper"))
 	assert.Equal(t, "credential.https://github.com.helper", SanitizeCredentialKey("credential.https://user:pass@github.com?q=1#frag.helper"))
+}
+
+func TestCheckCredentialExpiryWarning(t *testing.T) {
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	past := now.Add(-time.Hour)
+	future := now.Add(time.Hour)
+
+	t.Run("access valid and refresh expired emits future renewal notice", func(t *testing.T) {
+		msg := checkCredentialExpiryWarning("github.com", "bob", gh.Credential{
+			Token:                 "tok",
+			RefreshToken:          "rtok",
+			ExpiresAt:             &future,
+			RefreshTokenExpiresAt: &past,
+		}, now)
+		assert.Contains(t, msg, "refresh token for github.com account bob has expired")
+		assert.Contains(t, msg, "current access token is still valid")
+		assert.NotContains(t, msg, "the token for github.com account bob has expired")
+	})
+
+	t.Run("access expired and refresh expired emits expired token error", func(t *testing.T) {
+		msg := checkCredentialExpiryWarning("github.com", "bob", gh.Credential{
+			Token:                 "tok",
+			RefreshToken:          "rtok",
+			ExpiresAt:             &past,
+			RefreshTokenExpiresAt: &past,
+		}, now)
+		assert.Contains(t, msg, "the token for github.com account bob has expired")
+		assert.Contains(t, msg, "gh auth login --hostname github.com")
+	})
+
+	t.Run("access expired and non-refreshable emits expired token error", func(t *testing.T) {
+		msg := checkCredentialExpiryWarning("github.com", "bob", gh.Credential{
+			Token:     "tok",
+			ExpiresAt: &past,
+		}, now)
+		assert.Contains(t, msg, "the token for github.com account bob has expired")
+	})
+
+	t.Run("access expired and refresh valid emits no warning", func(t *testing.T) {
+		msg := checkCredentialExpiryWarning("github.com", "bob", gh.Credential{
+			Token:                 "tok",
+			RefreshToken:          "rtok",
+			ExpiresAt:             &past,
+			RefreshTokenExpiresAt: &future,
+		}, now)
+		assert.Empty(t, msg)
+	})
+
+	t.Run("access valid and refresh valid emits no warning", func(t *testing.T) {
+		msg := checkCredentialExpiryWarning("github.com", "bob", gh.Credential{
+			Token:                 "tok",
+			RefreshToken:          "rtok",
+			ExpiresAt:             &future,
+			RefreshTokenExpiresAt: &future,
+		}, now)
+		assert.Empty(t, msg)
+	})
 }

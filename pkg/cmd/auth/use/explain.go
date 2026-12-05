@@ -91,6 +91,8 @@ func renderExplainHuman(ios *iostreams.IOStreams, report idstore.ExplainReport) 
 	}
 	if report.Effective.Account != "" {
 		fmt.Fprintf(w, "  Account:  %s (%s)\n", cs.Bold(report.Effective.Account), colorExplainStatus(cs, report.Effective.Status))
+	} else if report.Effective.Source == idstore.ExplainLevelActiveAccount && report.Effective.Status == idstore.ExplainStatusLoggedIn {
+		fmt.Fprintf(w, "  Account:  stored token (username unknown, %s)\n", colorExplainStatus(cs, report.Effective.Status))
 	} else {
 		fmt.Fprintf(w, "  Status:   %s\n", colorExplainStatus(cs, report.Effective.Status))
 	}
@@ -150,6 +152,13 @@ func renderExplainHuman(ios *iostreams.IOStreams, report idstore.ExplainReport) 
 			fmt.Fprintln(w, "  Helpers:")
 			for _, h := range report.Git.CredentialHelpers {
 				fmt.Fprintf(w, "    - %s [%s] (%s)\n", h.Value, h.Scope, h.Origin)
+			}
+		}
+
+		if len(report.Git.ConditionalHelpers) > 0 {
+			fmt.Fprintln(w, "  Conditional helpers:")
+			for _, h := range report.Git.ConditionalHelpers {
+				fmt.Fprintf(w, "    - %s = %s [%s] (%s)\n", h.Key, h.Value, h.Scope, h.Origin)
 			}
 		}
 
@@ -259,7 +268,13 @@ func formatLevelSummary(cs *iostreams.ColorScheme, lvl idstore.ExplainPrecedence
 		}
 		return fmt.Sprintf("%s (%s)", cs.Bold(lvl.Identity), colorExplainStatus(cs, lvl.Status))
 	case idstore.ExplainLevelActiveAccount:
-		return fmt.Sprintf("%s (%s)", cs.Bold(lvl.Account), colorExplainStatus(cs, lvl.Status))
+		if lvl.Account != "" {
+			return fmt.Sprintf("%s (%s)", cs.Bold(lvl.Account), colorExplainStatus(cs, lvl.Status))
+		}
+		if lvl.Detail != "" {
+			return fmt.Sprintf("%s (%s)", lvl.Detail, colorExplainStatus(cs, lvl.Status))
+		}
+		return colorExplainStatus(cs, lvl.Status)
 	default:
 		return lvl.Status
 	}
