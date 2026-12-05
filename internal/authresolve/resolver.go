@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"github.com/cli/cli/v2/internal/gh"
 	pkgauth "github.com/cli/cli/v2/pkg/auth"
 	ghauth "github.com/cli/go-gh/v2/pkg/auth"
+	shellquote "github.com/kballard/go-shellquote"
 )
 
 // Source describes how an account or credential was chosen for a host.
@@ -171,13 +173,48 @@ func (e *BoundAccountMissingError) Error() string {
 		scopeLabel = "directory"
 	}
 	return fmt.Sprintf(
-		"identity %[1]q binds this %[2]s to %[3]s account %[4]q, which is not logged in; run `gh auth login --hostname %[3]s` or `gh auth use --unset`",
-		e.Identity, scopeLabel, e.Host, e.Account,
+		"identity %[1]q binds this %[2]s to %[3]s account %[4]q, which is not logged in; run `gh auth login --hostname %[3]s` or `%[5]s`",
+		e.Identity, scopeLabel, e.Host, e.Account, FormatUnsetCommand(e.Source, e.ScopePath, e.Host),
 	)
 }
 
 func (e *BoundAccountMissingError) Is(target error) bool {
 	return target == pkgauth.ErrMustAbort
+}
+
+// FormatUnsetCommand returns the shell-quoted `gh auth use --unset` command
+// targeting the given binding scope and host.
+func FormatUnsetCommand(src Source, scopePath, host string) string {
+	return formatUnsetCommandForOS(runtime.GOOS == "windows", src, scopePath, host)
+}
+
+func formatUnsetCommandForOS(isWindows bool, src Source, scopePath, host string) string {
+	args := []string{"gh", "auth", "use", "--unset"}
+	if src == SourceBindingDirectory && scopePath != "" {
+		args = append(args, "--directory", scopePath)
+	}
+	if host != "" {
+		args = append(args, "--hostname", host)
+	}
+	if !isWindows {
+		return shellquote.Join(args...)
+	}
+	quoted := make([]string, len(args))
+	for i, arg := range args {
+		quoted[i] = quoteWindowsArg(arg)
+	}
+	return strings.Join(quoted, " ")
+}
+
+func quoteWindowsArg(arg string) string {
+	if arg == "" {
+		return `""`
+	}
+	if !strings.ContainsAny(arg, " \t\n\r&|<>^%\"'()") {
+		return arg
+	}
+	escaped := strings.ReplaceAll(arg, `"`, `\"`)
+	return `"` + escaped + `"`
 }
 
 // ExpiredTokenError is returned when a selected or bound account's refresh
