@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/MakeNowJust/heredoc"
+	"github.com/cli/cli/v2/git"
 	"github.com/cli/cli/v2/internal/authresolve"
 	ghconfig "github.com/cli/cli/v2/internal/config"
 	"github.com/cli/cli/v2/internal/gh"
@@ -1029,6 +1030,58 @@ func Test_helperRun(t *testing.T) {
 			wantStdout: "",
 			wantStderr: "",
 		},
+		{
+			name: "GH_HOST=gist.github.com does not block fallback to github.com",
+			opts: CredentialOptions{
+				Operation:    "get",
+				MultiAccount: true,
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "alice", "ALICE_TOKEN", "", false)
+				require.NoError(t, err)
+				t.Setenv("GH_HOST", "gist.github.com")
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				return authresolve.New(cfgFunc), cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=gist.github.com
+			`),
+			wantStdout: heredoc.Doc(`
+				protocol=https
+				host=gist.github.com
+				username=alice
+				password=ALICE_TOKEN
+			`),
+		},
+		{
+			name: "GH_HOST=gist.corp.example does not block fallback to corp.example",
+			opts: CredentialOptions{
+				Operation:    "get",
+				MultiAccount: true,
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("corp.example", "alice", "CORP_ALICE_TOK", "", false)
+				require.NoError(t, err)
+				t.Setenv("GH_HOST", "gist.corp.example")
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				return authresolve.New(cfgFunc), cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=gist.corp.example
+			`),
+			wantStdout: heredoc.Doc(`
+				protocol=https
+				host=gist.corp.example
+				username=alice
+				password=CORP_ALICE_TOK
+			`),
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1056,6 +1109,12 @@ func TestGitCredentialFillQuitStopsFallback(t *testing.T) {
 	gitPath, err := exec.LookPath("git")
 	if err != nil {
 		t.Skip("git not found in PATH")
+	}
+
+	git.IsolateConfig(t)
+	if orig, ok := os.LookupEnv("GIT_CONFIG_SYSTEM"); ok {
+		require.NoError(t, os.Unsetenv("GIT_CONFIG_SYSTEM"))
+		t.Cleanup(func() { _ = os.Setenv("GIT_CONFIG_SYSTEM", orig) })
 	}
 
 	tmpDir := t.TempDir()
@@ -1086,14 +1145,14 @@ func TestGitCredentialFillQuitStopsFallback(t *testing.T) {
 			"-c", "credential.helper="+helper2,
 			"credential", "fill",
 		)
+		// Run outside the repository checkout so Git cannot read the local .git/config.
+		cmd.Dir = tmpDir
 		cmd.Stdin = strings.NewReader(fmt.Sprintf("protocol=https\nhost=%s\n\n", host))
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
 		env := []string{
 			"GIT_TERMINAL_PROMPT=0",
-			"GIT_CONFIG_NOSYSTEM=1",
-			"GIT_CONFIG_GLOBAL=" + filepath.Join(tmpDir, "empty.gitconfig"),
 			"GH_WANT_HELPER_PROCESS=1",
 			"GH_CONFIG_DIR=" + cfgDir,
 			cmdutil.EnvExperimentalMultiAccount + "=1",
@@ -1108,8 +1167,8 @@ func TestGitCredentialFillQuitStopsFallback(t *testing.T) {
 			k, _, _ := strings.Cut(kv, "=")
 			switch strings.ToUpper(k) {
 			case "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
-				"GH_HOST", "GH_ACCOUNT", "GH_CONFIG_DIR", "GH_EXPERIMENTAL_MULTI_ACCOUNT", "GIT_TERMINAL_PROMPT",
-				"GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GH_WANT_HELPER_PROCESS":
+				"GH_HOST", "GH_ACCOUNT", "GH_CONFIG_DIR", "GH_EXPERIMENTAL_MULTI_ACCOUNT",
+				"GIT_TERMINAL_PROMPT", "GH_WANT_HELPER_PROCESS":
 				continue
 			}
 			env = append(env, kv)

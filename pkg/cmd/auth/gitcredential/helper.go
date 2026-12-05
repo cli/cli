@@ -337,9 +337,14 @@ func matchesLegacySingleAccount(fullConfig func() (gh.Config, error), host, user
 	return err == nil && activeUser != "" && strings.EqualFold(activeUser, username)
 }
 
-// hasDirectConfiguredHost reports whether host has any direct configuration or
-// keyring entry (including an unreadable or malformed record), so gist.<host>
-// never falls back to its parent host when gist.<host> was configured.
+type persistedHostsProvider interface {
+	PersistedHosts() []string
+}
+
+// hasDirectConfiguredHost reports whether host has any persisted configuration
+// or keyring entry (including an unreadable or malformed record), so gist.<host>
+// never falls back to its parent host when gist.<host> was configured. It avoids
+// auth.Hosts() because that includes ambient GH_HOST even with no saved config.
 func hasDirectConfiguredHost(fullConfig func() (gh.Config, error), host string) bool {
 	if fullConfig == nil || host == "" {
 		return false
@@ -355,10 +360,12 @@ func hasDirectConfiguredHost(fullConfig func() (gh.Config, error), host string) 
 	if len(auth.UsersForHost(host)) > 0 {
 		return true
 	}
-	if slices.ContainsFunc(auth.Hosts(), func(h string) bool {
-		return strings.EqualFold(h, host)
-	}) {
-		return true
+	if persisted, ok := auth.(persistedHostsProvider); ok {
+		if slices.ContainsFunc(persisted.PersistedHosts(), func(h string) bool {
+			return strings.EqualFold(h, host)
+		}) {
+			return true
+		}
 	}
 	if activeUser, err := auth.ActiveUser(host); err == nil && activeUser != "" {
 		return true

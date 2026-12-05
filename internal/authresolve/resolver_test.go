@@ -887,4 +887,18 @@ func TestResolverAPIHostPreservesSubdomainStorageKeyOnActivePath(t *testing.T) {
 		assert.Equal(t, "garage-bob", res.Account)
 		assert.Equal(t, "TOK_GARAGE_BOB", res.Credential.Token)
 	})
+
+	t.Run("DisableAPIHost ignores ambient GH_HOST when checking stored subdomain config", func(t *testing.T) {
+		cfg, _ := config.NewIsolatedTestConfig(t, "")
+		_, err := cfg.Authentication().Login("github.com", "alice", "TOK_GITHUB", "", false)
+		require.NoError(t, err)
+		t.Setenv("GH_HOST", "gist.github.com")
+
+		r := New(func() (gh.Config, error) { return cfg, nil })
+		res, err := r.Resolve(context.Background(), Target{Host: "gist.github.com", DisableAPIHost: true})
+		require.NoError(t, err)
+		assert.Equal(t, "github.com", res.Host)
+		assert.Equal(t, "alice", res.Account)
+		assert.Equal(t, "TOK_GITHUB", res.Credential.Token)
+	})
 }

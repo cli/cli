@@ -91,6 +91,12 @@ type exactHostTokenProvider interface {
 	HostOAuthToken(hostname string) (string, bool)
 }
 
+// persistedHostsProvider is optionally implemented by storage-backed providers
+// to list hosts persisted directly in hosts.yml without ambient GH_HOST.
+type persistedHostsProvider interface {
+	PersistedHosts() []string
+}
+
 // Resolution describes the winning account, credential, and provenance for a host.
 type Resolution struct {
 	Host          string
@@ -525,9 +531,16 @@ func hasExactStoredHostConfig(auth AuthProvider, exactHost string) bool {
 	if len(auth.UsersForHost(exactHost)) > 0 {
 		return true
 	}
-	if slices.ContainsFunc(auth.Hosts(), func(h string) bool {
-		return strings.EqualFold(h, exactHost)
-	}) {
+	// Check persisted hosts.yml keys rather than auth.Hosts(), which includes
+	// ambient GH_HOST even when GH_HOST has no saved credentials.
+	if persisted, ok := auth.(persistedHostsProvider); ok {
+		if slices.ContainsFunc(persisted.PersistedHosts(), func(h string) bool {
+			return strings.EqualFold(h, exactHost)
+		}) {
+			return true
+		}
+	}
+	if activeUser, err := auth.ActiveUser(exactHost); err == nil && activeUser != "" {
 		return true
 	}
 	if exactProvider, ok := auth.(exactHostTokenProvider); ok {
