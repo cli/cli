@@ -28,6 +28,7 @@ type UseOptions struct {
 	Store            *idstore.Store
 	Prompter         usePrompter
 	Cwd              func() (string, error)
+	EnvLookup        func(string) (string, bool)
 	RepoRemoteHosts  func(context.Context, *git.Client, string) ([]string, error)
 	DetectSSHRemotes func(context.Context, *git.Client, string, string) ([]idstore.SSHRemote, error)
 	InspectHelpers   func(context.Context, *idstore.Store, *git.Client, idstore.InspectOptions) (idstore.HelperReport, error)
@@ -40,6 +41,7 @@ type UseOptions struct {
 	Unset                       bool
 	View                        bool
 	List                        bool
+	Explain                     bool
 	OverrideGitCredentialHelper bool
 }
 
@@ -52,6 +54,31 @@ var bindingJSONFields = []string{
 	"path",
 }
 
+var explainJSONFields = []string{
+	"cwd",
+	"effective",
+	"git",
+	"host",
+	"precedence",
+	"scope",
+	"warnings",
+}
+
+var useJSONFields = []string{
+	"account",
+	"cwd",
+	"effective",
+	"git",
+	"host",
+	"identity",
+	"kind",
+	"loggedIn",
+	"path",
+	"precedence",
+	"scope",
+	"warnings",
+}
+
 // NewCmdUse returns the `gh auth use` command.
 func NewCmdUse(f *cmdutil.Factory, runF func(*UseOptions) error) *cobra.Command {
 	opts := &UseOptions{
@@ -61,6 +88,7 @@ func NewCmdUse(f *cmdutil.Factory, runF func(*UseOptions) error) *cobra.Command 
 		Store:     f.IdentityStore,
 		Prompter:  f.Prompter,
 		Cwd:       os.Getwd,
+		EnvLookup: os.LookupEnv,
 		RepoRemoteHosts: func(ctx context.Context, gc *git.Client, dir string) ([]string, error) {
 			return idstore.RepoRemoteHosts(ctx, gc, dir, ghssh.NewTranslator())
 		},
@@ -91,8 +119,13 @@ func NewCmdUse(f *cmdutil.Factory, runF func(*UseOptions) error) *cobra.Command 
 			to acknowledge this non-interactively.
 
 			Use %[1]s--view%[1]s to show active bindings for the current directory, %[1]s--list%[1]s to
-			list all bindings, or %[1]s--unset%[1]s to remove a binding. With %[1]s--json%[1]s, both
-			%[1]s--view%[1]s and %[1]s--list%[1]s emit a JSON array of matching bindings.
+			list all bindings, %[1]s--explain%[1]s to trace effective account precedence and live
+			Git credential configuration, or %[1]s--unset%[1]s to remove a binding.
+
+			With %[1]s--json%[1]s, %[1]s--view%[1]s and %[1]s--list%[1]s accept %[1]saccount%[1]s, %[1]shost%[1]s, %[1]sidentity%[1]s,
+			%[1]skind%[1]s, %[1]sloggedIn%[1]s, and %[1]spath%[1]s (emitting a JSON array), while %[1]s--explain%[1]s
+			accepts %[1]scwd%[1]s, %[1]seffective%[1]s, %[1]sgit%[1]s, %[1]shost%[1]s, %[1]sprecedence%[1]s, %[1]sscope%[1]s, and
+			%[1]swarnings%[1]s (emitting a JSON object).
 		`, "`"),
 		Example: heredoc.Doc(`
 			# Bind the current repository (and its linked worktrees) to a saved identity or account
@@ -109,6 +142,9 @@ func NewCmdUse(f *cmdutil.Factory, runF func(*UseOptions) error) *cobra.Command 
 
 			# List all persistent bindings
 			$ gh auth use --list
+
+			# Explain effective account precedence and Git credential configuration
+			$ gh auth use --explain
 
 			# Remove the binding for the current repository
 			$ gh auth use --unset
@@ -136,22 +172,22 @@ func NewCmdUse(f *cmdutil.Factory, runF func(*UseOptions) error) *cobra.Command 
 
 			hasTarget := len(args) == 1
 			if err := cmdutil.MutuallyExclusive(
-				"specify only one of `<identity-or-account>`, `--unset`, `--view`, or `--list`",
-				hasTarget, opts.Unset, opts.View, opts.List,
+				"specify only one of `<identity-or-account>`, `--unset`, `--view`, `--list`, or `--explain`",
+				hasTarget, opts.Unset, opts.View, opts.List, opts.Explain,
 			); err != nil {
 				return err
 			}
-			if !hasTarget && !opts.Unset && !opts.View && !opts.List {
-				return cmdutil.FlagErrorf("specify an identity or account name, or one of `--unset`, `--view`, or `--list`")
+			if !hasTarget && !opts.Unset && !opts.View && !opts.List && !opts.Explain {
+				return cmdutil.FlagErrorf("specify an identity or account name, or one of `--unset`, `--view`, `--list`, or `--explain`")
 			}
 			if opts.OverrideGitCredentialHelper && !hasTarget {
-				return cmdutil.FlagErrorf("`--override-git-credential-helper` cannot be used with `--unset`, `--view`, or `--list`")
+				return cmdutil.FlagErrorf("`--override-git-credential-helper` cannot be used with `--unset`, `--view`, `--list`, or `--explain`")
 			}
-			if opts.Directory != "" && (opts.View || opts.List) {
-				return cmdutil.FlagErrorf("`--directory` cannot be used with `--view` or `--list`")
+			if opts.Directory != "" && (opts.View || opts.List || opts.Explain) {
+				return cmdutil.FlagErrorf("`--directory` cannot be used with `--view`, `--list`, or `--explain`")
 			}
-			if opts.Exporter != nil && !opts.View && !opts.List {
-				return cmdutil.FlagErrorf("`--json` can only be used with `--view` or `--list`")
+			if opts.Exporter != nil && !opts.View && !opts.List && !opts.Explain {
+				return cmdutil.FlagErrorf("`--json` can only be used with `--view`, `--list`, or `--explain`")
 			}
 
 			if runF != nil {
@@ -166,8 +202,25 @@ func NewCmdUse(f *cmdutil.Factory, runF func(*UseOptions) error) *cobra.Command 
 	cmd.Flags().BoolVar(&opts.Unset, "unset", false, "Remove the identity binding for the current repository or --directory")
 	cmd.Flags().BoolVar(&opts.View, "view", false, "View active identity bindings for the current directory")
 	cmd.Flags().BoolVar(&opts.List, "list", false, "List all persistent identity bindings")
+	cmd.Flags().BoolVar(&opts.Explain, "explain", false, "Explain effective multi-account precedence and Git credential configuration")
 	cmd.Flags().BoolVar(&opts.OverrideGitCredentialHelper, "override-git-credential-helper", false, "Acknowledge overriding existing external Git credential helpers for the host inside bound scopes (unbound repositories are not modified)")
-	cmdutil.AddJSONFlags(cmd, &opts.Exporter, bindingJSONFields)
+	cmdutil.AddJSONFlagsWithFieldResolver(cmd, &opts.Exporter, useJSONFields, func(_ *cobra.Command, args []string) ([]string, error) {
+		hasTarget := len(args) > 0
+		if hasTarget || opts.Unset {
+			return nil, cmdutil.FlagErrorf("`--json` can only be used with `--view`, `--list`, or `--explain`")
+		}
+		switch {
+		case opts.Explain && !opts.View && !opts.List:
+			return explainJSONFields, nil
+		case (opts.View || opts.List) && !opts.Explain:
+			return bindingJSONFields, nil
+		case opts.Explain || opts.View || opts.List:
+			// Multiple conflicting mode flags; let RunE report MutuallyExclusive.
+			return useJSONFields, nil
+		default:
+			return nil, cmdutil.FlagErrorf("`--json` can only be used with `--view`, `--list`, or `--explain`")
+		}
+	})
 
 	return cmd
 }
@@ -182,6 +235,8 @@ func useRun(opts *UseOptions) error {
 		return viewRun(ctx, opts)
 	case opts.List:
 		return listRun(ctx, opts)
+	case opts.Explain:
+		return explainRun(ctx, opts)
 	default:
 		return bindRun(ctx, opts)
 	}

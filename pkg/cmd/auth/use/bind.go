@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
-	"slices"
 	"sort"
 	"strings"
 
@@ -16,7 +14,6 @@ import (
 	idstore "github.com/cli/cli/v2/internal/identity"
 	"github.com/cli/cli/v2/internal/text"
 	"github.com/cli/cli/v2/pkg/cmdutil"
-	"github.com/google/shlex"
 )
 
 func bindRun(ctx context.Context, opts *UseOptions) error {
@@ -131,9 +128,9 @@ func bindRun(ctx context.Context, opts *UseOptions) error {
 		fmt.Fprintf(opts.IO.ErrOut, "%s Cannot bind %s for %s because conflicting Git credential settings take precedence:\n",
 			cs.FailureIcon(), string(scopeKind), resolvedID.Host)
 		for _, c := range report.Blocking {
-			safeKey := sanitizeCredentialKey(c.Key)
+			safeKey := idstore.SanitizeCredentialKey(c.Key)
 			if strings.HasSuffix(c.Key, ".helper") {
-				fmt.Fprintf(opts.IO.ErrOut, "  - [%s] %s = %s (%s): %s\n", c.Scope, safeKey, formatHelperDisplay(c.Value), c.Origin, c.Reason)
+				fmt.Fprintf(opts.IO.ErrOut, "  - [%s] %s = %s (%s): %s\n", c.Scope, safeKey, idstore.FormatHelperDisplay(c.Value), c.Origin, c.Reason)
 			} else {
 				fmt.Fprintf(opts.IO.ErrOut, "  - [%s] %s = %q (%s): %s\n", c.Scope, safeKey, c.Value, c.Origin, c.Reason)
 			}
@@ -146,7 +143,7 @@ func bindRun(ctx context.Context, opts *UseOptions) error {
 		fmt.Fprintf(opts.IO.ErrOut, "%s Found %s active for %s:\n",
 			cs.WarningIcon(), text.Pluralize(len(report.Overridable), "existing non-`gh` Git credential helper"), resolvedID.Host)
 		for _, h := range report.Overridable {
-			fmt.Fprintf(opts.IO.ErrOut, "  - [%s] %s = %s (%s)\n", h.Scope, sanitizeCredentialKey(h.Key), formatHelperDisplay(h.Value), h.Origin)
+			fmt.Fprintf(opts.IO.ErrOut, "  - [%s] %s = %s (%s)\n", h.Scope, idstore.SanitizeCredentialKey(h.Key), idstore.FormatHelperDisplay(h.Value), h.Origin)
 		}
 		fmt.Fprintf(opts.IO.ErrOut, "  Binding will neutralize existing credential helpers for %s inside bound scopes only; unbound repositories are not modified.\n", resolvedID.Host)
 
@@ -279,7 +276,7 @@ func resolveHostForHybridAccount(
 		if err != nil {
 			return "", err
 		}
-		mapped, err := mapRemoteHostsForHybridAccount(authCfg, hosts)
+		mapped, err := idstore.MapRemoteHosts(authCfg, hosts)
 		if err != nil {
 			return "", err
 		}
@@ -300,33 +297,6 @@ func resolveHostForHybridAccount(
 		return "", fmt.Errorf("invalid default hostname %q: %w", rawHost, err)
 	}
 	return host, nil
-}
-
-// mapRemoteHostsForHybridAccount normalizes repository remote hosts and maps
-// distinct gist subdomains (such as gist.github.com and gist.<tenant>.ghe.com)
-// back to their parent host when the gist host is not independently configured.
-// Non-default ports (such as :8443) are rejected.
-func mapRemoteHostsForHybridAccount(authCfg gh.AuthConfig, hosts []string) ([]string, error) {
-	seen := map[string]struct{}{}
-	var out []string
-	for _, raw := range hosts {
-		norm, err := idstore.NormalizeHost(raw)
-		if err != nil {
-			return nil, fmt.Errorf("invalid remote hostname %q: %w", raw, err)
-		}
-		if parent, ok := authresolve.GistParentHost(norm); ok && !authCfg.HasStoredHostConfig(norm) {
-			if gistHost, hasGist := idstore.GistCredentialHost(parent); hasGist && gistHost == norm {
-				norm = parent
-			}
-		}
-		if _, exists := seen[norm]; exists {
-			continue
-		}
-		seen[norm] = struct{}{}
-		out = append(out, norm)
-	}
-	slices.Sort(out)
-	return out, nil
 }
 
 func detectSSHAcrossWorktrees(
@@ -361,83 +331,12 @@ func detectSSHAcrossWorktrees(
 	return all, nil
 }
 
-// formatHelperDisplay returns a redacted, secret-safe label for a Git
-// credential helper value. Inline shell helpers ("!...") are never echoed,
-// option-like first tokens ("-..." or "...=...") are replaced with a generic
-// label, arguments are stripped, and URL userinfo is removed.
-func formatHelperDisplay(raw string) string {
-	v := strings.TrimSpace(raw)
-	if v == "" {
-		return "(empty reset)"
-	}
-	if strings.HasPrefix(v, "!") {
-		return "custom shell helper"
-	}
-	var tok string
-	if parts, err := shlex.Split(v); err == nil && len(parts) > 0 {
-		tok = parts[0]
-	} else if fields := strings.Fields(v); len(fields) > 0 {
-		tok = fields[0]
-	}
-	if tok == "" || strings.HasPrefix(tok, "-") || strings.Contains(tok, "=") {
-		return "custom credential helper"
-	}
-	if strings.Contains(tok, "://") {
-		if u, err := url.Parse(tok); err == nil && u.Scheme != "" {
-			u.User = nil
-			u.RawQuery = ""
-			u.Fragment = ""
-			return u.String()
-		}
-		return "custom credential helper"
-	}
-	if strings.Contains(tok, "@") {
-		return "custom credential helper"
-	}
-	return tok
-}
-
-// sanitizeCredentialKey removes any URL userinfo (such as user:pass@) and query
-// parameters from a Git credential config key before displaying it to the user.
-func sanitizeCredentialKey(key string) string {
-	if !strings.HasPrefix(key, "credential.") {
-		return key
-	}
-	rest := key[len("credential."):]
-	lastDot := strings.LastIndexByte(rest, '.')
-	if lastDot <= 0 {
-		return key
-	}
-	pattern := rest[:lastDot]
-	attr := rest[lastDot+1:]
-	if !strings.Contains(pattern, "@") && !strings.Contains(pattern, "?") {
-		return key
-	}
-	hadScheme := strings.Contains(pattern, "://")
-	parseInput := pattern
-	if !hadScheme {
-		parseInput = "https://" + pattern
-	}
-	u, err := url.Parse(parseInput)
-	if err != nil {
-		return "credential.<redacted-url>." + attr
-	}
-	u.User = nil
-	u.RawQuery = ""
-	u.Fragment = ""
-	sanitized := u.String()
-	if !hadScheme {
-		sanitized = strings.TrimPrefix(sanitized, "https://")
-	}
-	return "credential." + sanitized + "." + attr
-}
-
 func formatSSHRefusalError(host string, remotes []idstore.SSHRemote) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "cannot bind repository for %s because it uses %s (Core HTTPS bindings do not route SSH remotes; no configuration was modified):",
 		host, text.Pluralize(len(remotes), "SSH remote"))
 	for _, r := range remotes {
-		fmt.Fprintf(&b, "\n  - %s (%s)", r.Name, r.URL)
+		fmt.Fprintf(&b, "\n  - %s (%s)", r.Name, idstore.SanitizeRemoteURL(r.URL))
 	}
 	b.WriteString("\nSwitch the remote URL to HTTPS to use Core HTTPS identity bindings.")
 	return errors.New(b.String())
