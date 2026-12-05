@@ -336,8 +336,9 @@ func TestStoreIdentityAndBindingLifecycle(t *testing.T) {
 	repoDir := filepath.Join(tmp, "repo-dir", ".git")
 	require.NoError(t, os.MkdirAll(repoDir, 0o755))
 	require.NoError(t, store.SetBinding(ctx, Binding{Identity: "corp", Kind: ScopeRepository, Path: repoDir}))
-	removedByDel, err := store.DeleteIdentity(ctx, "corp")
+	deletedCorp, removedByDel, err := store.DeleteIdentity(ctx, "corp")
 	require.NoError(t, err)
+	assert.Equal(t, Identity{Name: "corp", Host: "ghe.internal", Account: "alice-corp"}, deletedCorp)
 	assert.Len(t, removedByDel, 1)
 
 	_, err = store.GetIdentity("corp")
@@ -617,6 +618,59 @@ func TestStoreRealGitPrecedenceAndUnboundIsolation(t *testing.T) {
 	out, err := cmd.Output()
 	require.Error(t, err, "unbound repo must not receive gh credential username, got %q", string(out))
 	assert.Equal(t, "existing-helper", gitConfigGet(t, gitPath, unboundRepo, "credential.helper"))
+}
+
+func TestStoreDeleteIdentityIfUnchanged(t *testing.T) {
+	store, _, _ := newIsolatedTestStore(t)
+	ctx := t.Context()
+
+	orig, err := store.CreateIdentity(ctx, Identity{Name: "work", Host: "github.com", Account: "bob"})
+	require.NoError(t, err)
+	workDir := filepath.Join(t.TempDir(), "work")
+	require.NoError(t, os.MkdirAll(workDir, 0o755))
+	require.NoError(t, store.SetBinding(ctx, Binding{
+		Identity: "work",
+		Host:     "github.com",
+		Kind:     ScopeDirectory,
+		Path:     workDir,
+	}))
+	origBindings, err := store.BindingsForIdentity("work")
+	require.NoError(t, err)
+
+	// Rejects deletion when bindings changed since inspection.
+	extraDir := filepath.Join(t.TempDir(), "extra")
+	require.NoError(t, os.MkdirAll(extraDir, 0o755))
+	require.NoError(t, store.SetBinding(ctx, Binding{
+		Identity: "work",
+		Host:     "github.com",
+		Kind:     ScopeDirectory,
+		Path:     extraDir,
+	}))
+	_, _, err = store.DeleteIdentityIfUnchanged(ctx, "work", orig, origBindings)
+	require.ErrorIs(t, err, ErrIdentityChanged)
+	got, err := store.GetIdentity("work")
+	require.NoError(t, err)
+	assert.Equal(t, "bob", got.Account)
+
+	// Rejects deletion when the identity was replaced for another account.
+	deletedOrig, _, err := store.DeleteIdentity(ctx, "work")
+	require.NoError(t, err)
+	assert.Equal(t, orig, deletedOrig)
+	replacement, err := store.CreateIdentity(ctx, Identity{Name: "work", Host: "github.com", Account: "alice"})
+	require.NoError(t, err)
+	_, _, err = store.DeleteIdentityIfUnchanged(ctx, "work", orig, nil)
+	require.ErrorIs(t, err, ErrIdentityChanged)
+	got, err = store.GetIdentity("work")
+	require.NoError(t, err)
+	assert.Equal(t, "alice", got.Account)
+
+	// Succeeds when both identity and bindings match.
+	deletedRep, removed, err := store.DeleteIdentityIfUnchanged(ctx, "work", replacement, nil)
+	require.NoError(t, err)
+	assert.Equal(t, replacement, deletedRep)
+	assert.Empty(t, removed)
+	_, err = store.GetIdentity("work")
+	require.ErrorIs(t, err, ErrIdentityNotFound)
 }
 
 func runGit(t *testing.T, gitPath, dir string, args ...string) string {
