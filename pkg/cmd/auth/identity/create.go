@@ -54,7 +54,8 @@ func NewCmdCreate(f *cmdutil.Factory, runF func(*CreateOptions) error) *cobra.Co
 			if none is configured). Without %[1]s--account%[1]s, an interactive prompt selects
 			from saved accounts on that host; %[1]s--account%[1]s is required non-interactively.
 
-			Both host and account are immutable after creation.
+			Both host and account are immutable after creation. To bind an identity to
+			a repository or directory tree, run %[1]sgh auth use <name>%[1]s.
 		`, "`"),
 		Example: heredoc.Doc(`
 			# Create an identity for a saved account on the default host
@@ -164,6 +165,8 @@ func createRun(opts *CreateOptions) error {
 	fmt.Fprintf(opts.IO.ErrOut, "%s Created identity %s for %s account %s\n",
 		cs.SuccessIcon(), cs.Bold(created.Name), created.Host, cs.Bold(created.Account))
 	fmt.Fprintf(opts.IO.ErrOut, "  Config file: %s\n", opts.Store.IdentityPath(created.Name))
+	fmt.Fprintf(opts.IO.ErrOut, "  To bind it to a repository or directory, run: %s\n",
+		cs.Bold(fmt.Sprintf("gh auth use %s", created.Name)))
 
 	return nil
 }

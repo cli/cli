@@ -584,6 +584,10 @@ func TestAccountFlagWiring(t *testing.T) {
 					path: []string{"auth", "identity", "delete"},
 					args: []string{"auth", "identity", "delete", "work", "--account", "bob"},
 				},
+				{
+					path: []string{"auth", "use"},
+					args: []string{"auth", "use", "work", "--account", "bob"},
+				},
 			} {
 				f := newTestRootFactory(t, nil)
 				rootCmd, err := NewCmdRoot(f, &telemetry.NoOpService{}, "1.0.0", "")

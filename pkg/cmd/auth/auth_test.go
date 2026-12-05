@@ -10,8 +10,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestNewCmdAuthIdentity(t *testing.T) {
-	t.Run("registers identity subcommand and disables telemetry", func(t *testing.T) {
+func TestNewCmdAuthMultiAccountSubcommands(t *testing.T) {
+	t.Run("registers identity and use subcommands and disables telemetry", func(t *testing.T) {
 		ios, _, _, _ := iostreams.Test()
 		cmd := NewCmdAuth(&cmdutil.Factory{IOStreams: ios}, &telemetry.NoOpService{})
 
@@ -27,5 +27,10 @@ func TestNewCmdAuthIdentity(t *testing.T) {
 		}
 		assert.ElementsMatch(t, []string{"create", "list", "view", "delete"}, subNames)
 		assert.NotContains(t, subNames, "edit")
+
+		useCmd, _, err := cmd.Find([]string{"use"})
+		require.NoError(t, err)
+		require.Equal(t, "use", useCmd.Name())
+		assert.Equal(t, "disabled", useCmd.Annotations["telemetry"])
 	})
 }

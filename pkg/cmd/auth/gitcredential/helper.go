@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/cli/cli/v2/internal/authresolve"
@@ -109,22 +111,87 @@ func helperRun(opts *CredentialOptions) error {
 		return cmdutil.SilentError
 	}
 
-	lookupHost := wants["host"]
+	lookupHost := normalizeHTTPSLookupHost(wants["host"])
 	ctx := context.Background()
 	var (
-		res authresolve.Resolution
-		err error
+		res      authresolve.Resolution
+		err      error
+		hasBound bool
 	)
 
-	// When Git requested a specific username (for example via
-	// credential.<host>.username or user@host) with no explicit GH_ACCOUNT
-	// override, resolve that username directly so env tokens still win and
-	// we avoid touching or refreshing the unrelated active user.
 	explicitOverride := opts.Resolver.Selection().Account != ""
+	hasEnvToken := hasAuthoritativeEnvToken(opts.Config, lookupHost)
+
+	var (
+		boundMatch authresolve.ScopeMatch
+		boundErr   error
+	)
+	if !explicitOverride && !hasEnvToken {
+		boundMatch, hasBound, boundErr = resolveBoundScopeForGitHost(ctx, opts.Resolver.ScopeProvider(), opts.Config, lookupHost)
+		if boundErr != nil {
+			fmt.Fprint(opts.IO.Out, "quit=true\n")
+			fmt.Fprintln(opts.IO.ErrOut, boundErr)
+			return cmdutil.SilentError
+		}
+	}
+
 	useGitRequestedUser := !explicitOverride &&
+		!hasEnvToken &&
 		wants["username"] != "" &&
 		!strings.EqualFold(wants["username"], tokenUser)
-	if useGitRequestedUser {
+
+	if hasBound {
+		// A persistent binding applies to this host: reject conflicting URL
+		// usernames (such as https://alice@host/... inside a bob-bound repo)
+		// and fail closed whenever the bound account has no usable credential.
+		if wants["username"] != "" &&
+			!strings.EqualFold(wants["username"], tokenUser) &&
+			!strings.EqualFold(wants["username"], boundMatch.Account) {
+			fmt.Fprint(opts.IO.Out, "quit=true\n")
+			fmt.Fprintf(opts.IO.ErrOut,
+				"remote URL username conflicts with bound identity %q (%s account %s); update the remote URL or run `%s`\n",
+				boundMatch.Identity, boundMatch.Host, boundMatch.Account,
+				authresolve.FormatUnsetCommand(boundMatch.Source, boundMatch.ScopePath, boundMatch.Host),
+			)
+			return cmdutil.SilentError
+		}
+
+		// Resolve directly against boundMatch.Host so a subdomain binding
+		// (such as gist.github.com) never falls back to a parent host's credentials.
+		res, err = resolveDirectGitHost(ctx, opts.Resolver, boundMatch.Host)
+		if err != nil {
+			fmt.Fprint(opts.IO.Out, "quit=true\n")
+			if expiredErr, ok := errors.AsType[*authresolve.ExpiredTokenError](err); ok {
+				fmt.Fprintf(opts.IO.ErrOut, "the token for %s has expired; please run 'gh auth login' to re-authenticate\n", expiredErr.Host)
+				return cmdutil.SilentError
+			}
+			fmt.Fprintln(opts.IO.ErrOut, err)
+			return cmdutil.SilentError
+		}
+		if res.RefreshStatus == gh.RefreshStatusExpired {
+			fmt.Fprint(opts.IO.Out, "quit=true\n")
+			fmt.Fprintf(opts.IO.ErrOut, "the token for %s has expired; please run 'gh auth login' to re-authenticate\n", res.Host)
+			return cmdutil.SilentError
+		}
+		if res.Credential.Token == "" ||
+			(res.Source != authresolve.SourceEnvToken &&
+				(!strings.EqualFold(res.Host, boundMatch.Host) || !strings.EqualFold(res.Account, boundMatch.Account))) {
+			boundMissing := &authresolve.BoundAccountMissingError{
+				Host:      boundMatch.Host,
+				Account:   boundMatch.Account,
+				Identity:  boundMatch.Identity,
+				Source:    boundMatch.Source,
+				ScopePath: boundMatch.ScopePath,
+			}
+			fmt.Fprint(opts.IO.Out, "quit=true\n")
+			fmt.Fprintln(opts.IO.ErrOut, boundMissing)
+			return cmdutil.SilentError
+		}
+	} else if useGitRequestedUser {
+		// Unbound repository/directory with an explicit username in Git:
+		// resolve that username directly so we avoid touching or refreshing
+		// an unrelated active user, preserving existing behavior for unknown
+		// user@host URLs.
 		userResolver := authresolve.New(opts.Config)
 		userResolver.SetSelection(authresolve.Selection{
 			Account: wants["username"],
@@ -161,9 +228,10 @@ func helperRun(opts *CredentialOptions) error {
 	} else {
 		res, err = resolveGitHost(ctx, opts.Resolver, opts.Config, lookupHost)
 		if err != nil {
-			if explicitOverride {
+			_, isBoundMissing := errors.AsType[*authresolve.BoundAccountMissingError](err)
+			if explicitOverride || isBoundMissing {
 				// Tell git credential fill to stop immediately when an explicit
-				// account selection fails on a known host.
+				// account selection or persistent scope binding fails.
 				fmt.Fprint(opts.IO.Out, "quit=true\n")
 			}
 			if expiredErr, ok := errors.AsType[*authresolve.ExpiredTokenError](err); ok {
@@ -173,17 +241,38 @@ func helperRun(opts *CredentialOptions) error {
 			fmt.Fprintln(opts.IO.ErrOut, err)
 			return cmdutil.SilentError
 		}
+		// If an explicit GH_ACCOUNT override returned no credential because
+		// all accounts on a bound GHES host were logged out, fail closed.
+		if explicitOverride && !hasEnvToken && res.Credential.Token == "" && res.RefreshStatus != gh.RefreshStatusExpired {
+			boundForOverride, hasBoundForOverride, overrideBoundErr := resolveBoundScopeForGitHost(ctx, opts.Resolver.ScopeProvider(), opts.Config, lookupHost)
+			if overrideBoundErr != nil {
+				fmt.Fprint(opts.IO.Out, "quit=true\n")
+				fmt.Fprintln(opts.IO.ErrOut, overrideBoundErr)
+				return cmdutil.SilentError
+			}
+			if hasBoundForOverride {
+				sel := opts.Resolver.Selection()
+				fmt.Fprint(opts.IO.Out, "quit=true\n")
+				fmt.Fprintln(opts.IO.ErrOut, &authresolve.AccountNotFoundError{
+					Host:    boundForOverride.Host,
+					Account: sel.Account,
+					Source:  sel.Source,
+				})
+				return cmdutil.SilentError
+			}
+		}
 	}
 
 	cred := res.Credential
+	// A rejected refresh token can only be recovered by re-authenticating. Notify the user on
+	// stderr, which git surfaces, and hand git no credential rather than one that is already dead.
 	if res.RefreshStatus == gh.RefreshStatusExpired {
-		if explicitOverride {
+		if explicitOverride || res.Source == authresolve.SourceBindingRepository || res.Source == authresolve.SourceBindingDirectory {
 			fmt.Fprint(opts.IO.Out, "quit=true\n")
 		}
 		fmt.Fprintf(opts.IO.ErrOut, "the token for %s has expired; please run 'gh auth login' to re-authenticate\n", res.Host)
 		return cmdutil.SilentError
 	}
-
 	gotToken := cred.Token
 	var gotUser string
 	if res.Source == authresolve.SourceEnvToken || strings.HasSuffix(cred.Source, "_TOKEN") {
@@ -200,7 +289,8 @@ func helperRun(opts *CredentialOptions) error {
 		return cmdutil.SilentError
 	}
 
-	if !explicitOverride && wants["username"] != "" && gotUser != tokenUser && !strings.EqualFold(wants["username"], gotUser) {
+	allowTokenUserInBoundScope := hasBound && strings.EqualFold(wants["username"], tokenUser)
+	if !explicitOverride && !allowTokenUserInBoundScope && wants["username"] != "" && gotUser != tokenUser && !strings.EqualFold(wants["username"], gotUser) {
 		return cmdutil.SilentError
 	}
 
@@ -255,6 +345,88 @@ func hasAuthorityHost(hostPort string) bool {
 		h = splitHost
 	}
 	return strings.TrimSpace(h) != ""
+}
+
+// normalizeHTTPSLookupHost strips an explicit default HTTPS port (numeric 443)
+// from hostPort for account and scope lookup.
+func normalizeHTTPSLookupHost(hostPort string) string {
+	h, port, err := net.SplitHostPort(hostPort)
+	if err != nil {
+		return hostPort
+	}
+	if n, convErr := strconv.Atoi(port); convErr == nil && n == 443 {
+		return h
+	}
+	return hostPort
+}
+
+// hasAuthoritativeEnvToken reports whether an environment variable token
+// applies to lookupHost (or its normalized/parent host).
+func hasAuthoritativeEnvToken(fullConfig func() (gh.Config, error), lookupHost string) bool {
+	if lookupHost == "" {
+		return false
+	}
+	cfg, err := fullConfig()
+	if err != nil {
+		return false
+	}
+	auth := cfg.Authentication()
+	if _, ok := auth.EnvToken(lookupHost); ok {
+		return true
+	}
+	if norm := ghauth.NormalizeHostname(lookupHost); norm != "" && !strings.EqualFold(norm, lookupHost) {
+		if _, ok := auth.EnvToken(norm); ok {
+			return true
+		}
+	}
+	if strings.HasPrefix(strings.ToLower(lookupHost), "gist.") {
+		if stripped := lookupHost[len("gist."):]; stripped != "" {
+			if _, ok := auth.EnvToken(stripped); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// gitCredentialHostCandidates returns the hostnames checked for lookupHost:
+// lookupHost itself, plus its normalized/parent host ONLY when lookupHost does
+// not have direct configuration of its own in hosts.yml/keyring.
+func gitCredentialHostCandidates(fullConfig func() (gh.Config, error), lookupHost string) []string {
+	candidates := []string{lookupHost}
+	if hasDirectConfiguredHost(fullConfig, lookupHost) {
+		return candidates
+	}
+	if norm := ghauth.NormalizeHostname(lookupHost); norm != "" && !strings.EqualFold(norm, lookupHost) {
+		candidates = append(candidates, norm)
+	}
+	if strings.HasPrefix(strings.ToLower(lookupHost), "gist.") {
+		if stripped := lookupHost[len("gist."):]; stripped != "" && !slices.ContainsFunc(candidates, func(c string) bool {
+			return strings.EqualFold(c, stripped)
+		}) {
+			candidates = append(candidates, stripped)
+		}
+	}
+	return candidates
+}
+
+// resolveBoundScopeForGitHost checks whether sp binds the current working
+// directory for lookupHost (or its parent host when gist.<host> is not directly
+// configured in hosts.yml/keyring).
+func resolveBoundScopeForGitHost(ctx context.Context, sp authresolve.ScopeProvider, fullConfig func() (gh.Config, error), lookupHost string) (authresolve.ScopeMatch, bool, error) {
+	if sp == nil || lookupHost == "" {
+		return authresolve.ScopeMatch{}, false, nil
+	}
+	for _, h := range gitCredentialHostCandidates(fullConfig, lookupHost) {
+		match, ok, err := sp.ResolveScope(ctx, h)
+		if err != nil {
+			return authresolve.ScopeMatch{}, false, err
+		}
+		if ok {
+			return match, true, nil
+		}
+	}
+	return authresolve.ScopeMatch{}, false, nil
 }
 
 // matchesLegacySingleAccount reports whether host is configured in the legacy
@@ -321,6 +493,13 @@ func resolveGitHost(ctx context.Context, resolver *authresolve.Resolver, fullCon
 	}
 	if hasDirectConfiguredHost(fullConfig, host) {
 		return res, nil
+	}
+	if sp := resolver.ScopeProvider(); sp != nil {
+		if _, hasExactBinding, scopeErr := sp.ResolveScope(ctx, host); scopeErr != nil {
+			return authresolve.Resolution{}, scopeErr
+		} else if hasExactBinding {
+			return res, nil
+		}
 	}
 	return resolveDirectGitHost(ctx, resolver, stripped)
 }
