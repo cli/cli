@@ -194,6 +194,9 @@ func NewCmdRoot(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder, ve
 			referenceCmd = helpTopicCmd
 		}
 	}
+	if cmdutil.IsMultiAccountEnabled(f) {
+		cmd.AddCommand(NewCmdHelpTopic(f.IOStreams, multiAccountHelpTopic))
+	}
 
 	// Extensions
 	em := f.ExtensionManager

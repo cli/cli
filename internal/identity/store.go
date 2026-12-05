@@ -226,6 +226,65 @@ func (s *Store) LoadSnapshot(ctx context.Context) (StoreSnapshot, error) {
 	return snap, nil
 }
 
+// LoadSnapshotReadOnly reads auth.gitconfig and all referenced identities
+// without creating or opening identities.lock for writing, so read-only
+// inspection works on clean or read-only config directories. Because
+// auth.gitconfig and identities/*.gitconfig are published via atomic rename, it
+// re-reads auth.gitconfig after loading referenced identities and retries
+// briefly if auth.gitconfig changed concurrently.
+func (s *Store) LoadSnapshotReadOnly() (StoreSnapshot, error) {
+	const maxAttempts = 3
+	authPath := s.AuthConfigPath()
+	for range maxAttempts {
+		before, err := os.ReadFile(authPath)
+		if os.IsNotExist(err) {
+			return StoreSnapshot{}, nil
+		}
+		if err != nil {
+			return StoreSnapshot{}, fmt.Errorf("reading %s: %w", authConfigFile, err)
+		}
+
+		bindings, err := parseAuthConfigBindings(isWindowsPlatform, before)
+		if err != nil {
+			return StoreSnapshot{}, fmt.Errorf("parsing %s: %w", authConfigFile, err)
+		}
+		snap := StoreSnapshot{
+			Bindings:     bindings,
+			Identities:   make(map[string]Identity, len(bindings)),
+			IdentityErrs: map[string]error{},
+		}
+		for _, b := range bindings {
+			if _, loaded := snap.Identities[b.Identity]; loaded {
+				continue
+			}
+			if _, failed := snap.IdentityErrs[b.Identity]; failed {
+				continue
+			}
+			id, idErr := s.GetIdentity(b.Identity)
+			if idErr != nil {
+				snap.IdentityErrs[b.Identity] = idErr
+				continue
+			}
+			snap.Identities[b.Identity] = id
+		}
+
+		after, err := os.ReadFile(authPath)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return StoreSnapshot{}, fmt.Errorf("re-reading %s: %w", authConfigFile, err)
+		}
+		if bytes.Equal(before, after) {
+			if len(snap.Bindings) == 0 {
+				return StoreSnapshot{}, nil
+			}
+			return snap, nil
+		}
+	}
+	return StoreSnapshot{}, fmt.Errorf("reading %s: concurrent update did not stabilize", authConfigFile)
+}
+
 // ListIdentities returns all saved identities sorted by name.
 func (s *Store) ListIdentities() ([]Identity, error) {
 	dir := filepath.Join(s.configDir, identitiesSubdir)
