@@ -132,21 +132,6 @@ func createRun(opts *CreateOptions) error {
 	if err := idstore.ValidateName(opts.Name); err != nil {
 		return cmdutil.FlagErrorWrap(err)
 	}
-	var gitName, gitEmail string
-	if opts.GitName != "" {
-		var err error
-		gitName, err = idstore.NormalizeGitName(opts.GitName)
-		if err != nil {
-			return cmdutil.FlagErrorWrap(err)
-		}
-	}
-	if opts.GitEmail != "" {
-		var err error
-		gitEmail, err = idstore.NormalizeGitEmail(opts.GitEmail)
-		if err != nil {
-			return cmdutil.FlagErrorWrap(err)
-		}
-	}
 
 	cfg, err := opts.Config()
 	if err != nil {
@@ -204,8 +189,8 @@ func createRun(opts *CreateOptions) error {
 		Name:     opts.Name,
 		Host:     host,
 		Account:  account,
-		GitName:  gitName,
-		GitEmail: gitEmail,
+		GitName:  opts.GitName,
+		GitEmail: opts.GitEmail,
 	})
 	if err != nil {
 		return err

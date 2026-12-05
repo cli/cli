@@ -298,7 +298,7 @@ func isHealthyStatus(status string) bool {
 }
 
 func formatExplainGitAttributionValue(cs *iostreams.ColorScheme, u *idstore.ExplainGitEntry) string {
-	if u.Scope == "command" {
+	if u.Redacted {
 		return cs.Yellow("(redacted)")
 	}
 	if strings.TrimSpace(u.Value) == "" {

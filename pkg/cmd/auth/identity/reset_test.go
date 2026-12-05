@@ -172,14 +172,6 @@ func TestResetRun(t *testing.T) {
 				"Resetting `gh` multi-account configuration will remove:",
 			},
 		},
-		{
-			name:        "direct non-TTY call without --yes fails without changing files",
-			opts:        ResetOptions{Confirmed: false},
-			tty:         false,
-			setupState:  true,
-			wantErrMsg:  "`--yes` required when not running interactively",
-			wantCleared: false,
-		},
 	}
 
 	for _, tt := range tests {

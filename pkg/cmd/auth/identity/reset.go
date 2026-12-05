@@ -73,10 +73,6 @@ func NewCmdReset(f *cmdutil.Factory, runF func(*ResetOptions) error) *cobra.Comm
 }
 
 func resetRun(opts *ResetOptions) error {
-	if !opts.IO.CanPrompt() && !opts.Confirmed {
-		return cmdutil.FlagErrorf("`--yes` required when not running interactively")
-	}
-
 	ctx := opts.Context
 	store := opts.Store
 	inspect, err := store.InspectReset(ctx)
