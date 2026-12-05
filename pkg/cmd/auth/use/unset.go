@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	idstore "github.com/cli/cli/v2/internal/identity"
+	"github.com/cli/cli/v2/pkg/cmdutil"
 )
 
 func unsetRun(ctx context.Context, opts *UseOptions) error {
@@ -16,7 +17,14 @@ func unsetRun(ctx context.Context, opts *UseOptions) error {
 		scopeKind idstore.ScopeKind
 		scopePath string
 	)
-	if opts.Directory != "" {
+	if opts.Owner != "" {
+		normOwner, err := idstore.NormalizeOwner(opts.Owner)
+		if err != nil {
+			return cmdutil.FlagErrorWrap(err)
+		}
+		scopeKind = idstore.ScopeOwner
+		scopePath = normOwner
+	} else if opts.Directory != "" {
 		dirArg, err := resolveDirectoryArg(opts)
 		if err != nil {
 			return err

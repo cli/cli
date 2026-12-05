@@ -188,6 +188,13 @@ func warnActiveBinding(ctx context.Context, ios *iostreams.IOStreams, sp authres
 		return
 	}
 	cs := ios.ColorScheme()
+	if match.Source == authresolve.SourceBindingOwner {
+		fmt.Fprintf(ios.ErrOut, "%s Note: owner %s is bound to identity %s (%s account %s), which overrides the saved active account here.\n",
+			cs.WarningIcon(), cs.Bold(match.ScopePath), cs.Bold(match.Identity), match.Host, cs.Bold(match.Account))
+		fmt.Fprintf(ios.ErrOut, "  Run `%s` to stop overriding the active account for this owner.\n",
+			authresolve.FormatUnsetCommand(match.Source, match.ScopePath, match.Host))
+		return
+	}
 	fmt.Fprintf(ios.ErrOut, "%s Note: this %s is bound to identity %s (%s account %s), which overrides the saved active account here.\n",
 		cs.WarningIcon(), match.Source.ScopeLabel(), cs.Bold(match.Identity), match.Host, cs.Bold(match.Account))
 	fmt.Fprintf(ios.ErrOut, "  Run `%s` to stop overriding the active account in this %s.\n",
