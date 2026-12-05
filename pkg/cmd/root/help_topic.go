@@ -334,6 +334,78 @@ var HelpTopics = []helpTopic{
 			control some behavior.
 		`),
 	},
+	{
+		name:  "multi-account",
+		short: "Using multiple GitHub accounts with `gh`",
+		long: heredoc.Docf(`
+			Use multiple GitHub accounts with %[1]sgh%[1]s and HTTPS Git operations without
+			changing your global active account.
+
+			PRECEDENCE (HIGHEST TO LOWEST)
+
+			  1. Environment tokens: %[1]sGH_TOKEN%[1]s, %[1]sGITHUB_TOKEN%[1]s,
+			     %[1]sGH_ENTERPRISE_TOKEN%[1]s, and %[1]sGITHUB_ENTERPRISE_TOKEN%[1]s always take
+			     precedence for their matching hosts.
+			  2. Invocation override: %[1]s--account <login>%[1]s or %[1]sGH_ACCOUNT=<login>%[1]s
+			     selects a saved account for one command (and Git processes launched by %[1]sgh%[1]s)
+			     without changing the saved active account. %[1]s--account%[1]s is supported on
+			     authenticated commands and plain aliases; use %[1]sGH_ACCOUNT%[1]s for indexed
+			     aliases (%[1]s$1%[1]s) and shell aliases (%[1]s!%[1]s). Extensions inherit %[1]sGH_ACCOUNT%[1]s
+			     when exported, and extensions that invoke %[1]sgh%[1]s or read %[1]sGH_ACCOUNT%[1]s honor
+			     it (extensions calling the GitHub API directly via %[1]sgo-gh%[1]s use the active account).
+			  3. Repository binding: a persistent identity bound to the current repository
+			     (and all of its linked worktrees) via %[1]sgh auth use%[1]s.
+			  4. Directory binding: the deepest persistent directory-tree binding covering
+			     the current repository or directory via %[1]sgh auth use --directory%[1]s.
+			  5. Active account: the saved active account for the host in %[1]shosts.yml%[1]s.
+
+			COMMANDS
+
+			  - %[1]s--account <login>%[1]s / %[1]sGH_ACCOUNT=<login>%[1]s: select a logged-in account
+			    for a single invocation.
+			  - %[1]sgh auth identity create|list|view|delete%[1]s: manage reusable named identities
+			    mapping an identity name to a host and account login.
+			  - %[1]sgh auth use <identity-or-account>%[1]s: bind an existing identity, or pass a
+			    logged-in account login directly to create and bind an identity automatically.
+			    Use %[1]s--directory <path>%[1]s for a directory tree, %[1]s--view%[1]s to inspect active
+			    bindings, %[1]s--list%[1]s to list all bindings, %[1]s--explain%[1]s to trace precedence
+			    and live Git credential configuration, %[1]s--unset%[1]s to remove a binding, and
+			    %[1]s--override-git-credential-helper%[1]s to acknowledge overriding non-%[1]sgh%[1]s
+			    Git credential helpers non-interactively.
+
+			CORE HTTPS SCOPE AND REQUIREMENTS
+
+			  - Core HTTPS bindings apply to HTTPS remotes only. Repositories with SSH
+			    remotes for the target host are refused without modifying configuration.
+			  - Requires Git 2.26 or newer.
+			  - Managed Git config files are stored under %[1]sGH_CONFIG_DIR%[1]s
+			    (%[1]sauth.gitconfig%[1]s, %[1]sidentities/<name>.gitconfig%[1]s, and
+			    %[1]scredentials/<host>.gitconfig%[1]s) and included from your global Git config.
+			  - Existing non-%[1]sgh%[1]s Git credential helpers are neutralized inside bound scopes
+			    only after confirmation; unbound repositories are not modified.
+			  - Bound scopes fail closed when the bound account is logged out instead of
+			    falling back to the global active account.
+		`, "`"),
+		example: heredoc.Doc(`
+			# Run one command with a specific logged-in account
+			$ gh --account work-user pr list
+
+			# Create a reusable named identity
+			$ gh auth identity create work --hostname github.com --account work-user
+
+			# Bind the current repository (auto-creating an identity when given a login)
+			$ gh auth use work-user
+
+			# Bind a directory tree non-interactively when another helper is configured
+			$ gh auth use work --directory ~/work --override-git-credential-helper
+
+			# Inspect effective precedence and live Git credential configuration
+			$ gh auth use --explain
+
+			# Remove a repository binding
+			$ gh auth use --unset
+		`),
+	},
 }
 
 func NewCmdHelpTopic(ios *iostreams.IOStreams, ht helpTopic) *cobra.Command {
