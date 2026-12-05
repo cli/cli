@@ -16,6 +16,7 @@ import (
 	"github.com/cli/cli/v2/internal/config"
 	"github.com/cli/cli/v2/internal/gh"
 	ghmock "github.com/cli/cli/v2/internal/gh/mock"
+	"github.com/cli/cli/v2/internal/identity"
 	"github.com/cli/cli/v2/internal/telemetry"
 	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/cli/cli/v2/pkg/httpmock"
@@ -676,4 +677,65 @@ func TestHttpClientFuncWithResolverUsesSelectedAccount(t *testing.T) {
 	activeUser, err := cfg.Authentication().ActiveUser("github.com")
 	require.NoError(t, err)
 	assert.Equal(t, "alice", activeUser)
+}
+
+func TestFactoryNewWiresScopeProviderBehindMultiAccountGate(t *testing.T) {
+	t.Run("omits ScopeProvider when feature gate is disabled", func(t *testing.T) {
+		cfg, _ := config.NewIsolatedTestConfig(t, "")
+		ios, _, _, _ := iostreams.Test()
+		f := New("v1.0.0", "", func() (gh.Config, error) { return cfg, nil }, ios, "gh", &telemetry.NoOpService{})
+		assert.Nil(t, f.AccountResolver.ScopeProvider())
+	})
+
+	t.Run("attaches ScopeProvider when feature gate is enabled and resolves bound directory", func(t *testing.T) {
+		git.IsolateConfig(t)
+		cfg, _ := config.NewIsolatedTestConfig(t, "")
+		t.Setenv(cmdutil.EnvExperimentalMultiAccount, "1")
+		_, err := cfg.Authentication().Login("github.com", "alice", "TOK_ALICE", "https", false)
+		require.NoError(t, err)
+		_, err = cfg.Authentication().Login("github.com", "bob", "TOK_BOB", "https", false)
+		require.NoError(t, err)
+		require.NoError(t, cfg.Authentication().SwitchUser("github.com", "alice"))
+
+		workDir := filepath.Join(t.TempDir(), "bound-work")
+		require.NoError(t, os.MkdirAll(workDir, 0o755))
+		globalGitCfg := filepath.Join(t.TempDir(), "global.gitconfig")
+		store := identity.NewStore(identity.StoreOptions{
+			ConfigDir:       os.Getenv("GH_CONFIG_DIR"),
+			GhPath:          "gh",
+			GlobalGitConfig: globalGitCfg,
+		})
+		_, err = store.CreateIdentityAndBind(t.Context(),
+			identity.Identity{Name: "work", Host: "github.com", Account: "bob"},
+			identity.Binding{Identity: "work", Host: "github.com", Kind: identity.ScopeDirectory, Path: workDir},
+		)
+		require.NoError(t, err)
+
+		origWd, err := os.Getwd()
+		require.NoError(t, err)
+		require.NoError(t, os.Chdir(workDir))
+		t.Cleanup(func() { _ = os.Chdir(origWd) })
+
+		var gotAuth string
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAuth = r.Header.Get("Authorization")
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer ts.Close()
+
+		ios, _, _, _ := iostreams.Test()
+		f := New("v1.0.0", "", func() (gh.Config, error) { return cfg, nil }, ios, "gh", &telemetry.NoOpService{})
+		require.NotNil(t, f.AccountResolver.ScopeProvider())
+
+		client, err := f.HttpClient()
+		require.NoError(t, err)
+		req, err := http.NewRequest("GET", ts.URL, nil)
+		require.NoError(t, err)
+		req.Host = "api.github.com"
+
+		res, err := client.Do(req)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusNoContent, res.StatusCode)
+		assert.Equal(t, "token TOK_BOB", gotAuth)
+	})
 }

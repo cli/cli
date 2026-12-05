@@ -11,6 +11,7 @@ import (
 	authStatusCmd "github.com/cli/cli/v2/pkg/cmd/auth/status"
 	authSwitchCmd "github.com/cli/cli/v2/pkg/cmd/auth/switch"
 	authTokenCmd "github.com/cli/cli/v2/pkg/cmd/auth/token"
+	authUseCmd "github.com/cli/cli/v2/pkg/cmd/auth/use"
 	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/spf13/cobra"
 )
@@ -38,6 +39,7 @@ func NewCmdAuth(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder) *c
 	cmd.AddCommand(authSwitchCmd.NewCmdSwitch(f, nil))
 	if cmdutil.IsMultiAccountEnabled(f) {
 		cmd.AddCommand(authIdentityCmd.NewCmdIdentity(f))
+		cmd.AddCommand(authUseCmd.NewCmdUse(f, nil))
 	}
 
 	cmdutil.DisableTelemetryForSubcommands(cmd)

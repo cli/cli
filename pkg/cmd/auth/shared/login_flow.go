@@ -1,6 +1,7 @@
 package shared
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -305,7 +306,11 @@ func Login(opts *LoginOptions) error {
 	authEvent.RecordHelperAfter(opts.CredentialFlow.ResultingHelperCategory())
 
 	if keyToUpload != "" {
-		uploaded, err := sshKeyUpload(httpClient, hostname, keyToUpload, keyTitle)
+		uploadClient := opts.PlainHTTPClient
+		if uploadClient == nil {
+			uploadClient = httpClient
+		}
+		uploaded, err := sshKeyUpload(uploadClient, hostname, authToken, keyToUpload, keyTitle)
 		if err != nil {
 			return err
 		}
@@ -333,14 +338,40 @@ func scopesSentence(scopes []string) string {
 	return strings.Join(quoted, ", ")
 }
 
-func sshKeyUpload(httpClient *http.Client, hostname, keyFile string, title string) (bool, error) {
+func sshKeyUpload(httpClient *http.Client, hostname, authToken, keyFile string, title string) (bool, error) {
 	f, err := os.Open(keyFile)
 	if err != nil {
 		return false, err
 	}
 	defer f.Close()
 
-	return add.SSHKeyUpload(httpClient, hostname, f, title)
+	return add.SSHKeyUpload(httpClientWithAuthToken(httpClient, authToken), hostname, f, title)
+}
+
+func httpClientWithAuthToken(base *http.Client, authToken string) *http.Client {
+	if base == nil || authToken == "" {
+		return base
+	}
+	clientCopy := *base
+	transport := clientCopy.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	// Reuse api.AddAuthTokenHeaderWithResolver so cross-host HTTP redirects
+	// never receive the authentication token, while authenticating the target
+	// request (including custom api_host gateways) strictly with authToken.
+	clientCopy.Transport = api.AddAuthTokenHeaderWithResolver(transport, staticTokenResolver{
+		token: authToken,
+	})
+	return &clientCopy
+}
+
+type staticTokenResolver struct {
+	token string
+}
+
+func (r staticTokenResolver) ResolveToken(_ context.Context, _ string) (gh.Credential, error) {
+	return gh.Credential{Token: r.token}, nil
 }
 
 // GetCurrentLogin returns the login of the user the token belongs to.

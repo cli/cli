@@ -12,23 +12,27 @@ import (
 )
 
 func TestNewCmdAuthIdentityFeatureGate(t *testing.T) {
-	t.Run("omits identity subcommand when feature gate is disabled", func(t *testing.T) {
+	t.Run("omits identity and use subcommands when feature gate is disabled", func(t *testing.T) {
 		for _, val := range []string{"", "0", "false"} {
 			t.Setenv(cmdutil.EnvExperimentalMultiAccount, val)
 			ios, _, _, _ := iostreams.Test()
 			cmd := NewCmdAuth(&cmdutil.Factory{IOStreams: ios}, &telemetry.NoOpService{})
 
-			var found *cobra.Command
+			var foundIdentity, foundUse *cobra.Command
 			for _, sub := range cmd.Commands() {
-				if sub.Name() == "identity" {
-					found = sub
+				switch sub.Name() {
+				case "identity":
+					foundIdentity = sub
+				case "use":
+					foundUse = sub
 				}
 			}
-			assert.Nil(t, found, "expected identity subcommand to be omitted for %q", val)
+			assert.Nil(t, foundIdentity, "expected identity subcommand to be omitted for %q", val)
+			assert.Nil(t, foundUse, "expected use subcommand to be omitted for %q", val)
 		}
 	})
 
-	t.Run("registers identity subcommand and disables telemetry when feature gate is enabled", func(t *testing.T) {
+	t.Run("registers identity and use subcommands and disables telemetry when feature gate is enabled", func(t *testing.T) {
 		t.Setenv(cmdutil.EnvExperimentalMultiAccount, "1")
 		ios, _, _, _ := iostreams.Test()
 		cmd := NewCmdAuth(&cmdutil.Factory{IOStreams: ios}, &telemetry.NoOpService{})
@@ -45,5 +49,10 @@ func TestNewCmdAuthIdentityFeatureGate(t *testing.T) {
 		}
 		assert.ElementsMatch(t, []string{"create", "list", "view", "delete"}, subNames)
 		assert.NotContains(t, subNames, "edit")
+
+		useCmd, _, err := cmd.Find([]string{"use"})
+		require.NoError(t, err)
+		require.Equal(t, "use", useCmd.Name())
+		assert.Equal(t, "disabled", useCmd.Annotations["telemetry"])
 	})
 }
