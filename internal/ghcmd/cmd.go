@@ -208,6 +208,8 @@ func Main() exitCode {
 	if cmd, err := rootCmd.ExecuteContextC(ctx); err != nil {
 		if err == cmdutil.SilentError {
 			return exitError
+		} else if silentExitErr, ok := errors.AsType[*cmdutil.SilentExitError](err); ok {
+			return exitCode(silentExitErr.Code)
 		} else if err == cmdutil.PendingError {
 			return exitPending
 		} else if cmdutil.IsUserCancellation(err) {
