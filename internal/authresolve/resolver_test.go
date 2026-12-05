@@ -892,3 +892,14 @@ func TestHostUserLookupHelpers(t *testing.T) {
 	assert.True(t, IsAccountLoggedIn(auth, "enterprise.internal", "BOB"))
 	assert.False(t, IsAccountLoggedIn(auth, "enterprise.internal", "ghost"))
 }
+
+func TestFormatUnsetCommandForOS(t *testing.T) {
+	assert.Equal(t, "gh auth use --unset --hostname github.com",
+		formatUnsetCommandForOS(false, SourceBindingRepository, "/repo/.git", "github.com"))
+	assert.Equal(t, "gh auth use --unset --directory '/tmp/my work' --hostname github.com",
+		formatUnsetCommandForOS(false, SourceBindingDirectory, "/tmp/my work", "github.com"))
+	assert.Equal(t, `gh auth use --unset --directory "C:\My Work" --hostname github.com`,
+		formatUnsetCommandForOS(true, SourceBindingDirectory, `C:\My Work`, "github.com"))
+	assert.Equal(t, `gh auth use --unset --directory C:\work --hostname github.com`,
+		formatUnsetCommandForOS(true, SourceBindingDirectory, `C:\work`, "github.com"))
+}
