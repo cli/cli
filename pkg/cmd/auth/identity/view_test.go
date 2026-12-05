@@ -42,9 +42,9 @@ func TestNewCmdView(t *testing.T) {
 		},
 		{
 			name:       "json fields",
-			input:      "work --json name,host,account,loggedIn,configPath,bindings",
+			input:      "work --json name,host,account,gitName,gitEmail,loggedIn,configPath,bindings",
 			wantName:   "work",
-			wantFields: []string{"name", "host", "account", "loggedIn", "configPath", "bindings"},
+			wantFields: []string{"name", "host", "account", "gitName", "gitEmail", "loggedIn", "configPath", "bindings"},
 		},
 		{
 			name:           "jq without json fails",
@@ -170,13 +170,30 @@ func TestViewRun(t *testing.T) {
 			},
 		},
 		{
-			name:    "json output exports full identity object",
-			cliArgs: "work --json name,host,account,loggedIn,configPath,bindings",
+			name:    "human view shows Git attribution when configured",
+			cliArgs: "work",
 			accounts: []testAccount{
 				{host: "github.com", user: "bob", active: true},
 			},
 			identities: []idstore.Identity{
-				{Name: "work", Host: "github.com", Account: "bob"},
+				{Name: "work", Host: "github.com", Account: "bob", GitName: "Ada Lovelace", GitEmail: "ada@corp.example"},
+			},
+			assertOutcome: func(t *testing.T, stdout string, store *idstore.Store, _, _ string) {
+				want := fmt.Sprintf(
+					"Name:     work\nHost:     github.com\nAccount:  bob\nStatus:   logged in\nGit name:  Ada Lovelace\nGit email: ada@corp.example\nConfig:   %s\nBindings: none\n",
+					store.IdentityPath("work"),
+				)
+				assert.Equal(t, want, stdout)
+			},
+		},
+		{
+			name:    "json output exports full identity object",
+			cliArgs: "work --json name,host,account,gitName,gitEmail,loggedIn,configPath,bindings",
+			accounts: []testAccount{
+				{host: "github.com", user: "bob", active: true},
+			},
+			identities: []idstore.Identity{
+				{Name: "work", Host: "github.com", Account: "bob", GitName: "Ada Lovelace", GitEmail: "ada@corp.example"},
 			},
 			bindScopes: true,
 			assertOutcome: func(t *testing.T, stdout string, store *idstore.Store, dirPath, repoGitDir string) {
@@ -185,6 +202,8 @@ func TestViewRun(t *testing.T) {
 				assert.Equal(t, "work", got.Name)
 				assert.Equal(t, "github.com", got.Host)
 				assert.Equal(t, "bob", got.Account)
+				assert.Equal(t, "Ada Lovelace", got.GitName)
+				assert.Equal(t, "ada@corp.example", got.GitEmail)
 				assert.True(t, got.LoggedIn)
 				assert.Equal(t, store.IdentityPath("work"), got.ConfigPath)
 				require.Len(t, got.Bindings, 2)

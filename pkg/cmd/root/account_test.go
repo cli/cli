@@ -724,12 +724,17 @@ func TestAccountFlagWiring(t *testing.T) {
 			})
 		})
 
-		t.Run("list, view, and delete hide and reject --account", func(t *testing.T) {
+		t.Run("edit, list, view, delete, and reset hide and reject --account", func(t *testing.T) {
 			for _, tc := range []struct {
 				path    []string
 				args    []string
 				wantErr string
 			}{
+				{
+					path:    []string{"auth", "identity", "edit"},
+					args:    []string{"auth", "identity", "edit", "work", "--account", "bob"},
+					wantErr: "`--account` is not supported for `gh auth identity edit`",
+				},
 				{
 					path:    []string{"auth", "identity", "list"},
 					args:    []string{"auth", "identity", "list", "--account", "bob"},
@@ -744,6 +749,11 @@ func TestAccountFlagWiring(t *testing.T) {
 					path:    []string{"auth", "identity", "delete"},
 					args:    []string{"auth", "identity", "delete", "work", "--account", "bob"},
 					wantErr: "`--account` is not supported for `gh auth identity delete`",
+				},
+				{
+					path:    []string{"auth", "identity", "reset"},
+					args:    []string{"auth", "identity", "reset", "--account", "bob"},
+					wantErr: "`--account` is not supported for `gh auth identity reset`",
 				},
 				{
 					path:    []string{"auth", "use"},
@@ -766,14 +776,16 @@ func TestAccountFlagWiring(t *testing.T) {
 				require.ErrorContains(t, err, tc.wantErr)
 			}
 
-			f := newTestRootFactory(t, nil)
-			rootCmd, err := NewCmdRoot(f, &telemetry.NoOpService{}, "1.0.0", "")
-			require.NoError(t, err)
-			var compOut, compErr bytes.Buffer
-			rootCmd.SetOut(&compOut)
-			rootCmd.SetErr(&compErr)
-			require.NoError(t, executeWithAccountArgs(rootCmd, f, []string{cobra.ShellCompRequestCmd, "auth", "identity", "list", "--"}))
-			assert.NotContains(t, compOut.String(), "--account")
+			for _, sub := range []string{"edit", "list", "reset"} {
+				f := newTestRootFactory(t, nil)
+				rootCmd, err := NewCmdRoot(f, &telemetry.NoOpService{}, "1.0.0", "")
+				require.NoError(t, err)
+				var compOut, compErr bytes.Buffer
+				rootCmd.SetOut(&compOut)
+				rootCmd.SetErr(&compErr)
+				require.NoError(t, executeWithAccountArgs(rootCmd, f, []string{cobra.ShellCompRequestCmd, "auth", "identity", sub, "--"}))
+				assert.NotContains(t, compOut.String(), "--account")
+			}
 		})
 	})
 }

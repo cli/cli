@@ -59,4 +59,18 @@ func Test_run_multiAccountHelpTopic(t *testing.T) {
 	if !strings.Contains(md, "PRECEDENCE") {
 		t.Fatalf("expected gh_help_multi-account.md to include precedence documentation")
 	}
+	for _, expected := range []string{"gh auth identity edit", "gh auth identity reset", "--git-name", "--git-email"} {
+		if !strings.Contains(md, expected) {
+			t.Fatalf("expected gh_help_multi-account.md to document %q", expected)
+		}
+	}
+	for _, docName := range []string{"gh_auth_identity_edit.md", "gh_auth_identity_reset.md"} {
+		page, err := os.ReadFile(filepath.Join(dir, docName))
+		if err != nil {
+			t.Fatalf("error reading %s: %v", docName, err)
+		}
+		if strings.Contains(string(page), "<code>--account &lt;string&gt;</code>") {
+			t.Fatalf("expected %s to omit inherited --account option", docName)
+		}
+	}
 }

@@ -129,8 +129,9 @@ type ExplainSSHRemote struct {
 	Host string `json:"host"`
 }
 
-// ExplainGitProvenance reports live observed Git credential configuration and
-// SSH remote checks for Host in the current directory.
+// ExplainGitProvenance reports live observed Git credential configuration,
+// scoped Git attribution when active, and SSH remote checks for Host in the
+// current directory.
 type ExplainGitProvenance struct {
 	Available              bool                 `json:"available"`
 	UnavailableReason      string               `json:"unavailableReason,omitempty"`
@@ -138,6 +139,8 @@ type ExplainGitProvenance struct {
 	AuthConfigIncludeOwner string               `json:"authConfigIncludeOrigin,omitempty"`
 	AuthConfigPath         string               `json:"authConfigPath,omitempty"`
 	EffectiveUsername      *ExplainGitEntry     `json:"effectiveUsername,omitempty"`
+	UserName               *ExplainGitEntry     `json:"userName,omitempty"`
+	UserEmail              *ExplainGitEntry     `json:"userEmail,omitempty"`
 	CredentialHelpers      []ExplainGitEntry    `json:"credentialHelpers,omitempty"`
 	ConditionalHelpers     []ExplainGitEntry    `json:"conditionalHelpers,omitempty"`
 	BlockingConflicts      []ExplainGitConflict `json:"blockingConflicts,omitempty"`
@@ -394,9 +397,16 @@ func Explain(ctx context.Context, opts ExplainOptions) (ExplainReport, error) {
 	}
 
 	bindingGoverns := effective.Source == ExplainLevelRepositoryBinding || effective.Source == ExplainLevelDirectoryBinding
-	gitProv, gitWarnings := inspectLiveGitProvenance(ctx, opts, store, gitClient, cwdCanon, host, scope, hasBinding, bindingGoverns, boundIdentity, boundAccount, boundStatus)
+	var boundID Identity
+	if hasBinding {
+		boundID = snap.Identities[boundIdentity]
+	}
+	gitProv, gitWarnings, inheritedNameOrigin, inheritedEmailOrigin := inspectLiveGitProvenance(ctx, opts, store, gitClient, cwdCanon, host, scope, hasBinding, bindingGoverns, boundIdentity, boundAccount, boundStatus, boundID)
 	report.Git = gitProv
 	for _, w := range gitWarnings {
+		addWarning(w)
+	}
+	for _, w := range checkGitAttributionEnvOverrides(envLookup, hasBinding, boundID, inheritedNameOrigin, inheritedEmailOrigin) {
 		addWarning(w)
 	}
 	report.Warnings = warnings
@@ -842,9 +852,11 @@ func inspectLiveGitProvenance(
 	scope ExplainScope,
 	hasBinding, bindingGoverns bool,
 	boundIdentity, boundAccount, boundStatus string,
-) (ExplainGitProvenance, []string) {
+	boundID Identity,
+) (ExplainGitProvenance, []string, string, string) {
 	var prov ExplainGitProvenance
 	var warnings []string
+	var inheritedNameOrigin, inheritedEmailOrigin string
 
 	if authPath, err := CanonicalizeFSPath(store.AuthConfigPath()); err == nil {
 		prov.AuthConfigPath = authPath
@@ -865,7 +877,7 @@ func inspectLiveGitProvenance(
 			prov.UnavailableReason = "git executable is unavailable"
 		}
 		warnings = append(warnings, fmt.Sprintf("live Git config inspection unavailable: %s", prov.UnavailableReason))
-		return prov, warnings
+		return prov, warnings, "", ""
 	}
 
 	entries, err := listEffectiveGitConfig(ctx, gitClient, cwdCanon)
@@ -873,7 +885,7 @@ func inspectLiveGitProvenance(
 		prov.Available = false
 		prov.UnavailableReason = "git config could not be read; check your Git configuration"
 		warnings = append(warnings, fmt.Sprintf("live Git config inspection unavailable: %s", prov.UnavailableReason))
-		return prov, warnings
+		return prov, warnings, "", ""
 	}
 	prov.Available = true
 
@@ -883,18 +895,69 @@ func inspectLiveGitProvenance(
 	}
 
 	// Inspect global auth.gitconfig inclusion, host-wide effective username
-	// (declaration-order last-value-wins, with empty value clearing), active
-	// host/wildcard credential helpers, and path/user-scoped conditional helpers.
+	// (declaration-order last-value-wins, with empty value clearing), scoped
+	// Git attribution keys (user.*, author.*, committer.*), active host/wildcard
+	// credential helpers, and path/user-scoped conditional helpers.
 	var (
-		effectiveUser      *ExplainGitEntry
-		hostHelpers        []ExplainGitEntry
-		conditionalHelpers []orderedExplainHelper
+		effectiveUser          *ExplainGitEntry
+		effectiveGitUserName   *ExplainGitEntry
+		effectiveGitUserEmail  *ExplainGitEntry
+		lastManagedUserName    *ExplainGitEntry
+		lastManagedUserEmail   *ExplainGitEntry
+		effectiveAuthorName    *ExplainGitEntry
+		effectiveAuthorEmail   *ExplainGitEntry
+		effectiveCommitterName *ExplainGitEntry
+		effectiveCommitterMail *ExplainGitEntry
+		hostHelpers            []ExplainGitEntry
+		conditionalHelpers     []orderedExplainHelper
 	)
+
+	makeAttributionEntry := func(key string, e gitConfigListEntry) *ExplainGitEntry {
+		val := e.value
+		if e.scope == "command" {
+			val = ""
+		}
+		return &ExplainGitEntry{
+			Scope:  e.scope,
+			Origin: e.origin,
+			Key:    key,
+			Value:  val,
+			IsGH:   store.IsManagedOrigin(e.origin),
+		}
+	}
 
 	for _, e := range entries {
 		if !prov.AuthConfigIncluded && authFileExists && e.scope == "global" && isAuthIncludeEntry(store, e) {
 			prov.AuthConfigIncluded = true
 			prov.AuthConfigIncludeOwner = e.origin
+		}
+		switch strings.ToLower(e.key) {
+		case "user.name":
+			entry := makeAttributionEntry("user.name", e)
+			effectiveGitUserName = entry
+			if entry.IsGH {
+				lastManagedUserName = entry
+			}
+			continue
+		case "user.email":
+			entry := makeAttributionEntry("user.email", e)
+			effectiveGitUserEmail = entry
+			if entry.IsGH {
+				lastManagedUserEmail = entry
+			}
+			continue
+		case "author.name":
+			effectiveAuthorName = makeAttributionEntry("author.name", e)
+			continue
+		case "author.email":
+			effectiveAuthorEmail = makeAttributionEntry("author.email", e)
+			continue
+		case "committer.name":
+			effectiveCommitterName = makeAttributionEntry("committer.name", e)
+			continue
+		case "committer.email":
+			effectiveCommitterMail = makeAttributionEntry("committer.email", e)
+			continue
 		}
 		m := matchCredentialKeyForHost(e.key, host)
 		if m.kind == credMatchNone {
@@ -963,6 +1026,132 @@ func inspectLiveGitProvenance(
 		}
 	}
 
+	// Check auth.gitconfig inclusion whenever a bound identity sets attribution,
+	// even in a bound directory outside a Git repository. Gate live Git
+	// user.name/user.email provenance and override comparisons on repository
+	// scope because Git's gitdir: includeIf directives only evaluate inside
+	// a Git repository.
+	hasBoundAttribution := hasBinding && (boundID.GitName != "" || boundID.GitEmail != "")
+	if hasBoundAttribution && !prov.AuthConfigIncluded {
+		warnings = append(warnings, fmt.Sprintf(
+			"identity %q sets Git commit attribution, but `auth.gitconfig` is not included in global Git config",
+			boundID.Name,
+		))
+	}
+
+	if scope.Kind == string(ScopeRepository) {
+		var boundIDPath string
+		if hasBinding && boundID.Name != "" {
+			boundIDPath = store.canonicalManagedPath(store.IdentityPath(boundID.Name))
+		}
+
+		inspectAttributionField := func(
+			fieldKey string,
+			configuredValue string,
+			effective *ExplainGitEntry,
+			lastManaged *ExplainGitEntry,
+			roleOverrides []*ExplainGitEntry,
+			assign func(*ExplainGitEntry),
+		) string {
+			boundSetsField := hasBinding && configuredValue != ""
+			hasManagedSource := lastManaged != nil
+			if !boundSetsField && !hasManagedSource {
+				return ""
+			}
+
+			assign(effective)
+
+			var inheritedOrigin string
+			if boundSetsField {
+				otherManaged := effective != nil && effective.IsGH && (boundIDPath == "" || !pathsEqual(isWindowsPlatform, effective.Origin, boundIDPath))
+				if otherManaged {
+					// Identical cross-host attribution on the same scope resolves cleanly
+					// without conflicting; keep the actual origin and emit no warning.
+					if effective.Value != configuredValue {
+						warnings = append(warnings, fmt.Sprintf(
+							"Git %s from [%s] (%s) overrides identity %q Git attribution",
+							fieldKey, effective.Scope, effective.Origin, boundID.Name,
+						))
+					}
+				} else if prov.AuthConfigIncluded {
+					if effective == nil {
+						warnings = append(warnings, fmt.Sprintf(
+							"Git %s is unset and overrides identity %q Git attribution",
+							fieldKey, boundID.Name,
+						))
+					} else if !effective.IsGH {
+						if effective.Scope != "command" && strings.TrimSpace(effective.Value) == "" {
+							warnings = append(warnings, fmt.Sprintf(
+								"Git %s is explicitly empty in [%s] (%s) and overrides identity %q Git attribution",
+								fieldKey, effective.Scope, effective.Origin, boundID.Name,
+							))
+						} else {
+							warnings = append(warnings, fmt.Sprintf(
+								"Git %s from [%s] (%s) overrides identity %q Git attribution",
+								fieldKey, effective.Scope, effective.Origin, boundID.Name,
+							))
+						}
+					}
+				}
+			} else {
+				inheritedOrigin = lastManaged.Origin
+				if effective != nil && effective.IsGH {
+					warnings = append(warnings, fmt.Sprintf(
+						"Git %s is inherited from managed identity config (%s)",
+						fieldKey, effective.Origin,
+					))
+				} else if effective != nil {
+					if effective.Scope != "command" && strings.TrimSpace(effective.Value) == "" {
+						warnings = append(warnings, fmt.Sprintf(
+							"Git %s is explicitly empty in [%s] (%s) and overrides inherited managed identity config (%s)",
+							fieldKey, effective.Scope, effective.Origin, inheritedOrigin,
+						))
+					} else {
+						warnings = append(warnings, fmt.Sprintf(
+							"Git %s from [%s] (%s) overrides inherited managed identity config (%s)",
+							fieldKey, effective.Scope, effective.Origin, inheritedOrigin,
+						))
+					}
+				}
+			}
+
+			for _, ov := range roleOverrides {
+				if ov == nil {
+					continue
+				}
+				if boundSetsField {
+					warnings = append(warnings, fmt.Sprintf(
+						"Git %s from [%s] (%s) overrides identity %q Git %s attribution",
+						ov.Key, ov.Scope, ov.Origin, boundID.Name, fieldKey,
+					))
+				} else {
+					warnings = append(warnings, fmt.Sprintf(
+						"Git %s from [%s] (%s) overrides inherited managed identity config (%s) Git %s attribution",
+						ov.Key, ov.Scope, ov.Origin, inheritedOrigin, fieldKey,
+					))
+				}
+			}
+			return inheritedOrigin
+		}
+
+		inheritedNameOrigin = inspectAttributionField(
+			"user.name",
+			boundID.GitName,
+			effectiveGitUserName,
+			lastManagedUserName,
+			[]*ExplainGitEntry{effectiveAuthorName, effectiveCommitterName},
+			func(e *ExplainGitEntry) { prov.UserName = e },
+		)
+		inheritedEmailOrigin = inspectAttributionField(
+			"user.email",
+			boundID.GitEmail,
+			effectiveGitUserEmail,
+			lastManagedUserEmail,
+			[]*ExplainGitEntry{effectiveAuthorEmail, effectiveCommitterMail},
+			func(e *ExplainGitEntry) { prov.UserEmail = e },
+		)
+	}
+
 	// Collect live blocking conflicts when a persistent binding applies.
 	if hasBinding {
 		report := classifyCredentialEntries(isWindowsPlatform, store, host, boundAccount, entries)
@@ -1020,7 +1209,7 @@ func inspectLiveGitProvenance(
 		}
 	}
 
-	return prov, warnings
+	return prov, warnings, inheritedNameOrigin, inheritedEmailOrigin
 }
 
 func detectConflictingBoundHTTPSRemotes(
@@ -1171,4 +1360,54 @@ func explainPluralize(n int, singular, plural string) string {
 		return singular
 	}
 	return plural
+}
+
+func checkGitAttributionEnvOverrides(envLookup func(string) (string, bool), hasBinding bool, boundID Identity, inheritedNameOrigin, inheritedEmailOrigin string) []string {
+	if envLookup == nil {
+		return nil
+	}
+	var warnings []string
+	if (hasBinding && boundID.GitName != "") || inheritedNameOrigin != "" {
+		var set []string
+		for _, k := range []string{"GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"} {
+			if _, ok := envLookup(k); ok {
+				set = append(set, k)
+			}
+		}
+		if len(set) > 0 {
+			targetDesc := fmt.Sprintf("identity %q", boundID.Name)
+			if !hasBinding || boundID.GitName == "" {
+				targetDesc = fmt.Sprintf("inherited managed identity config (%s)", inheritedNameOrigin)
+			}
+			warnings = append(warnings, fmt.Sprintf(
+				"%s %s set in the environment and %s %s Git user.name attribution",
+				strings.Join(set, ", "),
+				explainPluralize(len(set), "is", "are"),
+				explainPluralize(len(set), "overrides", "override"),
+				targetDesc,
+			))
+		}
+	}
+	if (hasBinding && boundID.GitEmail != "") || inheritedEmailOrigin != "" {
+		var set []string
+		for _, k := range []string{"GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"} {
+			if _, ok := envLookup(k); ok {
+				set = append(set, k)
+			}
+		}
+		if len(set) > 0 {
+			targetDesc := fmt.Sprintf("identity %q", boundID.Name)
+			if !hasBinding || boundID.GitEmail == "" {
+				targetDesc = fmt.Sprintf("inherited managed identity config (%s)", inheritedEmailOrigin)
+			}
+			warnings = append(warnings, fmt.Sprintf(
+				"%s %s set in the environment and %s %s Git user.email attribution",
+				strings.Join(set, ", "),
+				explainPluralize(len(set), "is", "are"),
+				explainPluralize(len(set), "overrides", "override"),
+				targetDesc,
+			))
+		}
+	}
+	return warnings
 }
