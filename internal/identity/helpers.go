@@ -244,7 +244,7 @@ const (
 )
 
 type credKeyMatch struct {
-	attr string // "helper" or "username"
+	attr string // "helper", "username", or "usehttppath"
 	kind credKeyMatchKind
 }
 
@@ -253,15 +253,16 @@ func matchCredentialKeyForHost(key, host string) credKeyMatch {
 		return credKeyMatch{}
 	}
 	rest := key[len("credential."):]
-	if rest == "helper" || rest == "username" {
-		return credKeyMatch{attr: rest, kind: credMatchWildcard}
+	lowerRest := strings.ToLower(rest)
+	if lowerRest == "helper" || lowerRest == "username" || lowerRest == "usehttppath" {
+		return credKeyMatch{attr: lowerRest, kind: credMatchWildcard}
 	}
 	lastDot := strings.LastIndexByte(rest, '.')
 	if lastDot <= 0 {
 		return credKeyMatch{}
 	}
-	attr := rest[lastDot+1:]
-	if attr != "helper" && attr != "username" {
+	attr := strings.ToLower(rest[lastDot+1:])
+	if attr != "helper" && attr != "username" && attr != "usehttppath" {
 		return credKeyMatch{}
 	}
 	pattern := rest[:lastDot]
@@ -437,7 +438,7 @@ func classifyCredentialEntriesForHost(isWindows bool, store *Store, host, accoun
 			continue
 		}
 		m := matchCredentialKeyForHost(e.key, host)
-		if m.kind == credMatchNone {
+		if m.kind == credMatchNone || m.attr == "usehttppath" {
 			continue
 		}
 

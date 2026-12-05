@@ -103,7 +103,11 @@ func viewRun(ctx context.Context, opts *UseOptions) error {
 		fmt.Fprintf(opts.IO.Out, "Account:  %s\n", row.Account)
 		fmt.Fprintf(opts.IO.Out, "Status:   %s\n", statusText)
 		fmt.Fprintf(opts.IO.Out, "Scope:    %s\n", row.Kind)
-		fmt.Fprintf(opts.IO.Out, "Path:     %s\n", row.Path)
+		if row.Kind == string(idstore.ScopeOwner) {
+			fmt.Fprintf(opts.IO.Out, "Owner:    %s\n", row.Path)
+		} else {
+			fmt.Fprintf(opts.IO.Out, "Path:     %s\n", row.Path)
+		}
 		if !row.LoggedIn {
 			fmt.Fprintf(opts.IO.ErrOut, "%s Account %s is not logged in on %[3]s; run `gh auth login --hostname %[3]s` or `%[4]s`.\n",
 				cs.WarningIcon(), cs.Bold(row.Account), row.Host, authresolve.FormatUnsetCommand(r.source, row.Path, row.Host))

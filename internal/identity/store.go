@@ -1295,12 +1295,16 @@ func (s *Store) NestedAttributionWarnings(target Identity, targetBindings []Bind
 			break
 		}
 	}
-	repoOwnersCache := map[string][]string{}
+	type repoHostKey struct {
+		repo string
+		host string
+	}
+	repoOwnersCache := map[repoHostKey][]string{}
 	repoOwnersFor := func(repoCommonDir, host string) []string {
-		if !hasAnyOwnerBinding || s.gitClient == nil {
+		if !hasAnyOwnerBinding {
 			return nil
 		}
-		key := repoCommonDir + "\x00" + host
+		key := repoHostKey{repo: repoCommonDir, host: host}
 		if cached, ok := repoOwnersCache[key]; ok {
 			return cached
 		}

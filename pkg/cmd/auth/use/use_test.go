@@ -35,6 +35,7 @@ func TestNewCmdUse(t *testing.T) {
 		input          string
 		wantTarget     string
 		wantDir        string
+		wantOwner      string
 		wantHost       string
 		wantUnset      bool
 		wantView       bool
@@ -249,6 +250,52 @@ func TestNewCmdUse(t *testing.T) {
 			wantJSONFields: []string{"identity", "account"},
 		},
 		{
+			name:       "explicit empty owner fails",
+			input:      "work --owner=",
+			wantErrMsg: "`--owner` cannot be empty",
+		},
+		{
+			name:       "whitespace owner fails",
+			input:      `work --owner "  "`,
+			wantErrMsg: "`--owner` cannot be empty",
+		},
+		{
+			name:       "--directory and --owner are mutually exclusive",
+			input:      "work --directory /tmp/work --owner acme",
+			wantErrMsg: "specify only one of `--directory` or `--owner`",
+		},
+		{
+			name:       "--owner with --view fails",
+			input:      "--view --owner acme",
+			wantErrMsg: "`--owner` cannot be used with `--view` or `--list`",
+		},
+		{
+			name:       "--owner with --list fails",
+			input:      "--list --owner acme",
+			wantErrMsg: "`--owner` cannot be used with `--view` or `--list`",
+		},
+		{
+			name:         "bind with --owner and --override-git-credential-helper",
+			input:        "work --owner acme --hostname enterprise.internal --override-git-credential-helper",
+			wantTarget:   "work",
+			wantOwner:    "acme",
+			wantHost:     "enterprise.internal",
+			wantOverride: true,
+		},
+		{
+			name:      "unset with --owner",
+			input:     "--unset --owner acme",
+			wantOwner: "acme",
+			wantUnset: true,
+		},
+		{
+			name:           "explain with --owner and json fields",
+			input:          "--explain --owner acme --json host,effective,precedence",
+			wantOwner:      "acme",
+			wantExplain:    true,
+			wantJSONFields: []string{"host", "effective", "precedence"},
+		},
+		{
 			name:           "explain with hostname and json fields",
 			input:          "--explain --hostname enterprise.internal --json host,cwd,scope,effective,precedence,git,warnings",
 			wantHost:       "enterprise.internal",
@@ -286,6 +333,7 @@ func TestNewCmdUse(t *testing.T) {
 			require.NotNil(t, gotOpts)
 			assert.Equal(t, tt.wantTarget, gotOpts.Target)
 			assert.Equal(t, tt.wantDir, gotOpts.Directory)
+			assert.Equal(t, tt.wantOwner, gotOpts.Owner)
 			assert.Equal(t, tt.wantHost, gotOpts.Hostname)
 			assert.Equal(t, tt.wantUnset, gotOpts.Unset)
 			assert.Equal(t, tt.wantView, gotOpts.View)
@@ -1514,11 +1562,148 @@ func TestUseRun(t *testing.T) {
 				assert.Equal(t, idstore.ExplainLevelRepositoryBinding, got.Effective.Source)
 				assert.Equal(t, "bob", got.Effective.Account)
 				assert.Equal(t, "work", got.Effective.Identity)
-				assert.Len(t, got.Precedence, 5)
+				assert.Len(t, got.Precedence, 6)
 				assert.True(t, got.Git.Available)
 				assert.True(t, got.Git.AuthConfigIncluded)
 				assert.NotNil(t, got.Warnings)
 				assert.Empty(t, got.Warnings)
+			},
+		},
+		{
+			name: "owner bind hybrid auto-creates identity, writes *-owner.gitconfig, and unset prunes it",
+			accounts: []testAcct{
+				{host: "github.com", user: "alice", active: true},
+				{host: "github.com", user: "bob"},
+			},
+			setup: func(_ *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				return []string{"bob", "--owner", "AcMe"}, env.workDir
+			},
+			wantStderr: []string{
+				"Created identity bob for github.com account bob",
+				"Bound owner (acme) to identity bob (github.com account bob)",
+			},
+			assertAfter: func(t *testing.T, env *useTestEnv, _, _ string) {
+				_, err := os.Stat(env.store.CredentialOwnerPath("github.com"))
+				require.NoError(t, err)
+				_, err = os.Stat(env.store.CredentialPath("github.com"))
+				require.ErrorIs(t, err, os.ErrNotExist)
+				bindings, err := env.store.ListBindings()
+				require.NoError(t, err)
+				require.Len(t, bindings, 1)
+				assert.Equal(t, idstore.ScopeOwner, bindings[0].Kind)
+				assert.Equal(t, "acme", bindings[0].Path)
+			},
+		},
+		{
+			name: "owner bind checks non-gh credential helper consent non-interactively",
+			accounts: []testAcct{
+				{host: "github.com", user: "bob", active: true},
+			},
+			globalGitCfg: "[credential]\n\thelper = osxkeychain\n",
+			setup: func(_ *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				return []string{"bob", "--owner", "acme"}, env.workDir
+			},
+			wantErrMsg: "--override-git-credential-helper",
+		},
+		{
+			name: "owner bind ignores unrelated local blocking helper in cwd",
+			accounts: []testAcct{
+				{host: "github.com", user: "bob", active: true},
+			},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				runGitCmd(t, env.gitPath, env.repoDir, "config", "--local", "credential.https://github.com.username", "unrelated-local-user")
+				return []string{"bob", "--owner", "acme"}, env.repoDir
+			},
+			wantStderr: []string{"Bound owner (acme) to identity bob"},
+		},
+		{
+			name: "owner bind inside already-bound repo still requires global helper consent",
+			accounts: []testAcct{
+				{host: "github.com", user: "alice", active: true},
+				{host: "github.com", user: "bob"},
+			},
+			globalGitCfg: "[credential]\n\thelper = osxkeychain\n",
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				_, err := env.store.CreateIdentity(t.Context(), idstore.Identity{Name: "repo-alice", Host: "github.com", Account: "alice"})
+				require.NoError(t, err)
+				repoScope, err := idstore.ResolveRepoScope(t.Context(), env.gc, env.repoDir)
+				require.NoError(t, err)
+				require.NoError(t, env.store.SetBinding(t.Context(), idstore.Binding{Identity: "repo-alice", Host: "github.com", Kind: idstore.ScopeRepository, Path: repoScope.CommonDir}))
+				return []string{"bob", "--owner", "acme"}, env.repoDir
+			},
+			wantErrMsg: "--override-git-credential-helper",
+		},
+		{
+			name: "explain inside owner-bound repo renders path-based username and HTTP path",
+			accounts: []testAcct{
+				{host: "github.com", user: "alice", active: true},
+				{host: "github.com", user: "bob"},
+			},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				runGitCmd(t, env.gitPath, env.repoDir, "remote", "add", "origin", "https://github.com/acme/app.git")
+				_, err := env.store.CreateIdentity(t.Context(), idstore.Identity{Name: "acme-bob", Host: "github.com", Account: "bob"})
+				require.NoError(t, err)
+				require.NoError(t, env.store.SetBinding(t.Context(), idstore.Binding{Identity: "acme-bob", Host: "github.com", Kind: idstore.ScopeOwner, Path: "acme"}))
+				return []string{"--explain"}, env.repoDir
+			},
+			assertAfter: func(t *testing.T, _ *useTestEnv, stdout, _ string) {
+				assert.Contains(t, stdout, "Source:   owner binding")
+				assert.Contains(t, stdout, "Username:  selected via path (useHttpPath = true)")
+				assert.Contains(t, stdout, "HTTP path: true [global]")
+			},
+		},
+		{
+			name: "owner unset removes binding and prunes *-owner.gitconfig",
+			accounts: []testAcct{
+				{host: "github.com", user: "bob", active: true},
+			},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				_, err := env.store.CreateIdentity(t.Context(), idstore.Identity{Name: "acme-bob", Host: "github.com", Account: "bob"})
+				require.NoError(t, err)
+				require.NoError(t, env.store.SetBinding(t.Context(), idstore.Binding{Identity: "acme-bob", Host: "github.com", Kind: idstore.ScopeOwner, Path: "acme"}))
+				return []string{"--unset", "--owner", "ACME"}, env.workDir
+			},
+			wantStderr: []string{"Removed owner binding (acme) for github.com identity acme-bob"},
+			assertAfter: func(t *testing.T, env *useTestEnv, _, _ string) {
+				_, err := os.Stat(env.store.CredentialOwnerPath("github.com"))
+				require.ErrorIs(t, err, os.ErrNotExist)
+			},
+		},
+		{
+			name: "explain --owner shows owner binding outside a repo",
+			accounts: []testAcct{
+				{host: "github.com", user: "alice", active: true},
+				{host: "github.com", user: "bob"},
+			},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				_, err := env.store.CreateIdentity(t.Context(), idstore.Identity{Name: "acme-bob", Host: "github.com", Account: "bob"})
+				require.NoError(t, err)
+				require.NoError(t, env.store.SetBinding(t.Context(), idstore.Binding{Identity: "acme-bob", Host: "github.com", Kind: idstore.ScopeOwner, Path: "acme"}))
+				return []string{"--explain", "--owner", "acme"}, env.workDir
+			},
+			assertAfter: func(t *testing.T, _ *useTestEnv, stdout, _ string) {
+				assert.Contains(t, stdout, "Source:   owner binding")
+				assert.Contains(t, stdout, "Identity: acme-bob")
+				assert.Contains(t, stdout, "Owner:    acme")
+				assert.Contains(t, stdout, "5. Owner binding:")
+			},
+		},
+		{
+			name: "view and list display owner bindings cleanly",
+			accounts: []testAcct{
+				{host: "github.com", user: "bob", active: true},
+			},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				runGitCmd(t, env.gitPath, env.repoDir, "remote", "add", "origin", "https://github.com/acme/app.git")
+				_, err := env.store.CreateIdentity(t.Context(), idstore.Identity{Name: "acme-bob", Host: "github.com", Account: "bob"})
+				require.NoError(t, err)
+				require.NoError(t, env.store.SetBinding(t.Context(), idstore.Binding{Identity: "acme-bob", Host: "github.com", Kind: idstore.ScopeOwner, Path: "acme"}))
+				return []string{"--view"}, env.repoDir
+			},
+			assertAfter: func(t *testing.T, _ *useTestEnv, stdout, _ string) {
+				assert.Contains(t, stdout, "Identity: acme-bob")
+				assert.Contains(t, stdout, "Scope:    owner")
+				assert.Contains(t, stdout, "Owner:    acme")
 			},
 		},
 	}
