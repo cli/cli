@@ -503,4 +503,107 @@ func TestAccountFlagWiring(t *testing.T) {
 		WriteHelp(&authHelp, f.IOStreams.ColorScheme(), authSub)
 		assert.NotContains(t, authHelp.String(), "--account")
 	})
+
+	t.Run("auth identity create uses local --account while sibling subcommands reject --account", func(t *testing.T) {
+		t.Run("create shows local --account in help and accepts local flag", func(t *testing.T) {
+			for _, tc := range []struct {
+				name    string
+				args    []string
+				idName  string
+				wantAcc string
+			}{
+				{
+					name:    "local --account after name",
+					args:    []string{"auth", "identity", "create", "work", "--account", "bob"},
+					idName:  "work",
+					wantAcc: "bob",
+				},
+				{
+					name:    "local --account before name",
+					args:    []string{"auth", "identity", "create", "--account", "bob", "work"},
+					idName:  "work",
+					wantAcc: "bob",
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					cfg, _ := config.NewIsolatedTestConfig(t, "")
+					_, err := cfg.Authentication().Login("github.com", "bob", "gho_BOB", "https", false)
+					require.NoError(t, err)
+
+					f := newTestRootFactory(t, cfg)
+					rootCmd, err := NewCmdRoot(f, &telemetry.NoOpService{}, "1.0.0", "")
+					require.NoError(t, err)
+
+					createCmd, _, err := rootCmd.Find([]string{"auth", "identity", "create"})
+					require.NoError(t, err)
+					var helpBuf bytes.Buffer
+					WriteHelp(&helpBuf, f.IOStreams.ColorScheme(), createCmd)
+					assert.Contains(t, helpBuf.String(), "--account")
+
+					rootCmd.SetArgs(tc.args)
+					require.NoError(t, rootCmd.Execute())
+					assert.Equal(t, authresolve.Selection{}, f.AccountResolver.Selection())
+
+					data, readErr := os.ReadFile(filepath.Join(os.Getenv("GH_CONFIG_DIR"), "identities", tc.idName+".gitconfig"))
+					require.NoError(t, readErr)
+					assert.Contains(t, string(data), `account = "`+tc.wantAcc+`"`)
+				})
+			}
+
+			cfg, _ := config.NewIsolatedTestConfig(t, "")
+			f := newTestRootFactory(t, cfg)
+			compRootCmd, err := NewCmdRoot(f, &telemetry.NoOpService{}, "1.0.0", "")
+			require.NoError(t, err)
+			var compOut, compErr bytes.Buffer
+			compRootCmd.SetOut(&compOut)
+			compRootCmd.SetErr(&compErr)
+			compRootCmd.SetArgs([]string{cobra.ShellCompRequestCmd, "auth", "identity", "create", "--"})
+			require.NoError(t, compRootCmd.Execute())
+			assert.Contains(t, compOut.String(), "--account")
+		})
+
+		t.Run("list, view, and delete hide and reject --account", func(t *testing.T) {
+			for _, tc := range []struct {
+				path []string
+				args []string
+			}{
+				{
+					path: []string{"auth", "identity", "list"},
+					args: []string{"auth", "identity", "list", "--account", "bob"},
+				},
+				{
+					path: []string{"auth", "identity", "view"},
+					args: []string{"auth", "identity", "view", "work", "--account", "bob"},
+				},
+				{
+					path: []string{"auth", "identity", "delete"},
+					args: []string{"auth", "identity", "delete", "work", "--account", "bob"},
+				},
+			} {
+				f := newTestRootFactory(t, nil)
+				rootCmd, err := NewCmdRoot(f, &telemetry.NoOpService{}, "1.0.0", "")
+				require.NoError(t, err)
+
+				subCmd, _, err := rootCmd.Find(tc.path)
+				require.NoError(t, err)
+				var helpBuf bytes.Buffer
+				WriteHelp(&helpBuf, f.IOStreams.ColorScheme(), subCmd)
+				assert.NotContains(t, helpBuf.String(), "--account")
+
+				rootCmd.SetArgs(tc.args)
+				err = rootCmd.Execute()
+				require.ErrorContains(t, err, "unknown flag: --account")
+			}
+
+			f := newTestRootFactory(t, nil)
+			rootCmd, err := NewCmdRoot(f, &telemetry.NoOpService{}, "1.0.0", "")
+			require.NoError(t, err)
+			var compOut, compErr bytes.Buffer
+			rootCmd.SetOut(&compOut)
+			rootCmd.SetErr(&compErr)
+			rootCmd.SetArgs([]string{cobra.ShellCompRequestCmd, "auth", "identity", "list", "--"})
+			require.NoError(t, rootCmd.Execute())
+			assert.NotContains(t, compOut.String(), "--account")
+		})
+	})
 }
