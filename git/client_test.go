@@ -119,6 +119,86 @@ func TestClientAuthenticatedCommandRejectsEmptyCredentialPattern(t *testing.T) {
 	assert.Nil(t, cmd)
 }
 
+func TestClientAuthenticatedCommandAuthEnv(t *testing.T) {
+	t.Run("merges AuthEnv, clears pattern username, preserves AuthEnv in Copy, and leaves Command untouched", func(t *testing.T) {
+		t.Setenv("GH_ACCOUNT", "stale")
+		authCalls := 0
+		client := Client{
+			GhPath:  "path/to/gh",
+			GitPath: "path/to/git",
+			AuthEnv: func() ([]string, error) {
+				authCalls++
+				return []string{"GH_ACCOUNT=bob"}, nil
+			},
+		}
+
+		// Plain Command must not invoke AuthEnv.
+		plainCmd, err := client.Command(t.Context(), "status")
+		require.NoError(t, err)
+		assert.Equal(t, 0, authCalls)
+		assert.Nil(t, plainCmd.Env)
+
+		// Copy preserves AuthEnv; host-scoped pattern clears credential.<pattern>.username.
+		copied := client.Copy()
+		cmd, err := copied.AuthenticatedCommand(t.Context(), CredentialPattern{pattern: "https://github.com"}, "fetch")
+		require.NoError(t, err)
+		assert.Equal(t, 1, authCalls)
+		assert.Equal(t, []string{
+			"path/to/git",
+			"-c", "credential.https://github.com.helper=",
+			"-c", `credential.https://github.com.helper=!"path/to/gh" auth git-credential`,
+			"-c", "credential.https://github.com.username=",
+			"fetch",
+		}, cmd.Args)
+		assert.Contains(t, cmd.Env, "GH_ACCOUNT=bob")
+		assert.NotContains(t, cmd.Env, "GH_ACCOUNT=stale")
+		assert.Equal(t, "stale", os.Getenv("GH_ACCOUNT"), "process environment must not be mutated")
+
+		// AllMatchingCredentialsPattern clears credential.username.
+		allCmd, err := copied.AuthenticatedCommand(t.Context(), AllMatchingCredentialsPattern, "fetch")
+		require.NoError(t, err)
+		assert.Equal(t, []string{
+			"path/to/git",
+			"-c", "credential.helper=",
+			"-c", `credential.helper=!"path/to/gh" auth git-credential`,
+			"-c", "credential.username=",
+			"fetch",
+		}, allCmd.Args)
+		assert.Contains(t, allCmd.Env, "GH_ACCOUNT=bob")
+	})
+
+	t.Run("empty AuthEnv leaves args and cmd.Env untouched", func(t *testing.T) {
+		client := Client{
+			GhPath:  "path/to/gh",
+			GitPath: "path/to/git",
+			AuthEnv: func() ([]string, error) { return nil, nil },
+		}
+		cmd, err := client.AuthenticatedCommand(t.Context(), CredentialPattern{pattern: "https://github.com"}, "fetch")
+		require.NoError(t, err)
+		assert.Equal(t, []string{
+			"path/to/git",
+			"-c", "credential.https://github.com.helper=",
+			"-c", `credential.https://github.com.helper=!"path/to/gh" auth git-credential`,
+			"fetch",
+		}, cmd.Args)
+		assert.Nil(t, cmd.Env)
+	})
+
+	t.Run("propagates AuthEnv errors", func(t *testing.T) {
+		client := Client{
+			GhPath:  "path/to/gh",
+			GitPath: "path/to/git",
+			AuthEnv: func() ([]string, error) {
+				return nil, fmt.Errorf("auth env failed")
+			},
+		}
+
+		cmd, err := client.AuthenticatedCommand(t.Context(), AllMatchingCredentialsPattern, "fetch")
+		require.EqualError(t, err, "auth env failed")
+		assert.Nil(t, cmd)
+	})
+}
+
 func TestClientRemotesReturnsSortedRemotesWithResolutions(t *testing.T) {
 	// Given remotes with resolution metadata
 	repo := newTestRepo(t)

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"os"
 	"os/exec"
 	"path"
 	"regexp"
@@ -58,6 +59,11 @@ type Client struct {
 	Stdin   io.Reader
 	Stdout  io.Writer
 
+	// AuthEnv optionally supplies invocation-local environment variables (such
+	// as GH_ACCOUNT=<login>) for authenticated Git subprocesses. Plain Command
+	// calls do not invoke AuthEnv.
+	AuthEnv func() ([]string, error)
+
 	mu sync.Mutex
 }
 
@@ -69,6 +75,7 @@ func (c *Client) Copy() *Client {
 		Stderr:  c.Stderr,
 		Stdin:   c.Stdin,
 		Stdout:  c.Stdout,
+		AuthEnv: c.AuthEnv,
 	}
 }
 
@@ -134,25 +141,80 @@ func CredentialPatternFromHost(host string) CredentialPattern {
 // AuthenticatedCommand is a wrapper around Command that included configuration to use gh
 // as the credential helper for git.
 func (c *Client) AuthenticatedCommand(ctx context.Context, credentialPattern CredentialPattern, args ...string) (*Command, error) {
+	if credentialPattern == disallowedCredentialPattern {
+		return nil, fmt.Errorf("empty credential pattern is not allowed unless provided explicitly")
+	}
+
 	if c.GhPath == "" {
 		// Assumes that gh is in PATH.
 		c.GhPath = "gh"
 	}
 	credHelper := fmt.Sprintf("!%q auth git-credential", c.GhPath)
 
+	var extraEnv []string
+	if c.AuthEnv != nil {
+		var err error
+		extraEnv, err = c.AuthEnv()
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	var preArgs []string
-	if credentialPattern == disallowedCredentialPattern {
-		return nil, fmt.Errorf("empty credential pattern is not allowed unless provided explicitly")
-	} else if credentialPattern == AllMatchingCredentialsPattern {
+	if credentialPattern == AllMatchingCredentialsPattern {
 		preArgs = []string{"-c", "credential.helper="}
 		preArgs = append(preArgs, "-c", fmt.Sprintf("credential.helper=%s", credHelper))
+		if len(extraEnv) > 0 {
+			preArgs = append(preArgs, "-c", "credential.username=")
+		}
 	} else {
 		preArgs = []string{"-c", fmt.Sprintf("credential.%s.helper=", credentialPattern.pattern)}
 		preArgs = append(preArgs, "-c", fmt.Sprintf("credential.%s.helper=%s", credentialPattern.pattern, credHelper))
+		if len(extraEnv) > 0 {
+			preArgs = append(preArgs, "-c", fmt.Sprintf("credential.%s.username=", credentialPattern.pattern))
+		}
 	}
 
 	args = append(preArgs, args...)
-	return c.Command(ctx, args...)
+	cmd, err := c.Command(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
+	if len(extraEnv) > 0 {
+		baseEnv := cmd.Env
+		if baseEnv == nil {
+			baseEnv = os.Environ()
+		}
+		cmd.Env = mergeEnv(baseEnv, extraEnv)
+	}
+	return cmd, nil
+}
+
+func mergeEnv(base, overrides []string) []string {
+	overrideKeys := make([]string, 0, len(overrides))
+	for _, entry := range overrides {
+		if k, _, ok := strings.Cut(entry, "="); ok && k != "" {
+			overrideKeys = append(overrideKeys, k)
+		}
+	}
+	result := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		k, _, ok := strings.Cut(entry, "=")
+		if ok && slices.ContainsFunc(overrideKeys, func(ov string) bool {
+			return envKeyEqual(k, ov)
+		}) {
+			continue
+		}
+		result = append(result, entry)
+	}
+	return append(result, overrides...)
+}
+
+func envKeyEqual(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
 }
 
 func (c *Client) Remotes(ctx context.Context) (RemoteSet, error) {
