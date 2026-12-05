@@ -1,11 +1,13 @@
 package agent
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/MakeNowJust/heredoc"
+	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/cli/cli/v2/internal/gh"
 	cmdCreate "github.com/cli/cli/v2/pkg/cmd/agent-task/create"
 	cmdList "github.com/cli/cli/v2/pkg/cmd/agent-task/list"
@@ -50,7 +52,7 @@ func NewCmdAgentTask(f *cmdutil.Factory) *cobra.Command {
 			$ gh agent-task view 12345abc-12345-12345-12345-12345abc
 		`),
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-			return requireOAuthToken(f)
+			return requireOAuthToken(cmd.Context(), f)
 		},
 		// This is required to run this root command. We want to
 		// run it to test PersistentPreRunE behavior.
@@ -69,7 +71,7 @@ func NewCmdAgentTask(f *cmdutil.Factory) *cobra.Command {
 
 // requireOAuthToken ensures an OAuth (device flow) token is present and valid.
 // agent-task subcommands inherit this check via PersistentPreRunE.
-func requireOAuthToken(f *cmdutil.Factory) error {
+func requireOAuthToken(ctx context.Context, f *cmdutil.Factory) error {
 	cfg, err := f.Config()
 	if err != nil {
 		return err
@@ -85,7 +87,16 @@ func requireOAuthToken(f *cmdutil.Factory) error {
 		return errors.New("agent tasks are not supported on this host")
 	}
 
-	cred := authCfg.ActiveToken(host)
+	var cred gh.Credential
+	if f.AccountResolver != nil {
+		res, err := f.AccountResolver.ResolveReadOnly(ctx, authresolve.Target{Host: host})
+		if err != nil {
+			return err
+		}
+		cred = res.Credential
+	} else {
+		cred = authCfg.ActiveToken(host)
+	}
 
 	// Tokens from sources "oauth_token", "keyring", and "refreshable_oauth_token" are
 	// likely minted through our device flow. The refreshable source covers an expiring

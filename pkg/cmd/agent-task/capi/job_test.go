@@ -20,7 +20,11 @@ type stubAuthConfig struct {
 }
 
 func (s stubAuthConfig) ActiveTokenWithRefresh(string) (gh.Credential, gh.RefreshStatus, error) {
-	return s.cred, gh.RefreshStatusUnnecessary, nil
+	cred := s.cred
+	if cred.Token == "" {
+		cred.Token = "test-token"
+	}
+	return cred, gh.RefreshStatusUnnecessary, nil
 }
 
 func TestGetJobRequiresRepoAndJobID(t *testing.T) {

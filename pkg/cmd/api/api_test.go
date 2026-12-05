@@ -17,6 +17,7 @@ import (
 	"github.com/MakeNowJust/heredoc"
 	rootapi "github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/git"
+	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/cli/cli/v2/internal/config"
 	fd "github.com/cli/cli/v2/internal/featuredetection"
 	"github.com/cli/cli/v2/internal/gh"
@@ -1598,6 +1599,51 @@ func Test_apiRun_invokingAgent(t *testing.T) {
 	require.NoError(t, apiRun(&options))
 	assert.Contains(t, receivedUA, "GitHub CLI 1.2.3")
 	assert.Contains(t, receivedUA, "Agent/copilot-cli")
+}
+
+func Test_apiRun_tokenResolver(t *testing.T) {
+	ios, _, _, _ := iostreams.Test()
+	cfg := config.NewMockConfig()
+	cfgFunc := func() (gh.Config, error) { return cfg, nil }
+	resolver := authresolve.New(cfgFunc)
+
+	var capturedOpts *ApiOptions
+	cmd := NewCmdApi(&cmdutil.Factory{
+		IOStreams:       ios,
+		Config:          cfgFunc,
+		AccountResolver: resolver,
+	}, func(opts *ApiOptions) error {
+		capturedOpts = opts
+		return nil
+	})
+	cmd.SetArgs([]string{"user"})
+	_, err := cmd.ExecuteC()
+	require.NoError(t, err)
+	require.Equal(t, resolver, capturedOpts.TokenResolver)
+
+	// Verify apiRun forwards TokenResolver and omits RefreshingConfig.
+	var gotHTTPOpts rootapi.HTTPClientOptions
+	capturedOpts.HttpClient = func(opts rootapi.HTTPClientOptions) (*http.Client, error) {
+		gotHTTPOpts = opts
+		var tr roundTripper = func(req *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 204, Request: req, Body: io.NopCloser(strings.NewReader(""))}, nil
+		}
+		return &http.Client{Transport: tr}, nil
+	}
+	require.NoError(t, apiRun(capturedOpts))
+	assert.Equal(t, resolver, gotHTTPOpts.TokenResolver)
+	assert.Nil(t, gotHTTPOpts.RefreshingConfig)
+
+	// Verify nil AccountResolver leaves opts.TokenResolver untyped nil.
+	var nilCaptured *ApiOptions
+	nilCmd := NewCmdApi(&cmdutil.Factory{IOStreams: ios, Config: cfgFunc}, func(opts *ApiOptions) error {
+		nilCaptured = opts
+		return nil
+	})
+	nilCmd.SetArgs([]string{"user"})
+	_, err = nilCmd.ExecuteC()
+	require.NoError(t, err)
+	assert.Nil(t, nilCaptured.TokenResolver)
 }
 
 func Test_openUserFile(t *testing.T) {

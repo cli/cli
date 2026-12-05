@@ -12,6 +12,7 @@ import (
 	ghContext "github.com/cli/cli/v2/context"
 	"github.com/cli/cli/v2/git"
 	"github.com/cli/cli/v2/internal/authflow"
+	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/cli/cli/v2/internal/browser"
 	"github.com/cli/cli/v2/internal/debug"
 	"github.com/cli/cli/v2/internal/gh"
@@ -33,15 +34,16 @@ func New(appVersion string, invokingAgent string, cfgFunc func() (gh.Config, err
 	cfgFunc = configWithTokenRefresher(cfgFunc, tokenRefresherHttpClientFunc(ios, appVersion, invokingAgent, telemetryDisabler))
 
 	f := &cmdutil.Factory{
-		AppVersion:     appVersion,
-		InvokingAgent:  invokingAgent,
-		Config:         cfgFunc,
-		ExecutablePath: executablePath,
+		AppVersion:      appVersion,
+		InvokingAgent:   invokingAgent,
+		Config:          cfgFunc,
+		ExecutablePath:  executablePath,
+		AccountResolver: authresolve.New(cfgFunc),
 	}
 
 	f.IOStreams = ios
 	f.TelemetryDisabler = telemetryDisabler
-	f.HttpClient = HttpClientFunc(cfgFunc, ios, appVersion, invokingAgent, telemetryDisabler)
+	f.HttpClient = HttpClientFuncWithResolver(cfgFunc, f.AccountResolver, ios, appVersion, invokingAgent, telemetryDisabler)
 	f.PlainHttpClient = plainHttpClientFunc(ios, appVersion, invokingAgent, telemetryDisabler)
 	f.OAuthAppHttpClient = oauthAppHttpClientFunc(appVersion, invokingAgent, telemetryDisabler)
 	f.ExternalHttpClient = externalHttpClientFunc(ios, appVersion)
@@ -196,18 +198,28 @@ func remotesFunc(f *cmdutil.Factory) func() (ghContext.Remotes, error) {
 }
 
 func HttpClientFunc(cfgFunc func() (gh.Config, error), ios *iostreams.IOStreams, appVersion string, invokingAgent string, telemetryDisabler ghtelemetry.Disabler) func() (*http.Client, error) {
+	return HttpClientFuncWithResolver(cfgFunc, nil, ios, appVersion, invokingAgent, telemetryDisabler)
+}
+
+// HttpClientFuncWithResolver returns an HTTP client factory backed by resolver
+// when non-nil, falling back to cfg.Authentication() otherwise.
+func HttpClientFuncWithResolver(cfgFunc func() (gh.Config, error), resolver api.TokenResolver, ios *iostreams.IOStreams, appVersion string, invokingAgent string, telemetryDisabler ghtelemetry.Disabler) func() (*http.Client, error) {
 	return func() (*http.Client, error) {
-		cfg, err := cfgFunc()
-		if err != nil {
-			return nil, err
-		}
 		opts := api.HTTPClientOptions{
-			RefreshingConfig:  cfg.Authentication(),
 			Log:               ios.ErrOut,
 			LogColorize:       ios.ColorEnabled(),
 			AppVersion:        appVersion,
 			InvokingAgent:     invokingAgent,
 			TelemetryDisabler: telemetryDisabler,
+		}
+		if resolver != nil {
+			opts.TokenResolver = resolver
+		} else {
+			cfg, err := cfgFunc()
+			if err != nil {
+				return nil, err
+			}
+			opts.RefreshingConfig = cfg.Authentication()
 		}
 		client, err := api.NewHTTPClient(opts)
 		if err != nil {
