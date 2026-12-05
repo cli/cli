@@ -126,8 +126,8 @@ func TestWriteJoinsReplaceAndTempCleanupErrors(t *testing.T) {
 
 	err := Write(target, []byte("data"))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "replace file: rename failed")
-	assert.ErrorIs(t, err, windows.ERROR_SHARING_VIOLATION)
+	require.ErrorContains(t, err, "replace file: rename failed")
+	require.ErrorIs(t, err, windows.ERROR_SHARING_VIOLATION)
 	assert.Greater(t, removeAttempts, 1)
 	assert.NotEmpty(t, *sleeps)
 
