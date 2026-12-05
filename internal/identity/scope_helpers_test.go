@@ -647,3 +647,170 @@ func TestDiscoverChildRepoScopeDirsFindsNestedStandaloneRepos(t *testing.T) {
 	assert.Contains(t, discovery.ScopeDirs, canonNested)
 	assert.False(t, discovery.Partial)
 }
+
+func TestScopeProviderOwnerResolutionAndPrecedence(t *testing.T) {
+	git.IsolateConfig(t)
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not found in PATH")
+	}
+
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "gh-config")
+	globalGitCfg := filepath.Join(tmp, "global.gitconfig")
+	t.Setenv("GIT_CONFIG_GLOBAL", globalGitCfg)
+
+	gc := &git.Client{GitPath: gitPath, GhPath: "/usr/local/bin/gh"}
+	store := NewStore(StoreOptions{
+		ConfigDir: cfgDir,
+		GhPath:    "/usr/local/bin/gh",
+		GitClient: gc,
+	})
+
+	// Zero subprocesses when no owner bindings exist.
+	badGC := &git.Client{GitPath: filepath.Join(tmp, "no-such-git")}
+	spEmpty := NewScopeProvider(store, badGC, func() (string, error) { return tmp, nil })
+	assert.False(t, spEmpty.HasOwnerBindings("github.com"))
+
+	for _, id := range []Identity{
+		{Name: "acme-id", Host: "github.com", Account: "bob"},
+		{Name: "beta-id", Host: "github.com", Account: "carol"},
+		{Name: "dir-id", Host: "github.com", Account: "dave"},
+		{Name: "repo-id", Host: "github.com", Account: "erin"},
+	} {
+		_, err := store.CreateIdentity(ctx, id)
+		require.NoError(t, err)
+	}
+
+	require.NoError(t, store.SetBinding(ctx, Binding{Identity: "acme-id", Host: "github.com", Kind: ScopeOwner, Path: "acme"}))
+	require.NoError(t, store.SetBinding(ctx, Binding{Identity: "beta-id", Host: "github.com", Kind: ScopeOwner, Path: "beta"}))
+
+	// Explicit owner fast path works without spawning git when only owner bindings exist.
+	spOwnerOnly := NewScopeProvider(store, badGC, func() (string, error) { return tmp, nil })
+	assert.True(t, spOwnerOnly.HasOwnerBindings("github.com"))
+	assert.False(t, spOwnerOnly.HasOwnerBindings("enterprise.internal"))
+	match, ok, err := spOwnerOnly.ResolveScopeForOwner(ctx, "github.com", "ACME")
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, authresolve.SourceBindingOwner, match.Source)
+	assert.Equal(t, "acme-id", match.Identity)
+	assert.Equal(t, "bob", match.Account)
+	assert.Equal(t, "acme", match.ScopePath)
+
+	// Implicit remote owner resolution inside repos: unique, ambiguous, and repo/dir precedence.
+	dirBound := filepath.Join(tmp, "dir-bound")
+	acmeRepo := filepath.Join(tmp, "acme-repo")
+	ambigRepo := filepath.Join(tmp, "ambig-repo")
+	dirChildRepo := filepath.Join(dirBound, "acme-in-dir")
+	repoBoundRepo := filepath.Join(dirBound, "acme-repo-bound")
+	for _, d := range []string{acmeRepo, ambigRepo, dirChildRepo, repoBoundRepo} {
+		require.NoError(t, os.MkdirAll(d, 0o755))
+		runGit(t, gitPath, d, "init", "-q")
+	}
+	runGit(t, gitPath, acmeRepo, "remote", "add", "origin", "https://github.com/AcMe/app.git")
+	runGit(t, gitPath, ambigRepo, "remote", "add", "origin", "https://github.com/acme/app.git")
+	runGit(t, gitPath, ambigRepo, "remote", "add", "upstream", "https://github.com/beta/app.git")
+	runGit(t, gitPath, dirChildRepo, "remote", "add", "origin", "https://github.com/acme/app.git")
+	runGit(t, gitPath, repoBoundRepo, "remote", "add", "origin", "https://github.com/acme/app.git")
+
+	require.NoError(t, store.SetBinding(ctx, Binding{Identity: "dir-id", Host: "github.com", Kind: ScopeDirectory, Path: dirBound}))
+	require.NoError(t, store.SetBinding(ctx, Binding{Identity: "repo-id", Host: "github.com", Kind: ScopeRepository, Path: filepath.Join(repoBoundRepo, ".git")}))
+
+	// Owner binding wins in unbound acme repo.
+	spAcme := NewScopeProvider(store, gc, func() (string, error) { return acmeRepo, nil })
+	match, ok, err = spAcme.ResolveScope(ctx, "github.com")
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, authresolve.SourceBindingOwner, match.Source)
+	assert.Equal(t, "acme-id", match.Identity)
+
+	// Ambiguous multi-owner repo returns AmbiguousOwnerBindingError.
+	spAmbig := NewScopeProvider(store, gc, func() (string, error) { return ambigRepo, nil })
+	_, _, err = spAmbig.ResolveScope(ctx, "github.com")
+	var ambigErr *authresolve.AmbiguousOwnerBindingError
+	require.ErrorAs(t, err, &ambigErr)
+	assert.Equal(t, []string{"acme", "beta"}, ambigErr.Owners)
+	assert.Equal(t, []string{"acme-id", "beta-id"}, ambigErr.Identities)
+
+	// Explicit owner disambiguates even inside ambiguous repo.
+	match, ok, err = spAmbig.ResolveScopeForOwner(ctx, "github.com", "beta")
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, "beta-id", match.Identity)
+
+	// Directory binding beats owner binding.
+	spDir := NewScopeProvider(store, gc, func() (string, error) { return dirChildRepo, nil })
+	match, ok, err = spDir.ResolveScope(ctx, "github.com")
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, authresolve.SourceBindingDirectory, match.Source)
+	assert.Equal(t, "dir-id", match.Identity)
+
+	// Repository binding beats both directory and owner binding (even with explicit owner).
+	spRepo := NewScopeProvider(store, gc, func() (string, error) { return repoBoundRepo, nil })
+	match, ok, err = spRepo.ResolveScopeForOwner(ctx, "github.com", "acme")
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, authresolve.SourceBindingRepository, match.Source)
+	assert.Equal(t, "repo-id", match.Identity)
+
+	// Owner binding still applies inside a submodule (matching Git's hasconfig:remote.*.url:),
+	// even though directory bindings are excluded for submodules.
+	subOrigin := filepath.Join(tmp, "sub-origin")
+	require.NoError(t, os.MkdirAll(subOrigin, 0o755))
+	runGit(t, gitPath, subOrigin, "init", "-q")
+	runGit(t, gitPath, subOrigin, "config", "user.name", "Test")
+	runGit(t, gitPath, subOrigin, "config", "user.email", "test@example.com")
+	runGit(t, gitPath, subOrigin, "commit", "--allow-empty", "-m", "init")
+
+	superRepo := filepath.Join(dirBound, "super")
+	require.NoError(t, os.MkdirAll(superRepo, 0o755))
+	runGit(t, gitPath, superRepo, "init", "-q")
+	runGit(t, gitPath, superRepo, "config", "user.name", "Test")
+	runGit(t, gitPath, superRepo, "config", "user.email", "test@example.com")
+	runGit(t, gitPath, superRepo, "-c", "protocol.file.allow=always", "submodule", "add", subOrigin, "libs/acme-lib")
+	subDir := filepath.Join(superRepo, "libs", "acme-lib")
+	runGit(t, gitPath, subDir, "remote", "set-url", "origin", "https://github.com/acme/lib.git")
+
+	spSub := NewScopeProvider(store, gc, func() (string, error) { return subDir, nil })
+	match, ok, err = spSub.ResolveScope(ctx, "github.com")
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, authresolve.SourceBindingOwner, match.Source)
+	assert.Equal(t, "acme-id", match.Identity)
+
+	// GlobalOnly helper inspection ignores local repo config and detects global helpers even when invoked with GIT_DIR set.
+	require.NoError(t, os.WriteFile(globalGitCfg, []byte("[credential]\n\thelper = osxkeychain\n"), 0o600))
+	runGit(t, gitPath, acmeRepo, "config", "--local", "credential.https://github.com.username", "blocking-local-user")
+	t.Setenv("GIT_DIR", filepath.Join(acmeRepo, ".git"))
+	t.Setenv("GIT_WORK_TREE", acmeRepo)
+	rep, err := InspectCredentialHelpers(ctx, store, gc, InspectOptions{
+		Host:       "github.com",
+		Account:    "bob",
+		GlobalOnly: true,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, rep.Blocking)
+	require.Len(t, rep.Overridable, 1)
+	assert.Equal(t, "osxkeychain", rep.Overridable[0].Value)
+
+	// GlobalOnly resolves relative GIT_CONFIG_GLOBAL against cwd and unsets GIT_CONFIG so it cannot mask global helpers.
+	relDir := filepath.Join(tmp, "rel-env")
+	require.NoError(t, os.MkdirAll(relDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(relDir, "rel-global.gitconfig"), []byte("[credential]\n\thelper = store\n"), 0o600))
+	emptyGitConfig := filepath.Join(relDir, "mask.gitconfig")
+	require.NoError(t, os.WriteFile(emptyGitConfig, []byte(""), 0o600))
+	t.Chdir(relDir)
+	t.Setenv("GIT_CONFIG_GLOBAL", "rel-global.gitconfig")
+	t.Setenv("GIT_CONFIG", emptyGitConfig)
+	repRel, err := InspectCredentialHelpers(ctx, store, gc, InspectOptions{
+		Host:       "github.com",
+		Account:    "bob",
+		GlobalOnly: true,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, repRel.Blocking)
+	require.Len(t, repRel.Overridable, 1)
+	assert.Equal(t, "store", repRel.Overridable[0].Value)
+}

@@ -542,3 +542,13 @@ type scopeProviderFunc func(context.Context, string) (authresolve.ScopeMatch, bo
 func (f scopeProviderFunc) ResolveScope(ctx context.Context, host string) (authresolve.ScopeMatch, bool, error) {
 	return f(ctx, host)
 }
+
+func (f scopeProviderFunc) ResolvePathScope(ctx context.Context, host string) (authresolve.ScopeMatch, bool, error) {
+	return f(ctx, host)
+}
+
+func (f scopeProviderFunc) HasOwnerBindings(string) bool { return false }
+
+func (f scopeProviderFunc) ResolveScopeForOwner(ctx context.Context, host, _ string) (authresolve.ScopeMatch, bool, error) {
+	return f(ctx, host)
+}

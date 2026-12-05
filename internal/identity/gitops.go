@@ -21,8 +21,10 @@ import (
 )
 
 const (
-	minGitMajor = 2
-	minGitMinor = 26
+	minGitMajor      = 2
+	minGitMinor      = 26
+	minOwnerGitMajor = 2
+	minOwnerGitMinor = 36
 )
 
 // RepoScope describes a validated, non-bare, non-submodule Git repository
@@ -49,6 +51,17 @@ type SSHRemote struct {
 // CheckGitVersion verifies that the installed Git executable is at least 2.26,
 // which is required for `git config --show-scope`.
 func CheckGitVersion(ctx context.Context, gitClient *git.Client) error {
+	return checkGitMinVersion(ctx, gitClient, minGitMajor, minGitMinor, ErrUnsupportedGitVersion)
+}
+
+// CheckGitVersionForOwner verifies that the installed Git executable is at
+// least 2.36, which is required for `includeIf "hasconfig:remote.*.url:..."`
+// owner bindings.
+func CheckGitVersionForOwner(ctx context.Context, gitClient *git.Client) error {
+	return checkGitMinVersion(ctx, gitClient, minOwnerGitMajor, minOwnerGitMinor, ErrUnsupportedGitVersionForOwner)
+}
+
+func checkGitMinVersion(ctx context.Context, gitClient *git.Client, minMajor, minMinor int, sentinel error) error {
 	cmd, err := gitClient.Command(ctx, "--version")
 	if err != nil {
 		return err
@@ -59,10 +72,10 @@ func CheckGitVersion(ctx context.Context, gitClient *git.Client) error {
 	}
 	major, minor, ok := parseGitVersion(string(out))
 	if !ok {
-		return fmt.Errorf("%w: could not parse %q", ErrUnsupportedGitVersion, strings.TrimSpace(string(out)))
+		return fmt.Errorf("%w: could not parse %q", sentinel, strings.TrimSpace(string(out)))
 	}
-	if major < minGitMajor || (major == minGitMajor && minor < minGitMinor) {
-		return fmt.Errorf("%w (found Git %d.%d)", ErrUnsupportedGitVersion, major, minor)
+	if major < minMajor || (major == minMajor && minor < minMinor) {
+		return fmt.Errorf("%w (found Git %d.%d)", sentinel, major, minor)
 	}
 	return nil
 }
@@ -543,4 +556,102 @@ func readRepoRemotes(ctx context.Context, gitClient *git.Client, repoDir string)
 		}
 	}
 	return entries, nil
+}
+
+// ExtractGitPathOwner extracts and normalizes the repository owner from a Git
+// HTTPS URL path (such as "/my-org/repo.git" or "my-org/repo.git"). Returns
+// ("", false) unless the path has a valid owner segment followed by a non-empty
+// repository segment.
+func ExtractGitPathOwner(rawPath string) (string, bool) {
+	trimmed := strings.TrimPrefix(strings.TrimSpace(rawPath), "/")
+	if trimmed == "" {
+		return "", false
+	}
+	ownerSeg, rest, hasSlash := strings.Cut(trimmed, "/")
+	if !hasSlash || strings.Trim(rest, "/") == "" {
+		return "", false
+	}
+	norm, err := NormalizeOwner(ownerSeg)
+	if err != nil {
+		return "", false
+	}
+	return norm, true
+}
+
+// RepoHTTPSRemoteOwners returns the sorted unique normalized repository owners
+// across all HTTPS fetch remotes (`remote.<name>.url`, excluding `pushurl` to
+// match Git's `hasconfig:remote.*.url:`) targeting host in repoDir. Non-HTTPS
+// remotes and remotes using a non-default port (anything other than omitted or
+// :443) are ignored.
+func RepoHTTPSRemoteOwners(ctx context.Context, gitClient *git.Client, repoDir, host string) ([]string, error) {
+	normHost, err := NormalizeHost(host)
+	if err != nil {
+		return nil, err
+	}
+	urls, err := readRepoFetchRemoteURLs(ctx, gitClient, repoDir)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]struct{}{}
+	var owners []string
+	for _, rawURL := range urls {
+		u, parseErr := git.ParseURL(rawURL)
+		if parseErr != nil || !strings.EqualFold(u.Scheme, "https") {
+			continue
+		}
+		if port := u.Port(); port != "" {
+			if n, convErr := strconv.Atoi(port); convErr != nil || n != 443 {
+				continue
+			}
+		}
+		if !strings.EqualFold(u.Hostname(), normHost) {
+			continue
+		}
+		owner, ok := ExtractGitPathOwner(u.Path)
+		if !ok {
+			continue
+		}
+		if _, exists := seen[owner]; exists {
+			continue
+		}
+		seen[owner] = struct{}{}
+		owners = append(owners, owner)
+	}
+	slices.Sort(owners)
+	return owners, nil
+}
+
+// readRepoFetchRemoteURLs reads configured `remote.<name>.url` fetch URLs for
+// repoDir (matching Git's `hasconfig:remote.*.url:`).
+func readRepoFetchRemoteURLs(ctx context.Context, gitClient *git.Client, repoDir string) ([]string, error) {
+	gc := gitClient.Copy()
+	gc.RepoDir = repoDir
+	cmd, err := gc.Command(ctx, "config", "--null", "--get-regexp", `^remote\..*\.url$`)
+	if err != nil {
+		return nil, err
+	}
+	setGitEnglishLocale(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		var gitErr *git.GitError
+		if errors.As(err, &gitErr) && gitErr.ExitCode == 1 {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("reading Git remote URLs: %w", err)
+	}
+	var urls []string
+	for record := range bytes.SplitSeq(out, []byte{0}) {
+		if len(record) == 0 {
+			continue
+		}
+		_, val, ok := strings.Cut(string(record), "\n")
+		if !ok {
+			continue
+		}
+		val = strings.TrimSpace(val)
+		if val != "" {
+			urls = append(urls, val)
+		}
+	}
+	return urls, nil
 }

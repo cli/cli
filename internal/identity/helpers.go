@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -49,9 +50,10 @@ func (r HelperReport) Clean() bool {
 
 // InspectOptions configures InspectCredentialHelpers.
 type InspectOptions struct {
-	Host      string
-	Account   string
-	ScopeDirs []string
+	Host       string
+	Account    string
+	ScopeDirs  []string
+	GlobalOnly bool
 }
 
 type gitConfigListEntry struct {
@@ -64,7 +66,9 @@ type gitConfigListEntry struct {
 // InspectCredentialHelpers verifies Git >= 2.26 and inspects effective Git
 // configuration across opts.ScopeDirs (for example the main checkout and all
 // existing linked worktrees of a repository, or a target directory), excluding
-// gh's own managed files.
+// `gh`'s own managed files. When opts.GlobalOnly is true, inspection runs from
+// an isolated empty directory with repository env vars cleared so unrelated
+// local `.git/config` or cwd-specific includes never distort global helper checks.
 func InspectCredentialHelpers(ctx context.Context, store *Store, gitClient *git.Client, opts InspectOptions) (HelperReport, error) {
 	normHost, err := NormalizeHost(opts.Host)
 	if err != nil {
@@ -72,6 +76,14 @@ func InspectCredentialHelpers(ctx context.Context, store *Store, gitClient *git.
 	}
 	if err := CheckGitVersion(ctx, gitClient); err != nil {
 		return HelperReport{}, err
+	}
+
+	if opts.GlobalOnly {
+		entries, err := listEffectiveGitConfigGlobalOnly(ctx, gitClient)
+		if err != nil {
+			return HelperReport{}, err
+		}
+		return classifyCredentialEntries(isWindowsPlatform, store, normHost, opts.Account, entries), nil
 	}
 
 	seenDirs := map[string]bool{}
@@ -125,6 +137,55 @@ func listEffectiveGitConfig(ctx context.Context, gitClient *git.Client, dir stri
 		return nil, fmt.Errorf("inspecting effective Git configuration: %w", err)
 	}
 	return parseGitConfigNullList(out, dir), nil
+}
+
+// listEffectiveGitConfigGlobalOnly inspects system/global/command Git config
+// outside any Git repository by running inside a fresh empty temp directory
+// with repository discovery env vars and GIT_CONFIG unset, GIT_CEILING_DIRECTORIES
+// pinned, and any relative GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM resolved against
+// the caller's working directory before switching into the temp directory.
+func listEffectiveGitConfigGlobalOnly(ctx context.Context, gitClient *git.Client) ([]gitConfigListEntry, error) {
+	emptyDir, err := os.MkdirTemp("", "gh-git-global-only-*")
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = os.RemoveAll(emptyDir)
+	}()
+
+	cwd, _ := os.Getwd()
+
+	gc := gitClient.Copy()
+	gc.RepoDir = emptyDir
+	cmd, err := gc.Command(ctx, "config", "--includes", "--show-origin", "--show-scope", "--null", "--list")
+	if err != nil {
+		return nil, err
+	}
+	setGitEnglishLocale(cmd)
+	base := cmd.Env
+	filtered := make([]string, 0, len(base)+1)
+	for _, entry := range base {
+		k, v, ok := strings.Cut(entry, "=")
+		if ok {
+			switch strings.ToUpper(k) {
+			case "GIT_CONFIG", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_CEILING_DIRECTORIES":
+				continue
+			case "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM":
+				if v != "" && !filepath.IsAbs(v) && cwd != "" && !(isWindowsPlatform && strings.EqualFold(v, "NUL")) {
+					entry = k + "=" + filepath.Join(cwd, v)
+				}
+			}
+		}
+		filtered = append(filtered, entry)
+	}
+	filtered = append(filtered, "GIT_CEILING_DIRECTORIES="+filepath.Dir(emptyDir))
+	cmd.Env = filtered
+
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("inspecting global Git configuration: %w", err)
+	}
+	return parseGitConfigNullList(out, emptyDir), nil
 }
 
 // parseGitConfigNullList parses output from

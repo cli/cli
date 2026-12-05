@@ -33,23 +33,27 @@ const (
 	SourceBindingRepository Source = "binding_repository"
 	// SourceBindingDirectory indicates a persistent directory-tree identity binding.
 	SourceBindingDirectory Source = "binding_directory"
+	// SourceBindingOwner indicates a persistent repository-owner identity binding.
+	SourceBindingOwner Source = "binding_owner"
 	// SourceActive indicates the saved active account for the host.
 	SourceActive Source = "active"
 )
 
 // IsBinding reports whether s represents a persistent identity binding.
 func (s Source) IsBinding() bool {
-	return s == SourceBindingRepository || s == SourceBindingDirectory
+	return s == SourceBindingRepository || s == SourceBindingDirectory || s == SourceBindingOwner
 }
 
 // ScopeLabel returns the human-readable binding scope name for s
-// ("repository" or "directory"), or "scope" for non-binding sources.
+// ("repository", "directory", or "owner"), or "scope" for non-binding sources.
 func (s Source) ScopeLabel() string {
 	switch s {
 	case SourceBindingRepository:
 		return "repository"
 	case SourceBindingDirectory:
 		return "directory"
+	case SourceBindingOwner:
+		return "owner"
 	default:
 		return "scope"
 	}
@@ -87,11 +91,15 @@ func SelectionFromEnv() Selection {
 	return Selection{Account: account, Source: SourceEnvAccount}
 }
 
-// Target identifies the destination being authenticated. It is a struct so
-// future routing dimensions (such as repository owner) can be added without
-// breaking existing callers.
+// Target identifies the destination being authenticated.
 type Target struct {
 	Host string
+
+	// Owner optionally narrows persistent scope resolution to a matching owner
+	// binding (for example extracted from an HTTP request or Git credential path).
+	// Higher-precedence tiers (env token, --account/GH_ACCOUNT, repository
+	// binding, and directory binding) still take precedence over owner bindings.
+	Owner string
 
 	// DisableAPIHost disables reverse-mapping Host through configured api_host
 	// entries. Git HTTPS credential helpers set this so api_host gateways do
@@ -113,9 +121,15 @@ type ScopeMatch struct {
 	ScopePath string
 }
 
-// ScopeProvider resolves persistent repository or directory bindings for a host.
+// ScopeProvider resolves persistent repository, directory, and owner bindings
+// for a host.
 type ScopeProvider interface {
 	ResolveScope(ctx context.Context, host string) (ScopeMatch, bool, error)
+	// ResolvePathScope resolves only persistent repository and directory bindings
+	// for host, skipping owner bindings and remote-owner inference completely.
+	ResolvePathScope(ctx context.Context, host string) (ScopeMatch, bool, error)
+	HasOwnerBindings(host string) bool
+	ResolveScopeForOwner(ctx context.Context, host, owner string) (ScopeMatch, bool, error)
 }
 
 // AuthProvider is the minimal authentication storage seam required by Resolver.
@@ -205,6 +219,32 @@ func (e *BoundAccountMissingError) Is(target error) bool {
 	return target == pkgauth.ErrMustAbort
 }
 
+// AmbiguousOwnerBindingError is returned when a repository's remotes (or a
+// multi-owner request) match multiple owner bindings on the same host that
+// point to different identities.
+type AmbiguousOwnerBindingError struct {
+	Host       string
+	Owners     []string
+	Identities []string
+}
+
+func (e *AmbiguousOwnerBindingError) Error() string {
+	if len(e.Identities) > 0 {
+		return fmt.Sprintf(
+			"multiple owner bindings on %s match (%s -> %s); run `gh auth use <identity>` in this repository to choose one explicitly",
+			e.Host, strings.Join(e.Owners, ", "), strings.Join(e.Identities, ", "),
+		)
+	}
+	return fmt.Sprintf(
+		"multiple owner bindings on %s match (%s); run `gh auth use <identity>` in this repository to choose one explicitly",
+		e.Host, strings.Join(e.Owners, ", "),
+	)
+}
+
+func (e *AmbiguousOwnerBindingError) Is(target error) bool {
+	return target == pkgauth.ErrMustAbort
+}
+
 // FormatUnsetCommand returns the shell-quoted `gh auth use --unset` command
 // targeting the given binding scope and host.
 func FormatUnsetCommand(src Source, scopePath, host string) string {
@@ -213,8 +253,11 @@ func FormatUnsetCommand(src Source, scopePath, host string) string {
 
 func formatUnsetCommandForOS(isWindows bool, src Source, scopePath, host string) string {
 	args := []string{"gh", "auth", "use", "--unset"}
-	if src == SourceBindingDirectory && scopePath != "" {
+	switch {
+	case src == SourceBindingDirectory && scopePath != "":
 		args = append(args, "--directory", scopePath)
+	case src == SourceBindingOwner && scopePath != "":
+		args = append(args, "--owner", scopePath)
 	}
 	if host != "" {
 		args = append(args, "--hostname", host)
@@ -459,9 +502,18 @@ func (r *Resolver) resolve(ctx context.Context, target Target, refresh bool, ski
 		}, nil
 	}
 
-	// 3. Persistent scope binding (repository/worktree > deepest directory).
+	// 3. Persistent scope binding (repository/worktree > deepest directory > owner).
 	if scopeProvider != nil {
-		scopeMatch, hasScope, err := scopeProvider.ResolveScope(ctx, canonicalHost)
+		var (
+			scopeMatch ScopeMatch
+			hasScope   bool
+			err        error
+		)
+		if target.Owner != "" {
+			scopeMatch, hasScope, err = scopeProvider.ResolveScopeForOwner(ctx, canonicalHost, target.Owner)
+		} else {
+			scopeMatch, hasScope, err = scopeProvider.ResolveScope(ctx, canonicalHost)
+		}
 		if err != nil {
 			return Resolution{}, mustAbort(err)
 		}

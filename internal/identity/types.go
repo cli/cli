@@ -17,11 +17,15 @@ const (
 	StatusLoggedOut = "logged out"
 )
 
-// ScopeKind identifies whether a persistent binding targets a directory tree or
-// a repository family (main checkout and all linked worktrees).
+// ScopeKind identifies whether a persistent binding targets an owner/org,
+// a directory tree, or a repository family (main checkout and all linked
+// worktrees).
 type ScopeKind string
 
 const (
+	// ScopeOwner binds an identity to HTTPS repositories belonging to a GitHub
+	// owner/organization on a specific host (using Git 2.36+ hasconfig:).
+	ScopeOwner ScopeKind = "owner"
 	// ScopeDirectory binds an identity to all non-bare, non-submodule
 	// repositories under a directory tree (and cwd outside a repository).
 	ScopeDirectory ScopeKind = "directory"
@@ -47,17 +51,18 @@ type Identity struct {
 	GitEmail string `json:"gitEmail,omitempty"`
 }
 
-// Binding associates a saved Identity with a canonical scope path for a
+// Binding associates a saved Identity with a canonical scope target for a
 // specific GitHub host.
 type Binding struct {
 	// Identity is the saved Identity.Name referenced by this binding.
 	Identity string `json:"identity"`
 	// Host is the normalized lowercase GitHub hostname this binding applies to.
 	Host string `json:"host"`
-	// Kind selects whether Path is a directory tree or a repository common Git dir.
+	// Kind selects whether Path is an owner login, directory tree, or repository
+	// common Git dir.
 	Kind ScopeKind `json:"kind"`
-	// Path is the canonical forward-slash filesystem path of the bound directory
-	// (ScopeDirectory) or common Git directory (ScopeRepository).
+	// Path holds the canonical forward-slash filesystem path for ScopeDirectory
+	// and ScopeRepository, or the normalized lowercase owner login for ScopeOwner.
 	Path string `json:"path"`
 }
 
@@ -86,11 +91,16 @@ var (
 	// ErrUnsupportedGitVersion is returned when the installed Git version is
 	// older than the minimum required for scope-aware config inspection.
 	ErrUnsupportedGitVersion = errors.New("Git 2.26 or newer is required")
+	// ErrUnsupportedGitVersionForOwner is returned when the installed Git
+	// version is older than 2.36, which is required for owner bindings
+	// (`hasconfig:remote.*.url:`).
+	ErrUnsupportedGitVersionForOwner = errors.New("Git 2.36 or newer is required for owner bindings")
 )
 
 const (
 	maxIdentityNameLen   = 128
 	maxGitAttributionLen = 512
+	maxOwnerLen          = 64
 )
 
 // windowsReservedNames cannot be used as file stems on Windows regardless of
@@ -201,6 +211,31 @@ func normalizeGitAttributionValue(label, value string) (string, error) {
 		return "", fmt.Errorf("%s must be at most %d bytes", label, maxGitAttributionLen)
 	}
 	return trimmed, nil
+}
+
+// NormalizeOwner validates and lowercases a GitHub repository owner or
+// organization login (`[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?`, max 64 chars,
+// including Enterprise Managed User logins with underscores).
+func NormalizeOwner(owner string) (string, error) {
+	if owner == "" {
+		return "", errors.New("owner cannot be empty")
+	}
+	if len(owner) > maxOwnerLen {
+		return "", fmt.Errorf("owner %q must be at most %d characters", owner, maxOwnerLen)
+	}
+	isASCIIAlphaNum := func(c byte) bool {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+	}
+	if !isASCIIAlphaNum(owner[0]) || !isASCIIAlphaNum(owner[len(owner)-1]) {
+		return "", fmt.Errorf("invalid owner %q: must start and end with an ASCII letter or digit", owner)
+	}
+	for i := 0; i < len(owner); i++ {
+		c := owner[i]
+		if !isASCIIAlphaNum(c) && c != '-' && c != '_' {
+			return "", fmt.Errorf("invalid owner %q: may contain only ASCII letters, digits, '-', and '_'", owner)
+		}
+	}
+	return strings.ToLower(owner), nil
 }
 
 // GistCredentialHost returns the separate gist hostname for host (such as

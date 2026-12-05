@@ -977,6 +977,16 @@ func (s scopeProviderStub) ResolveScope(_ context.Context, _ string) (authresolv
 	return s.match, s.ok, nil
 }
 
+func (s scopeProviderStub) ResolvePathScope(ctx context.Context, host string) (authresolve.ScopeMatch, bool, error) {
+	return s.ResolveScope(ctx, host)
+}
+
+func (s scopeProviderStub) HasOwnerBindings(string) bool { return false }
+
+func (s scopeProviderStub) ResolveScopeForOwner(ctx context.Context, host, _ string) (authresolve.ScopeMatch, bool, error) {
+	return s.ResolveScope(ctx, host)
+}
+
 func TestLoginSSHKeyUploadUsesExplicitAuthTokenOverScopeProvider(t *testing.T) {
 	cfg, _ := config.NewIsolatedTestConfig(t, "")
 	_, err := cfg.Authentication().Login("github.com", "bob", "BOB_BOUND_TOKEN", "https", false)

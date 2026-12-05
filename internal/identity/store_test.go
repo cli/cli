@@ -142,42 +142,65 @@ func TestPlatformFormattingUnixAndWindows(t *testing.T) {
 		assert.False(t, isGHHelperValue(false, "!git-credential-store"))
 	})
 
-	t.Run("renderAuthConfig orders shallowest dir -> deepest dir -> repo and has no unscoped credentials", func(t *testing.T) {
+	t.Run("renderAuthConfig orders owner -> shallowest dir -> deepest dir -> repo and has no unscoped credentials", func(t *testing.T) {
 		bindings := []Binding{
 			{Identity: "repo-id", Host: "github.com", Kind: ScopeRepository, Path: "/work/team/app/.git"},
 			{Identity: "deep-id", Host: "github.com", Kind: ScopeDirectory, Path: "/work/team"},
+			{Identity: "owner-id", Host: "github.com", Kind: ScopeOwner, Path: "acme"},
 			{Identity: "root-id", Host: "github.com", Kind: ScopeDirectory, Path: "/work"},
 		}
 		rendered := string(renderAuthConfig(
 			false,
 			bindings,
 			func(host string) string { return "/cfg/credentials/" + host + ".gitconfig" },
+			func(host string) string { return "/cfg/credentials/owners/" + host + ".gitconfig" },
 			func(name string) string { return "/cfg/identities/" + name + ".gitconfig" },
+			func(name string) string { return "/cfg/identities/attribution/" + name + ".gitconfig" },
 		))
 		assert.NotContains(t, rendered, "[credential")
 		assert.NotContains(t, rendered, "--identity")
+		hostGlob := asciiCaseInsensitiveGlob("github.com")
+		assert.Contains(t, rendered, `[includeIf "hasconfig:remote.*.url:https://`+hostGlob+`/[aA][cC][mM][eE]/**"]`)
+		assert.Contains(t, rendered, `[includeIf "hasconfig:remote.*.url:https://*@`+hostGlob+`/[aA][cC][mM][eE]/**"]`)
+		assert.Contains(t, rendered, `[includeIf "hasconfig:remote.*.url:https://`+hostGlob+`:443/[aA][cC][mM][eE]/**"]`)
+		assert.Contains(t, rendered, `[includeIf "hasconfig:remote.*.url:https://*@`+hostGlob+`:443/[aA][cC][mM][eE]/**"]`)
+		assert.Contains(t, rendered, `path = "/cfg/credentials/owners/github.com.gitconfig"`)
+		assert.Contains(t, rendered, `path = "/cfg/identities/attribution/owner-id.gitconfig"`)
+		assert.NotContains(t, rendered, `path = "/cfg/identities/owner-id.gitconfig"`)
+		assert.NotContains(t, rendered, "ssh://")
+		assert.NotContains(t, rendered, "git@")
 
+		idxOwner := indexOf(t, rendered, `owner = "acme"`)
 		idxRoot := indexOf(t, rendered, `directory = "/work"`)
 		idxDeep := indexOf(t, rendered, `directory = "/work/team"`)
 		idxRepo := indexOf(t, rendered, `repository = "/work/team/app/.git"`)
+		assert.Less(t, idxOwner, idxRoot)
 		assert.Less(t, idxRoot, idxDeep)
 		assert.Less(t, idxDeep, idxRepo)
 
 		parsed, err := parseAuthConfigBindings(false, []byte(rendered))
 		require.NoError(t, err)
 		assert.Equal(t, []Binding{
+			{Identity: "owner-id", Host: "github.com", Kind: ScopeOwner, Path: "acme"},
 			{Identity: "root-id", Host: "github.com", Kind: ScopeDirectory, Path: "/work"},
 			{Identity: "deep-id", Host: "github.com", Kind: ScopeDirectory, Path: "/work/team"},
 			{Identity: "repo-id", Host: "github.com", Kind: ScopeRepository, Path: "/work/team/app/.git"},
 		}, parsed)
 	})
 
-	t.Run("renderCredentialConfig uses plain gh auth git-credential without --identity", func(t *testing.T) {
+	t.Run("renderCredentialConfig uses plain gh auth git-credential without useHttpPath", func(t *testing.T) {
 		unixCred := string(renderCredentialConfig(false, "github.com", "/usr/local/bin/gh"))
 		assert.Contains(t, unixCred, `[credential "https://github.com"]`)
 		assert.Contains(t, unixCred, `[credential "https://gist.github.com"]`)
 		assert.Contains(t, unixCred, "\thelper =\n")
 		assert.Contains(t, unixCred, `helper = "!'/usr/local/bin/gh' auth git-credential"`)
+		assert.NotContains(t, unixCred, "useHttpPath")
+
+		ownerCred := string(renderOwnerCredentialConfig(false, "github.com", "/usr/local/bin/gh"))
+		assert.Contains(t, ownerCred, `[credential "https://github.com"]`)
+		assert.Contains(t, ownerCred, "\tusername =\n")
+		assert.Contains(t, ownerCred, "\tuseHttpPath = true\n")
+		assert.NotContains(t, ownerCred, "gist.github.com")
 		assert.NotContains(t, unixCred, "--identity")
 
 		ghesCred := string(renderCredentialConfig(true, "ghe.internal", `C:\Program Files\GitHub CLI\gh.exe`))
@@ -1859,4 +1882,297 @@ func TestCrossHostAttributionConflictsAndNestedWarnings(t *testing.T) {
 	joinedTopAfter := strings.Join(topWarningsAfter, "\n")
 	assert.NotContains(t, joinedTopAfter, `identity "mid-id"`)
 	assert.NotContains(t, joinedTopAfter, `identity "leaf-id"`)
+}
+
+func TestOwnerValidationAndStoreLifecycle(t *testing.T) {
+	t.Run("NormalizeOwner", func(t *testing.T) {
+		for _, tc := range []struct {
+			in   string
+			want string
+		}{
+			{in: "a", want: "a"},
+			{in: "Acme-Org1", want: "acme-org1"},
+			{in: "my--emu", want: "my--emu"},
+			{in: "WilMartin_Microsoft", want: "wilmartin_microsoft"},
+			{in: strings.Repeat("a", 64), want: strings.Repeat("a", 64)},
+		} {
+			got, err := NormalizeOwner(tc.in)
+			require.NoError(t, err, tc.in)
+			assert.Equal(t, tc.want, got)
+		}
+		for _, invalid := range []string{
+			"",
+			" ",
+			" acme",
+			"acme ",
+			"-acme",
+			"acme-",
+			"_acme",
+			"acme_",
+			"acme*org",
+			"acme?org",
+			"acme/repo",
+			"acme.org",
+			"acme\norg",
+			strings.Repeat("a", 65),
+		} {
+			_, err := NormalizeOwner(invalid)
+			require.Error(t, err, "expected invalid owner %q", invalid)
+		}
+	})
+
+	t.Run("ExtractGitPathOwner", func(t *testing.T) {
+		owner, ok := ExtractGitPathOwner("/My-Org/app.git")
+		assert.True(t, ok)
+		assert.Equal(t, "my-org", owner)
+
+		owner, ok = ExtractGitPathOwner("acme/repo")
+		assert.True(t, ok)
+		assert.Equal(t, "acme", owner)
+
+		for _, bad := range []string{"", "/", "/acme", "/acme/", "bad.owner/repo"} {
+			_, ok := ExtractGitPathOwner(bad)
+			assert.False(t, ok, "expected no owner for %q", bad)
+		}
+	})
+
+	t.Run("owner binding creates isolated *-owner.gitconfig, matches Git hasconfig, and prunes cleanly", func(t *testing.T) {
+		git.IsolateConfig(t)
+		gitPath, err := exec.LookPath("git")
+		require.NoError(t, err)
+
+		tmp := t.TempDir()
+		cfgDir := filepath.Join(tmp, "gh-config")
+		globalGitCfg := filepath.Join(tmp, "global.gitconfig")
+		// Seed a pre-include global credential username to verify owner credential config clears it.
+		require.NoError(t, os.WriteFile(globalGitCfg, []byte("[credential \"https://github.com\"]\n\tusername = alice\n"), 0o600))
+		t.Setenv("GIT_CONFIG_GLOBAL", globalGitCfg)
+
+		gc := &git.Client{GitPath: gitPath, GhPath: "/usr/local/bin/gh"}
+		require.NoError(t, CheckGitVersionForOwner(t.Context(), gc))
+
+		store := NewStore(StoreOptions{
+			ConfigDir: cfgDir,
+			GhPath:    "/usr/local/bin/gh",
+			GitClient: gc,
+		})
+
+		_, err = store.CreateIdentity(t.Context(), Identity{
+			Name:     "acme-bob",
+			Host:     "github.com",
+			Account:  "bob",
+			GitName:  "Bob Acme",
+			GitEmail: "bob@acme.example",
+		})
+		require.NoError(t, err)
+		_, err = store.CreateIdentity(t.Context(), Identity{
+			Name:     "ghe-acme",
+			Host:     "enterprise.internal",
+			Account:  "corp-bob",
+			GitName:  "Corp Different Name",
+			GitEmail: "corp@enterprise.example",
+		})
+		require.NoError(t, err)
+		_, err = store.CreateIdentity(t.Context(), Identity{
+			Name:    "repo-override",
+			Host:    "github.com",
+			Account: "carol",
+		})
+		require.NoError(t, err)
+
+		// Bind same owner name on two different hosts with different Git attribution: allowed because hosts differ.
+		require.NoError(t, store.SetBinding(t.Context(), Binding{
+			Identity: "acme-bob",
+			Host:     "github.com",
+			Kind:     ScopeOwner,
+			Path:     "AcMe",
+		}))
+		require.NoError(t, store.SetBinding(t.Context(), Binding{
+			Identity: "ghe-acme",
+			Host:     "enterprise.internal",
+			Kind:     ScopeOwner,
+			Path:     "acme",
+		}))
+
+		// Only credentials/owners/<host>.gitconfig files exist; plain <host>.gitconfig is NOT created for owner-only hosts.
+		_, err = os.Stat(store.CredentialOwnerPath("github.com"))
+		require.NoError(t, err)
+		_, err = os.Stat(store.CredentialPath("github.com"))
+		require.ErrorIs(t, err, os.ErrNotExist)
+		_, err = os.Stat(store.IdentityAttributionPath("acme-bob"))
+		require.NoError(t, err)
+
+		// Verify live Git matching on mixed-case host/owner URL, explicit :443 URL, other-org, and repo-override.
+		acmeRepo := filepath.Join(tmp, "acme-app")
+		port443Repo := filepath.Join(tmp, "acme-443")
+		otherRepo := filepath.Join(tmp, "other-app")
+		overrideRepo := filepath.Join(tmp, "acme-override")
+		for _, tc := range []struct {
+			dir string
+			url string
+		}{
+			{acmeRepo, "https://GitHub.com/AcMe/app.git"},
+			{port443Repo, "https://github.com:443/acme/app.git"},
+			{otherRepo, "https://github.com/other-org/app.git"},
+			{overrideRepo, "https://github.com/acme/special.git"},
+		} {
+			require.NoError(t, os.MkdirAll(tc.dir, 0o755))
+			runGit(t, gitPath, tc.dir, "init", "-q")
+			runGit(t, gitPath, tc.dir, "remote", "add", "origin", tc.url)
+		}
+		// Add a pushurl on otherRepo pointing at acme: RepoHTTPSRemoteOwners must ignore pushurl to match Git hasconfig:remote.*.url:.
+		runGit(t, gitPath, otherRepo, "remote", "set-url", "--push", "origin", "https://github.com/acme/push-only.git")
+		otherOwners, err := RepoHTTPSRemoteOwners(t.Context(), gc, otherRepo, "github.com")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"other-org"}, otherOwners)
+
+		// Bind overrideRepo explicitly to repo-override: must beat owner binding in Git.
+		require.NoError(t, store.SetBinding(t.Context(), Binding{
+			Identity: "repo-override",
+			Host:     "github.com",
+			Kind:     ScopeRepository,
+			Path:     filepath.Join(overrideRepo, ".git"),
+		}))
+
+		// Owner-bound repos get useHttpPath = true, scoped [user] attribution,
+		// and clear any pre-existing global credential.<host>.username with empty username =.
+		for _, dir := range []string{acmeRepo, port443Repo} {
+			assert.Equal(t, "true", gitConfigGet(t, gitPath, dir, "credential.https://github.com.useHttpPath"))
+			assert.Equal(t, "Bob Acme", gitConfigGet(t, gitPath, dir, "user.name"))
+			assert.Equal(t, "", gitConfigGet(t, gitPath, dir, "credential.https://github.com.username"))
+		}
+
+		// Clearing Git attribution removes identities/attribution/acme-bob.gitconfig and reverts user.name in acmeRepo.
+		_, err = store.UpdateIdentity(t.Context(), "acme-bob", func(id *Identity) error {
+			id.GitName = ""
+			id.GitEmail = ""
+			return nil
+		})
+		require.NoError(t, err)
+		_, err = os.Stat(store.IdentityAttributionPath("acme-bob"))
+		require.ErrorIs(t, err, os.ErrNotExist)
+		nameCmd := exec.Command(gitPath, "config", "--get", "user.name")
+		nameCmd.Dir = acmeRepo
+		_, nameErr := nameCmd.CombinedOutput()
+		require.Error(t, nameErr)
+
+		assert.Equal(t, "carol", gitConfigGet(t, gitPath, overrideRepo, "credential.https://github.com.username"))
+
+		// Unbound other-org repo keeps its pre-existing global username and must not inherit useHttpPath.
+		assert.Equal(t, "alice", gitConfigGet(t, gitPath, otherRepo, "credential.https://github.com.username"))
+		cmd := exec.Command(gitPath, "config", "--get", "credential.https://github.com.useHttpPath")
+		cmd.Dir = otherRepo
+		_, getErr := cmd.CombinedOutput()
+		require.Error(t, getErr)
+
+		// Unsetting owner binding prunes credentials/owners/github.com.gitconfig while keeping github.com.gitconfig for repo-override.
+		removed, err := store.UnsetBinding(t.Context(), ScopeOwner, "ACME", "github.com")
+		require.NoError(t, err)
+		require.Len(t, removed, 1)
+		assert.Equal(t, "acme", removed[0].Path)
+		_, err = os.Stat(store.CredentialOwnerPath("github.com"))
+		require.ErrorIs(t, err, os.ErrNotExist)
+		_, err = os.Stat(store.CredentialPath("github.com"))
+		require.NoError(t, err)
+
+		// Reset removes remaining credentials/owners/enterprise.internal.gitconfig and identities/attribution/ too.
+		res, err := store.Reset(t.Context())
+		require.NoError(t, err)
+		assert.Contains(t, res.RemovedCredentials, "owners/enterprise.internal.gitconfig")
+		assert.Contains(t, res.RemovedAttributionFiles, "ghe-acme")
+		_, err = os.Stat(store.CredentialOwnerPath("enterprise.internal"))
+		require.ErrorIs(t, err, os.ErrNotExist)
+		_, err = os.Stat(store.IdentityAttributionPath("ghe-acme"))
+		require.ErrorIs(t, err, os.ErrNotExist)
+	})
+
+	t.Run("InspectReset detects orphaned attribution configs and Reset removes them", func(t *testing.T) {
+		store, _, _ := newIsolatedTestStore(t)
+		attrPath := store.IdentityAttributionPath("orphan")
+		require.NoError(t, os.MkdirAll(filepath.Dir(attrPath), 0o700))
+		require.NoError(t, os.WriteFile(attrPath, []byte("[user]\n\tname = Orphan\n"), 0o600))
+
+		inspect, err := store.InspectReset(t.Context())
+		require.NoError(t, err)
+		assert.True(t, inspect.HasAnything())
+		assert.Equal(t, []string{"orphan"}, inspect.AttributionFiles)
+
+		res, err := store.Reset(t.Context())
+		require.NoError(t, err)
+		assert.True(t, res.AnythingRemoved())
+		assert.Equal(t, []string{"orphan"}, res.RemovedAttributionFiles)
+		_, err = os.Stat(attrPath)
+		require.ErrorIs(t, err, os.ErrNotExist)
+	})
+
+	t.Run("parent directory symlink guards protect outside files during InspectReset, Reset, and DeleteIdentity", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink test requires Unix symlink privileges")
+		}
+		store, tmp, _ := newIsolatedTestStore(t)
+		outsideAttr := filepath.Join(tmp, "outside-attr")
+		outsideOwners := filepath.Join(tmp, "outside-owners")
+		require.NoError(t, os.MkdirAll(outsideAttr, 0o700))
+		require.NoError(t, os.MkdirAll(outsideOwners, 0o700))
+		victimAttr := filepath.Join(outsideAttr, "bob.gitconfig")
+		victimOwner := filepath.Join(outsideOwners, "github.com.gitconfig")
+		require.NoError(t, os.WriteFile(victimAttr, []byte("keep-attr"), 0o600))
+		require.NoError(t, os.WriteFile(victimOwner, []byte("keep-owner"), 0o600))
+
+		idDir := filepath.Join(store.ConfigDir(), identitiesSubdir)
+		credDir := filepath.Join(store.ConfigDir(), credentialsSubdir)
+		require.NoError(t, os.MkdirAll(idDir, 0o700))
+		require.NoError(t, os.MkdirAll(credDir, 0o700))
+		require.NoError(t, os.Symlink(outsideAttr, filepath.Join(idDir, attributionSubdir)))
+		require.NoError(t, os.Symlink(outsideOwners, filepath.Join(credDir, ownersSubdir)))
+
+		// Create a real identity without attribution so DeleteIdentity runs without traversing attribution symlink.
+		_, err := store.CreateIdentity(t.Context(), Identity{Name: "bob", Host: "github.com", Account: "bob"})
+		require.Error(t, err, "CreateIdentity must refuse symlinked attribution directory")
+
+		// Even if identities/bob.gitconfig already exists, DeleteIdentity and Reset must never delete outside victims.
+		require.NoError(t, os.WriteFile(store.IdentityPath("bob"), renderIdentityConfig(Identity{Name: "bob", Host: "github.com", Account: "bob"}), 0o600))
+		_, _, err = store.DeleteIdentity(t.Context(), "bob")
+		require.NoError(t, err)
+
+		inspect, err := store.InspectReset(t.Context())
+		require.NoError(t, err)
+		assert.Empty(t, inspect.AttributionFiles)
+		assert.Empty(t, inspect.CredentialFiles)
+
+		_, err = store.Reset(t.Context())
+		require.NoError(t, err)
+
+		gotAttr, err := os.ReadFile(victimAttr)
+		require.NoError(t, err)
+		assert.Equal(t, "keep-attr", string(gotAttr))
+		gotOwner, err := os.ReadFile(victimOwner)
+		require.NoError(t, err)
+		assert.Equal(t, "keep-owner", string(gotOwner))
+	})
+
+	t.Run("DeleteIdentity rolls back identity file when attribution removal fails", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("permission-based rollback test requires non-root Unix")
+		}
+		store, _, _ := newIsolatedTestStore(t)
+		_, err := store.CreateIdentity(t.Context(), Identity{
+			Name:     "bob",
+			Host:     "github.com",
+			Account:  "bob",
+			GitName:  "Bob Acme",
+			GitEmail: "bob@acme.example",
+		})
+		require.NoError(t, err)
+		attrDir := filepath.Dir(store.IdentityAttributionPath("bob"))
+		require.NoError(t, os.Chmod(attrDir, 0o500))
+		t.Cleanup(func() { _ = os.Chmod(attrDir, 0o700) })
+
+		_, _, err = store.DeleteIdentity(t.Context(), "bob")
+		require.Error(t, err)
+		// Identity file must be restored after rollback.
+		got, getErr := store.GetIdentity("bob")
+		require.NoError(t, getErr)
+		assert.Equal(t, "bob", got.Account)
+	})
 }
