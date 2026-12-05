@@ -1,11 +1,13 @@
 package authswitch
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
 
 	"github.com/MakeNowJust/heredoc"
+	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/cli/cli/v2/internal/gh"
 	"github.com/cli/cli/v2/pkg/cmd/auth/shared"
 	"github.com/cli/cli/v2/pkg/cmdutil"
@@ -14,11 +16,12 @@ import (
 )
 
 type SwitchOptions struct {
-	IO       *iostreams.IOStreams
-	Config   func() (gh.Config, error)
-	Prompter shared.Prompt
-	Hostname string
-	Username string
+	IO            *iostreams.IOStreams
+	Config        func() (gh.Config, error)
+	Prompter      shared.Prompt
+	ScopeProvider authresolve.ScopeProvider
+	Hostname      string
+	Username      string
 }
 
 func NewCmdSwitch(f *cmdutil.Factory, runF func(*SwitchOptions) error) *cobra.Command {
@@ -55,8 +58,9 @@ func NewCmdSwitch(f *cmdutil.Factory, runF func(*SwitchOptions) error) *cobra.Co
 			if runF != nil {
 				return runF(&opts)
 			}
+			opts.ScopeProvider = f.AccountResolver.ScopeProvider()
 
-			return switchRun(&opts)
+			return switchRun(c.Context(), &opts)
 		},
 	}
 
@@ -74,7 +78,7 @@ type hostUser struct {
 
 type candidates []hostUser
 
-func switchRun(opts *SwitchOptions) error {
+func switchRun(ctx context.Context, opts *SwitchOptions) error {
 	hostname := opts.Hostname
 	username := opts.Username
 
@@ -173,5 +177,23 @@ func switchRun(opts *SwitchOptions) error {
 	fmt.Fprintf(opts.IO.ErrOut, "%s Switched active account for %s to %s\n",
 		cs.SuccessIcon(), hostname, cs.Bold(username))
 
+	warnActiveBinding(ctx, opts.IO, opts.ScopeProvider, hostname)
+
 	return nil
+}
+
+func warnActiveBinding(ctx context.Context, ios *iostreams.IOStreams, sp authresolve.ScopeProvider, hostname string) {
+	match, ok, err := sp.ResolveScope(ctx, hostname)
+	if err != nil || !ok {
+		return
+	}
+	scopeLabel := "directory"
+	if match.Source == authresolve.SourceBindingRepository {
+		scopeLabel = "repository"
+	}
+	cs := ios.ColorScheme()
+	fmt.Fprintf(ios.ErrOut, "%s Note: this %s is bound to identity %s (%s account %s), which overrides the saved active account here.\n",
+		cs.WarningIcon(), scopeLabel, cs.Bold(match.Identity), match.Host, cs.Bold(match.Account))
+	fmt.Fprintf(ios.ErrOut, "  Run `%s` to stop overriding the active account in this %s.\n",
+		authresolve.FormatUnsetCommand(match.Source, match.ScopePath, match.Host), scopeLabel)
 }
