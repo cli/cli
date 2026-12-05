@@ -10,7 +10,6 @@ import (
 	"github.com/cli/cli/v2/git"
 	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/cli/cli/v2/internal/gh"
-	"github.com/cli/cli/v2/internal/ghinstance"
 	idstore "github.com/cli/cli/v2/internal/identity"
 	"github.com/cli/cli/v2/internal/text"
 	"github.com/cli/cli/v2/pkg/cmdutil"
@@ -267,36 +266,15 @@ func resolveHostForHybridAccount(
 	scopeKind idstore.ScopeKind,
 	repoDir string,
 ) (string, error) {
-	if flagHost != "" {
-		return flagHost, nil
-	}
-
-	if scopeKind == idstore.ScopeRepository {
-		hosts, err := opts.RepoRemoteHosts(ctx, opts.GitClient, repoDir)
-		if err != nil {
-			return "", err
-		}
-		mapped, err := idstore.MapRemoteHosts(authCfg, hosts)
-		if err != nil {
-			return "", err
-		}
-		if len(mapped) == 1 {
-			return mapped[0], nil
-		}
-		if len(mapped) > 1 {
-			return "", fmt.Errorf("repository has remotes on multiple hosts (%s); specify `--hostname` to choose which host to bind", strings.Join(mapped, ", "))
-		}
-	}
-
-	rawHost, _ := authCfg.DefaultHost()
-	if rawHost == "" {
-		rawHost = ghinstance.Default()
-	}
-	host, err := idstore.NormalizeHost(rawHost)
-	if err != nil {
-		return "", fmt.Errorf("invalid default hostname %q: %w", rawHost, err)
-	}
-	return host, nil
+	return idstore.ResolveTargetHost(ctx, idstore.ResolveHostOptions{
+		AuthConfig:      authCfg,
+		GitClient:       opts.GitClient,
+		FlagHost:        flagHost,
+		InRepo:          scopeKind == idstore.ScopeRepository,
+		RepoDir:         repoDir,
+		ActionVerb:      "bind",
+		RepoRemoteHosts: opts.RepoRemoteHosts,
+	})
 }
 
 func detectSSHAcrossWorktrees(

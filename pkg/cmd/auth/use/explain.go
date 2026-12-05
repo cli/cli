@@ -25,15 +25,6 @@ func (e explainExport) ExportData(fields []string) map[string]any {
 }
 
 func explainRun(ctx context.Context, opts *UseOptions) error {
-	var flagHost string
-	if opts.Hostname != "" {
-		var err error
-		flagHost, err = idstore.NormalizeHost(opts.Hostname)
-		if err != nil {
-			return cmdutil.FlagErrorWrap(err)
-		}
-	}
-
 	cfg, err := opts.Config()
 	if err != nil {
 		return err
@@ -44,7 +35,7 @@ func explainRun(ctx context.Context, opts *UseOptions) error {
 		AuthConfig:       cfg.Authentication(),
 		GitClient:        opts.GitClient,
 		Cwd:              opts.Cwd,
-		Hostname:         flagHost,
+		Hostname:         opts.Hostname,
 		EnvLookup:        opts.EnvLookup,
 		RepoRemoteHosts:  opts.RepoRemoteHosts,
 		DetectSSHRemotes: opts.DetectSSHRemotes,
@@ -91,6 +82,8 @@ func renderExplainHuman(ios *iostreams.IOStreams, report idstore.ExplainReport) 
 	}
 	if report.Effective.Account != "" {
 		fmt.Fprintf(w, "  Account:  %s (%s)\n", cs.Bold(report.Effective.Account), colorExplainStatus(cs, report.Effective.Status))
+	} else if report.Effective.Source == idstore.ExplainLevelActiveAccount && report.Effective.Status == idstore.ExplainStatusLoggedIn {
+		fmt.Fprintf(w, "  Account:  stored token (username unknown, %s)\n", colorExplainStatus(cs, report.Effective.Status))
 	} else {
 		fmt.Fprintf(w, "  Status:   %s\n", colorExplainStatus(cs, report.Effective.Status))
 	}
@@ -153,6 +146,13 @@ func renderExplainHuman(ios *iostreams.IOStreams, report idstore.ExplainReport) 
 			}
 		}
 
+		if len(report.Git.ConditionalHelpers) > 0 {
+			fmt.Fprintln(w, "  Conditional helpers:")
+			for _, h := range report.Git.ConditionalHelpers {
+				fmt.Fprintf(w, "    - %s = %s [%s] (%s)\n", h.Key, h.Value, h.Scope, h.Origin)
+			}
+		}
+
 		if len(report.Git.BlockingConflicts) == 0 {
 			fmt.Fprintln(w, "  Conflicts: none")
 		} else {
@@ -191,9 +191,9 @@ func formatExplainScope(s idstore.ExplainScope) string {
 			return fmt.Sprintf("linked worktree (%s)", s.Path)
 		}
 		return fmt.Sprintf("repository (%s)", s.Path)
-	case "bare_repository":
+	case idstore.ScopeBareRepository:
 		return fmt.Sprintf("bare repository (%s; excluded from bindings)", s.Path)
-	case "submodule":
+	case idstore.ScopeSubmodule:
 		return fmt.Sprintf("submodule (%s; excluded from bindings)", s.Path)
 	default:
 		return fmt.Sprintf("directory (%s)", s.Path)
@@ -259,7 +259,13 @@ func formatLevelSummary(cs *iostreams.ColorScheme, lvl idstore.ExplainPrecedence
 		}
 		return fmt.Sprintf("%s (%s)", cs.Bold(lvl.Identity), colorExplainStatus(cs, lvl.Status))
 	case idstore.ExplainLevelActiveAccount:
-		return fmt.Sprintf("%s (%s)", cs.Bold(lvl.Account), colorExplainStatus(cs, lvl.Status))
+		if lvl.Account != "" {
+			return fmt.Sprintf("%s (%s)", cs.Bold(lvl.Account), colorExplainStatus(cs, lvl.Status))
+		}
+		if lvl.Detail != "" {
+			return fmt.Sprintf("%s (%s)", lvl.Detail, colorExplainStatus(cs, lvl.Status))
+		}
+		return colorExplainStatus(cs, lvl.Status)
 	default:
 		return lvl.Status
 	}

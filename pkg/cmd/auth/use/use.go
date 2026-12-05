@@ -186,9 +186,6 @@ func NewCmdUse(f *cmdutil.Factory, runF func(*UseOptions) error) *cobra.Command 
 			if opts.Directory != "" && (opts.View || opts.List || opts.Explain) {
 				return cmdutil.FlagErrorf("`--directory` cannot be used with `--view`, `--list`, or `--explain`")
 			}
-			if opts.Exporter != nil && !opts.View && !opts.List && !opts.Explain {
-				return cmdutil.FlagErrorf("`--json` can only be used with `--view`, `--list`, or `--explain`")
-			}
 
 			if runF != nil {
 				return runF(opts)
@@ -205,24 +202,27 @@ func NewCmdUse(f *cmdutil.Factory, runF func(*UseOptions) error) *cobra.Command 
 	cmd.Flags().BoolVar(&opts.Explain, "explain", false, "Explain effective multi-account precedence and Git credential configuration")
 	cmd.Flags().BoolVar(&opts.OverrideGitCredentialHelper, "override-git-credential-helper", false, "Acknowledge overriding existing external Git credential helpers for the host inside bound scopes (unbound repositories are not modified)")
 	cmdutil.AddJSONFlagsWithFieldResolver(cmd, &opts.Exporter, useJSONFields, func(_ *cobra.Command, args []string) ([]string, error) {
-		hasTarget := len(args) > 0
-		if hasTarget || opts.Unset {
-			return nil, cmdutil.FlagErrorf("`--json` can only be used with `--view`, `--list`, or `--explain`")
-		}
-		switch {
-		case opts.Explain && !opts.View && !opts.List:
-			return explainJSONFields, nil
-		case (opts.View || opts.List) && !opts.Explain:
-			return bindingJSONFields, nil
-		case opts.Explain || opts.View || opts.List:
-			// Multiple conflicting mode flags; let RunE report MutuallyExclusive.
-			return useJSONFields, nil
-		default:
-			return nil, cmdutil.FlagErrorf("`--json` can only be used with `--view`, `--list`, or `--explain`")
-		}
+		return resolveUseJSONFields(len(args) > 0, opts)
 	})
 
 	return cmd
+}
+
+func resolveUseJSONFields(hasTarget bool, opts *UseOptions) ([]string, error) {
+	if hasTarget || opts.Unset {
+		return nil, cmdutil.FlagErrorf("`--json` can only be used with `--view`, `--list`, or `--explain`")
+	}
+	switch {
+	case opts.Explain && !opts.View && !opts.List:
+		return explainJSONFields, nil
+	case (opts.View || opts.List) && !opts.Explain:
+		return bindingJSONFields, nil
+	case opts.Explain || opts.View || opts.List:
+		// Multiple conflicting mode flags; let RunE report MutuallyExclusive.
+		return useJSONFields, nil
+	default:
+		return nil, cmdutil.FlagErrorf("`--json` can only be used with `--view`, `--list`, or `--explain`")
+	}
 }
 
 func useRun(opts *UseOptions) error {

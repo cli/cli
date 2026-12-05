@@ -6,11 +6,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cli/cli/v2/git"
 	"github.com/cli/cli/v2/internal/config"
+	"github.com/cli/cli/v2/internal/gh"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -242,11 +245,85 @@ func TestExplainPrecedenceAndGitProvenance(t *testing.T) {
 		assert.Equal(t, "alice", report.Git.EffectiveUsername.Value)
 		require.Len(t, report.Git.CredentialHelpers, 1)
 		assert.Equal(t, "osxkeychain", report.Git.CredentialHelpers[0].Value)
+		assert.Empty(t, report.Git.ConditionalHelpers, "host-wide empty reset must clear earlier conditional helpers too")
+
+		// Unrelated path-scoped and user-scoped helpers stay out of active CredentialHelpers
+		// and are surfaced separately in ConditionalHelpers (sanitized).
+		runGit(t, gitPath, unboundRepo, "config", "--local", "credential.https://github.com/other-repo.helper", "store")
+		runGit(t, gitPath, unboundRepo, "config", "--local", "credential.https://other:SECRET_U@github.com.helper", "cache")
+		reportCond, err := Explain(ctx, baseOpts(unboundRepo))
+		require.NoError(t, err)
+		require.Len(t, reportCond.Git.CredentialHelpers, 1)
+		assert.Equal(t, "osxkeychain", reportCond.Git.CredentialHelpers[0].Value)
+		require.Len(t, reportCond.Git.ConditionalHelpers, 2)
+		assert.Equal(t, "store", reportCond.Git.ConditionalHelpers[0].Value)
+		assert.Equal(t, "cache", reportCond.Git.ConditionalHelpers[1].Value)
+		assert.Equal(t, "credential.https://github.com.helper", reportCond.Git.ConditionalHelpers[1].Key)
+		rawCond, err := json.Marshal(reportCond)
+		require.NoError(t, err)
+		assert.NotContains(t, string(rawCond), "SECRET_U")
 
 		runGit(t, gitPath, unboundRepo, "config", "--local", "--add", "credential.https://github.com.username", "")
 		reportCleared, err := Explain(ctx, baseOpts(unboundRepo))
 		require.NoError(t, err)
 		assert.Nil(t, reportCleared.Git.EffectiveUsername)
+	})
+
+	t.Run("read-only explain does not create identities.lock and works on read-only config dir", func(t *testing.T) {
+		roStore, roTmp, _ := newIsolatedTestStore(t)
+		roRepo := filepath.Join(roTmp, "ro-repo")
+		require.NoError(t, os.MkdirAll(roRepo, 0o755))
+		runGit(t, gitPath, roRepo, "init", "-q")
+		runGit(t, gitPath, roRepo, "remote", "add", "origin", "https://github.com/octo/ro.git")
+
+		_, err := roStore.CreateIdentity(ctx, Identity{Name: "ro-id", Host: "github.com", Account: "bob"})
+		require.NoError(t, err)
+		roScope, err := ResolveRepoScope(ctx, gc, roRepo)
+		require.NoError(t, err)
+		require.NoError(t, roStore.SetBinding(ctx, Binding{Identity: "ro-id", Host: "github.com", Kind: ScopeRepository, Path: roScope.CommonDir}))
+
+		// Remove identities.lock and make config dir read-only (on Unix) to prove Explain never writes.
+		lockFile := roStore.lockPath()
+		require.NoError(t, os.Remove(lockFile))
+		cfgDir := filepath.Dir(roStore.AuthConfigPath())
+		if runtime.GOOS != "windows" {
+			require.NoError(t, os.Chmod(cfgDir, 0o500))
+			t.Cleanup(func() { _ = os.Chmod(cfgDir, 0o700) })
+		}
+
+		opts := baseOpts(roRepo)
+		opts.Store = roStore
+		report, err := Explain(ctx, opts)
+		require.NoError(t, err)
+		assert.Equal(t, ExplainLevelRepositoryBinding, report.Effective.Source)
+		assert.Equal(t, "bob", report.Effective.Account)
+		_, statLockErr := os.Stat(lockFile)
+		assert.True(t, os.IsNotExist(statLockErr), "Explain must not create identities.lock")
+	})
+
+	t.Run("legacy token-only active credential without saved username resolves active_account tier", func(t *testing.T) {
+		legacyCfg, _ := config.NewIsolatedTestConfig(t, "")
+		legacyCfg.Set("github.com", "oauth_token", "LEGACY_TOK_NO_USER_SECRET")
+		require.NoError(t, legacyCfg.Write())
+		emptyStore, legacyTmp, _ := newIsolatedTestStore(t)
+		plainDir := filepath.Join(legacyTmp, "plain")
+		require.NoError(t, os.MkdirAll(plainDir, 0o755))
+
+		opts := baseOpts(plainDir)
+		opts.Store = emptyStore
+		opts.AuthConfig = legacyCfg.Authentication()
+		report, err := Explain(ctx, opts)
+		require.NoError(t, err)
+		assert.Equal(t, ExplainLevelActiveAccount, report.Effective.Source)
+		assert.Empty(t, report.Effective.Account)
+		assert.Equal(t, ExplainStatusLoggedIn, report.Effective.Status)
+		assert.True(t, report.Precedence[4].Active)
+		assert.Equal(t, "stored token (username unknown)", report.Precedence[4].Detail)
+		assert.Empty(t, report.Warnings)
+
+		raw, err := json.Marshal(report)
+		require.NoError(t, err)
+		assert.NotContains(t, string(raw), "LEGACY_TOK_NO_USER_SECRET")
 	})
 
 	t.Run("logged-out bound account warns with unset advice and does not fall back", func(t *testing.T) {
@@ -395,6 +472,28 @@ func TestExplainPrecedenceAndGitProvenance(t *testing.T) {
 		assert.Equal(t, ExplainLevelRepositoryBinding, gistBoundReport.Effective.Source)
 		assert.Equal(t, ExplainStatusLoggedOut, gistBoundReport.Effective.Status)
 
+		// Exact logged-out gist.<tenant>.ghe.com binding is preserved while an unbound clone maps to <tenant>.ghe.com.
+		gheGistRepo := filepath.Join(tmp, "ghe-gist-repo")
+		require.NoError(t, os.MkdirAll(gheGistRepo, 0o755))
+		runGit(t, gitPath, gheGistRepo, "init", "-q")
+		runGit(t, gitPath, gheGistRepo, "remote", "add", "origin", "https://gist.acme.ghe.com/67890.git")
+		unboundGHEReport, err := Explain(ctx, baseOpts(gheGistRepo))
+		require.NoError(t, err)
+		assert.Equal(t, "acme.ghe.com", unboundGHEReport.Host)
+
+		_, err = gistStore.CreateIdentity(ctx, Identity{Name: "ghe-gist-id", Host: "gist.acme.ghe.com", Account: "ghost"})
+		require.NoError(t, err)
+		gheGistScope, err := ResolveRepoScope(ctx, gc, gheGistRepo)
+		require.NoError(t, err)
+		require.NoError(t, gistStore.SetBinding(ctx, Binding{Identity: "ghe-gist-id", Host: "gist.acme.ghe.com", Kind: ScopeRepository, Path: gheGistScope.CommonDir}))
+		gheGistBoundOpts := baseOpts(gheGistRepo)
+		gheGistBoundOpts.Store = gistStore
+		gheGistBoundReport, err := Explain(ctx, gheGistBoundOpts)
+		require.NoError(t, err)
+		assert.Equal(t, "gist.acme.ghe.com", gheGistBoundReport.Host)
+		assert.Equal(t, ExplainLevelRepositoryBinding, gheGistBoundReport.Effective.Source)
+		assert.Equal(t, ExplainStatusLoggedOut, gheGistBoundReport.Effective.Status)
+
 		portRepo := filepath.Join(tmp, "port-repo")
 		require.NoError(t, os.MkdirAll(portRepo, 0o755))
 		runGit(t, gitPath, portRepo, "init", "-q")
@@ -411,12 +510,25 @@ func TestExplainPrecedenceAndGitProvenance(t *testing.T) {
 		require.ErrorContains(t, err, "--hostname")
 	})
 
-	t.Run("GH_ENTERPRISE_TOKEN wins on enterprise host without exposing value and api_host is noted", func(t *testing.T) {
-		t.Setenv("GH_ENTERPRISE_TOKEN", "ghe_TOP_SECRET_TOKEN")
+	t.Run("api_host is noted without gateway token and GH_ENTERPRISE_TOKEN wins directly without exposing value", func(t *testing.T) {
 		entDir := filepath.Join(tmp, "ent-dir")
 		require.NoError(t, os.MkdirAll(entDir, 0o755))
 		cfg.Set("github.com", "api_host", "gateway.corp")
 
+		optsNoEnv := baseOpts(entDir)
+		optsNoEnv.Hostname = "gateway.corp"
+		reportNoEnv, err := Explain(ctx, optsNoEnv)
+		require.NoError(t, err)
+		assert.Equal(t, "gateway.corp", reportNoEnv.Host)
+		foundAPIHostNote := false
+		for _, w := range reportNoEnv.Warnings {
+			if strings.Contains(w, "api_host for github.com") {
+				foundAPIHostNote = true
+			}
+		}
+		assert.True(t, foundAPIHostNote, "expected api_host note when gateway has no token, got %v", reportNoEnv.Warnings)
+
+		t.Setenv("GH_ENTERPRISE_TOKEN", "ghe_TOP_SECRET_TOKEN")
 		opts := baseOpts(entDir)
 		opts.Hostname = "gateway.corp"
 		report, err := Explain(ctx, opts)
@@ -424,13 +536,9 @@ func TestExplainPrecedenceAndGitProvenance(t *testing.T) {
 		assert.Equal(t, "gateway.corp", report.Host)
 		assert.Equal(t, ExplainLevelEnvToken, report.Effective.Source)
 		assert.Equal(t, "GH_ENTERPRISE_TOKEN", report.Effective.EnvVar)
-		foundAPIHostNote := false
 		for _, w := range report.Warnings {
-			if strings.Contains(w, "api_host for github.com") {
-				foundAPIHostNote = true
-			}
+			assert.NotContains(t, w, "api_host for github.com", "gateway env token wins directly")
 		}
-		assert.True(t, foundAPIHostNote, "expected api_host note, got %v", report.Warnings)
 
 		raw, err := json.Marshal(report)
 		require.NoError(t, err)
@@ -490,4 +598,134 @@ func TestSanitizeRemoteURLAndCredentialKey(t *testing.T) {
 
 	assert.Equal(t, "credential.https://github.com.helper", SanitizeCredentialKey("credential.https://github.com#secret.helper"))
 	assert.Equal(t, "credential.https://github.com.helper", SanitizeCredentialKey("credential.https://user:pass@github.com?q=1#frag.helper"))
+}
+
+func TestCheckCredentialExpiryWarning(t *testing.T) {
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	past := now.Add(-time.Hour)
+	future := now.Add(time.Hour)
+
+	t.Run("access valid and refresh expired emits future renewal notice", func(t *testing.T) {
+		msg := checkCredentialExpiryWarning("github.com", "bob", gh.Credential{
+			Token:                 "tok",
+			RefreshToken:          "rtok",
+			ExpiresAt:             &future,
+			RefreshTokenExpiresAt: &past,
+		}, now)
+		assert.Contains(t, msg, "refresh token for github.com account bob has expired")
+		assert.Contains(t, msg, "current access token is still valid")
+		assert.NotContains(t, msg, "the token for github.com account bob has expired")
+	})
+
+	t.Run("access expired and refresh expired emits expired token error", func(t *testing.T) {
+		msg := checkCredentialExpiryWarning("github.com", "bob", gh.Credential{
+			Token:                 "tok",
+			RefreshToken:          "rtok",
+			ExpiresAt:             &past,
+			RefreshTokenExpiresAt: &past,
+		}, now)
+		assert.Contains(t, msg, "the token for github.com account bob has expired")
+		assert.Contains(t, msg, "gh auth login --hostname github.com")
+	})
+
+	t.Run("access expired and non-refreshable emits expired token error", func(t *testing.T) {
+		msg := checkCredentialExpiryWarning("github.com", "bob", gh.Credential{
+			Token:     "tok",
+			ExpiresAt: &past,
+		}, now)
+		assert.Contains(t, msg, "the token for github.com account bob has expired")
+	})
+
+	t.Run("access expired and refresh valid emits no warning", func(t *testing.T) {
+		msg := checkCredentialExpiryWarning("github.com", "bob", gh.Credential{
+			Token:                 "tok",
+			RefreshToken:          "rtok",
+			ExpiresAt:             &past,
+			RefreshTokenExpiresAt: &future,
+		}, now)
+		assert.Empty(t, msg)
+	})
+
+	t.Run("access valid and refresh valid emits no warning", func(t *testing.T) {
+		msg := checkCredentialExpiryWarning("github.com", "bob", gh.Credential{
+			Token:                 "tok",
+			RefreshToken:          "rtok",
+			ExpiresAt:             &future,
+			RefreshTokenExpiresAt: &future,
+		}, now)
+		assert.Empty(t, msg)
+	})
+}
+
+func TestExplainBlockingConflictsPluralizationAndActiveUserExpiry(t *testing.T) {
+	t.Run("multiple blocking conflicts pluralize cleanly", func(t *testing.T) {
+		gitPath, err := exec.LookPath("git")
+		require.NoError(t, err)
+		git.IsolateConfig(t)
+		ctx := t.Context()
+		tmp := t.TempDir()
+		cfgDir := filepath.Join(tmp, "gh-config")
+		globalGitCfg := filepath.Join(tmp, "global.gitconfig")
+		gc := &git.Client{GitPath: gitPath, GhPath: "/usr/local/bin/gh"}
+		store := NewStore(StoreOptions{
+			ConfigDir:       cfgDir,
+			GhPath:          "/usr/local/bin/gh",
+			GitClient:       gc,
+			GlobalGitConfig: globalGitCfg,
+		})
+		cfg, _ := config.NewIsolatedTestConfig(t, "")
+		_, err = cfg.Authentication().Login("github.com", "bob", "BOB_TOK", "https", false)
+		require.NoError(t, err)
+
+		repoDir := filepath.Join(tmp, "repo")
+		require.NoError(t, os.MkdirAll(repoDir, 0o755))
+		runGit(t, gitPath, repoDir, "init", "-q")
+		runGit(t, gitPath, repoDir, "remote", "add", "origin", "https://github.com/octo/app.git")
+		_, err = store.CreateIdentity(ctx, Identity{Name: "work", Host: "github.com", Account: "bob"})
+		require.NoError(t, err)
+		rs, err := ResolveRepoScope(ctx, gc, repoDir)
+		require.NoError(t, err)
+		require.NoError(t, store.SetBinding(ctx, Binding{Identity: "work", Host: "github.com", Kind: ScopeRepository, Path: rs.CommonDir}))
+
+		runGit(t, gitPath, repoDir, "config", "--local", "credential.https://github.com.helper", "store")
+		runGit(t, gitPath, repoDir, "config", "--local", "credential.https://github.com.username", "wrong-user")
+
+		report, err := Explain(ctx, ExplainOptions{
+			Store:      store,
+			AuthConfig: cfg.Authentication(),
+			GitClient:  gc,
+			Cwd:        func() (string, error) { return repoDir, nil },
+			EnvLookup:  func(string) (string, bool) { return "", false },
+			RepoRemoteHosts: func(ctx context.Context, gc *git.Client, dir string) ([]string, error) {
+				return RepoRemoteHosts(ctx, gc, dir, mapSSHTranslator{})
+			},
+			DetectSSHRemotes: func(ctx context.Context, gc *git.Client, dir, host string) ([]SSHRemote, error) {
+				return DetectSSHRemotes(ctx, gc, dir, host, mapSSHTranslator{})
+			},
+		})
+		require.NoError(t, err)
+		assert.Len(t, report.Git.BlockingConflicts, 2)
+		assert.Contains(t, strings.Join(report.Warnings, "\n"), "2 blocking conflicts found")
+	})
+
+	t.Run("expired refreshable active user on gist.github.com is not masked by github.com plaintext token", func(t *testing.T) {
+		cfg, _ := config.NewIsolatedTestConfig(t, "")
+		_, err := cfg.Authentication().Login("github.com", "alice", "PLAIN_GH_TOK", "https", false)
+		require.NoError(t, err)
+		past := time.Now().Add(-time.Hour)
+		_, err = cfg.Authentication().LoginRefreshable("gist.github.com", "gist-user", gh.Credential{
+			Token:                 "EXPIRED_GIST_TOK",
+			RefreshToken:          "EXPIRED_GIST_RT",
+			ExpiresAt:             &past,
+			RefreshTokenExpiresAt: &past,
+		}, "https", false)
+		require.NoError(t, err)
+
+		msg := verifyEffectiveCredentialReadOnly(cfg.Authentication(), "gist.github.com", ExplainEffective{
+			Source:  ExplainLevelActiveAccount,
+			Account: "gist-user",
+			Status:  ExplainStatusLoggedIn,
+		})
+		assert.Contains(t, msg, "the token for gist.github.com account gist-user has expired")
+	})
 }

@@ -12,11 +12,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/git"
 	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/cli/cli/v2/internal/gh"
 	"github.com/cli/cli/v2/internal/ghinstance"
-	ghauth "github.com/cli/go-gh/v2/pkg/auth"
+	"github.com/cli/cli/v2/internal/text"
 )
 
 const (
@@ -34,9 +35,14 @@ const (
 	// ExplainStatusEnvToken reports that an environment variable token is active.
 	ExplainStatusEnvToken = "env token"
 	// ExplainStatusLoggedIn reports that the account is logged in for the target host.
-	ExplainStatusLoggedIn = "logged in"
+	ExplainStatusLoggedIn = StatusLoggedIn
 	// ExplainStatusLoggedOut reports that the referenced account is not logged in.
-	ExplainStatusLoggedOut = "logged out"
+	ExplainStatusLoggedOut = StatusLoggedOut
+
+	// ScopeBareRepository identifies a bare Git repository in ExplainScope.Kind.
+	ScopeBareRepository = "bare_repository"
+	// ScopeSubmodule identifies a Git submodule in ExplainScope.Kind.
+	ScopeSubmodule = "submodule"
 	// ExplainStatusMissingIdentity reports that the bound identity file is missing or invalid.
 	ExplainStatusMissingIdentity = "missing identity"
 	// ExplainStatusError reports that authentication could not be resolved safely and fails closed.
@@ -68,6 +74,9 @@ type ExplainScope struct {
 
 // ExplainEffective summarizes the winning authentication source for Host.
 type ExplainEffective struct {
+	// Source identifies the winning precedence tier using the Explain display/JSON
+	// vocabulary (ExplainLevel*, plus ExplainStatusError or ExplainStatusNone)
+	// rather than authresolve.Source enum values.
 	Source     string `json:"source"`
 	Account    string `json:"account,omitempty"`
 	Identity   string `json:"identity,omitempty"`
@@ -139,6 +148,7 @@ type ExplainGitProvenance struct {
 	AuthConfigPath         string               `json:"authConfigPath,omitempty"`
 	EffectiveUsername      *ExplainGitEntry     `json:"effectiveUsername,omitempty"`
 	CredentialHelpers      []ExplainGitEntry    `json:"credentialHelpers,omitempty"`
+	ConditionalHelpers     []ExplainGitEntry    `json:"conditionalHelpers,omitempty"`
 	BlockingConflicts      []ExplainGitConflict `json:"blockingConflicts,omitempty"`
 	SSHRemotes             []ExplainSSHRemote   `json:"sshRemotes,omitempty"`
 }
@@ -161,27 +171,7 @@ type ExplainReport struct {
 // endpoints, and never includes secret token values or raw shell helper bodies
 // in the returned report.
 func Explain(ctx context.Context, opts ExplainOptions) (ExplainReport, error) {
-	if opts.AuthConfig == nil {
-		return ExplainReport{}, errors.New("authentication config is required")
-	}
-	cwdFn := opts.Cwd
-	if cwdFn == nil {
-		cwdFn = os.Getwd
-	}
-	envLookup := opts.EnvLookup
-	if envLookup == nil {
-		envLookup = os.LookupEnv
-	}
-	gitClient := opts.GitClient
-	if gitClient == nil {
-		gitClient = &git.Client{}
-	}
-	store := opts.Store
-	if store == nil {
-		store = NewStore(StoreOptions{GitClient: gitClient})
-	}
-
-	rawCwd, err := cwdFn()
+	rawCwd, err := opts.Cwd()
 	if err != nil {
 		return ExplainReport{}, err
 	}
@@ -190,14 +180,15 @@ func Explain(ctx context.Context, opts ExplainOptions) (ExplainReport, error) {
 		return ExplainReport{}, err
 	}
 
-	probe, probeErr := probeGitRepo(ctx, gitClient, cwdCanon)
+	probe, probeErr := probeGitRepo(ctx, opts.GitClient, cwdCanon)
 	scope := buildExplainScope(cwdCanon, probe, probeErr == nil)
 
-	// Load bindings without aborting early so higher-precedence env_token and
-	// GH_ACCOUNT overrides still resolve even if auth.gitconfig is unreadable.
-	snap, snapErr := store.LoadSnapshot(ctx)
+	// Load bindings lock-free without creating identities.lock and without
+	// aborting early so higher-precedence env_token and GH_ACCOUNT overrides
+	// still resolve even if auth.gitconfig is unreadable or on read-only dirs.
+	snap, snapErr := opts.Store.LoadSnapshotReadOnly()
 
-	host, err := resolveExplainHost(ctx, opts, gitClient, cwdCanon, scope, snap, probe, probeErr == nil)
+	host, err := resolveExplainHost(ctx, opts, cwdCanon, scope, snap, probe, probeErr == nil)
 	if err != nil {
 		return ExplainReport{}, err
 	}
@@ -215,19 +206,21 @@ func Explain(ctx context.Context, opts ExplainOptions) (ExplainReport, error) {
 		}
 	}
 
-	if mappedHost, isAPIHost := opts.AuthConfig.HostForAPIHost(host); isAPIHost && !strings.EqualFold(mappedHost, host) {
-		addWarning(fmt.Sprintf("%s is configured as api_host for %s; API calls may authenticate as %s while Git HTTPS credentials target %s directly",
-			host, mappedHost, mappedHost, host))
+	if mappedHost := api.CredentialHost(host, opts.AuthConfig.HostForAPIHost, func(h string) bool {
+		return opts.AuthConfig.ActiveToken(h).Token != ""
+	}); !strings.EqualFold(mappedHost, host) {
+		addWarning(fmt.Sprintf("%[1]s is configured as api_host for %[2]s; API calls may authenticate as %[2]s while Git HTTPS credentials target %[1]s directly",
+			host, mappedHost))
 	}
 
-	authDisplayPath := store.AuthConfigPath()
+	authDisplayPath := opts.Store.AuthConfigPath()
 	if canonAuth, canonErr := CanonicalizeFSPath(authDisplayPath); canonErr == nil {
 		authDisplayPath = canonAuth
 	}
 
 	// Build all 5 precedence tiers in order.
 	envLevel := evalEnvTokenLevel(opts.AuthConfig, host)
-	overrideLevel, ghAccountRaw := evalInvocationOverrideLevel(opts.AuthConfig, envLookup, host)
+	overrideLevel, ghAccountRaw := evalInvocationOverrideLevel(opts.AuthConfig, opts.EnvLookup, host)
 
 	var (
 		repoLevel         ExplainPrecedenceLevel
@@ -263,8 +256,8 @@ func Explain(ctx context.Context, opts ExplainOptions) (ExplainReport, error) {
 		addWarning(fmt.Sprintf("could not inspect Git repository scope for %s while bindings exist; `gh` fails closed instead of falling back to the active account", host))
 		scopeUnavailable = true
 	} else {
-		repoLevel, repoBindingBroken = evalRepositoryBindingLevel(store, opts.AuthConfig, snap, host, probe, probeErr == nil)
-		dirLevel, dirBindingBroken = evalDirectoryBindingLevel(store, opts.AuthConfig, snap, host, cwdCanon, probe, probeErr == nil)
+		repoLevel, repoBindingBroken = evalRepositoryBindingLevel(opts.Store, opts.AuthConfig, snap, host, probe, probeErr == nil)
+		dirLevel, dirBindingBroken = evalDirectoryBindingLevel(opts.Store, opts.AuthConfig, snap, host, cwdCanon, probe, probeErr == nil)
 	}
 	activeLevel := evalActiveAccountLevel(opts.AuthConfig, host)
 
@@ -280,7 +273,7 @@ func Explain(ctx context.Context, opts ExplainOptions) (ExplainReport, error) {
 		}
 		if overrideLevel.Present {
 			overrideLevel.Detail = fmt.Sprintf("overridden by %s", envLevel.EnvVar)
-			addWarning(fmt.Sprintf("ignoring GH_ACCOUNT %q for %s because %s is set", ghAccountRaw, host, envLevel.EnvVar))
+			addWarning(fmt.Sprintf("ignoring %s %q for %s because %s is set", overrideLevel.EnvVar, ghAccountRaw, host, envLevel.EnvVar))
 		}
 	case overrideLevel.Present:
 		overrideLevel.Active = true
@@ -291,7 +284,7 @@ func Explain(ctx context.Context, opts ExplainOptions) (ExplainReport, error) {
 			Status:  overrideLevel.Status,
 		}
 		if overrideLevel.Status == ExplainStatusLoggedOut {
-			addWarning(fmt.Sprintf("GH_ACCOUNT %q is not logged in on %s; run `gh auth login --hostname %s`", ghAccountRaw, host, host))
+			addWarning(fmt.Sprintf("%s %q is not logged in on %[3]s; run `gh auth login --hostname %[3]s`", overrideLevel.EnvVar, ghAccountRaw, host))
 		}
 	case scopeUnavailable:
 		effective = ExplainEffective{
@@ -338,8 +331,8 @@ func Explain(ctx context.Context, opts ExplainOptions) (ExplainReport, error) {
 			addWarning(fmt.Sprintf("%s is set for %s and overrides repository binding to identity %q (%s)",
 				envLevel.EnvVar, host, repoLevel.Identity, formatIdentityAccountSummary(repoLevel.Account, repoLevel.Status)))
 		} else if overrideLevel.Active {
-			addWarning(fmt.Sprintf("GH_ACCOUNT %q overrides repository binding to identity %q (%s) for %s",
-				overrideLevel.Account, repoLevel.Identity, formatIdentityAccountSummary(repoLevel.Account, repoLevel.Status), host))
+			addWarning(fmt.Sprintf("%s %q overrides repository binding to identity %q (%s) for %s",
+				overrideLevel.EnvVar, overrideLevel.Account, repoLevel.Identity, formatIdentityAccountSummary(repoLevel.Account, repoLevel.Status), host))
 		}
 		if repoBindingBroken != "" {
 			addWarning(repoBindingBroken)
@@ -349,16 +342,15 @@ func Explain(ctx context.Context, opts ExplainOptions) (ExplainReport, error) {
 			addWarning(fmt.Sprintf("%s is set for %s and overrides directory binding to identity %q (%s)",
 				envLevel.EnvVar, host, dirLevel.Identity, formatIdentityAccountSummary(dirLevel.Account, dirLevel.Status)))
 		} else if overrideLevel.Active {
-			addWarning(fmt.Sprintf("GH_ACCOUNT %q overrides directory binding to identity %q (%s) for %s",
-				overrideLevel.Account, dirLevel.Identity, formatIdentityAccountSummary(dirLevel.Account, dirLevel.Status), host))
+			addWarning(fmt.Sprintf("%s %q overrides directory binding to identity %q (%s) for %s",
+				overrideLevel.EnvVar, overrideLevel.Account, dirLevel.Identity, formatIdentityAccountSummary(dirLevel.Account, dirLevel.Status), host))
 		}
 		if dirBindingBroken != "" {
 			addWarning(dirBindingBroken)
 		}
 	}
 
-	// Verify stored credentials directly and read-only for the winning account
-	// without re-running ScopeProvider or contacting OAuth refresh endpoints.
+	// Verify stored credentials directly and read-only for the winning account.
 	if errMsg := verifyEffectiveCredentialReadOnly(opts.AuthConfig, host, effective); errMsg != "" {
 		addWarning(errMsg)
 	}
@@ -392,7 +384,16 @@ func Explain(ctx context.Context, opts ExplainOptions) (ExplainReport, error) {
 	}
 
 	bindingGoverns := effective.Source == ExplainLevelRepositoryBinding || effective.Source == ExplainLevelDirectoryBinding
-	gitProv, gitWarnings := inspectLiveGitProvenance(ctx, opts, store, gitClient, cwdCanon, host, scope, hasBinding, bindingGoverns, boundIdentity, boundAccount, boundStatus)
+	gitProv, gitWarnings := inspectLiveGitProvenance(ctx, opts, liveGitProvenanceInput{
+		cwdCanon:       cwdCanon,
+		host:           host,
+		scope:          scope,
+		hasBinding:     hasBinding,
+		bindingGoverns: bindingGoverns,
+		boundIdentity:  boundIdentity,
+		boundAccount:   boundAccount,
+		boundStatus:    boundStatus,
+	})
 	report.Git = gitProv
 	for _, w := range gitWarnings {
 		addWarning(w)
@@ -401,15 +402,60 @@ func Explain(ctx context.Context, opts ExplainOptions) (ExplainReport, error) {
 	return report, nil
 }
 
-// MapRemoteHosts normalizes repository remote hosts and maps gist.github.com
-// clones back to github.com when gist.github.com is not independently
-// configured in authCfg. Non-default ports (such as :8443) are rejected rather
-// than collapsed.
-func MapRemoteHosts(authCfg gh.AuthConfig, hosts []string) ([]string, error) {
-	return mapRemoteHostsWithPreserve(authCfg, hosts, false)
+// ResolveHostOptions configures ResolveTargetHost.
+type ResolveHostOptions struct {
+	AuthConfig       gh.AuthConfig
+	GitClient        *git.Client
+	FlagHost         string
+	InRepo           bool
+	RepoDir          string
+	PreserveGistHost func(host string) bool
+	IgnoreRemoteErr  bool
+	ActionVerb       string
+	RepoRemoteHosts  func(context.Context, *git.Client, string) ([]string, error)
 }
 
-func mapRemoteHostsWithPreserve(authCfg gh.AuthConfig, hosts []string, preserveGistGitHub bool) ([]string, error) {
+// ResolveTargetHost determines the canonical GitHub hostname from an explicit
+// flag, single-host repository remotes, or the configured default host.
+func ResolveTargetHost(ctx context.Context, opts ResolveHostOptions) (string, error) {
+	if strings.TrimSpace(opts.FlagHost) != "" {
+		return NormalizeHost(opts.FlagHost)
+	}
+	if opts.InRepo {
+		hosts, err := opts.RepoRemoteHosts(ctx, opts.GitClient, opts.RepoDir)
+		if err != nil {
+			if !opts.IgnoreRemoteErr {
+				return "", err
+			}
+		} else {
+			mapped, mapErr := mapRemoteHostsWithPreserve(opts.AuthConfig, hosts, opts.PreserveGistHost)
+			if mapErr != nil {
+				return "", mapErr
+			}
+			if len(mapped) == 1 {
+				return mapped[0], nil
+			}
+			if len(mapped) > 1 {
+				action := opts.ActionVerb
+				if action == "" {
+					action = "target"
+				}
+				return "", fmt.Errorf("repository has remotes on multiple hosts (%s); specify `--hostname` to choose which host to %s", strings.Join(mapped, ", "), action)
+			}
+		}
+	}
+	rawHost, _ := opts.AuthConfig.DefaultHost()
+	if rawHost == "" {
+		rawHost = ghinstance.Default()
+	}
+	host, err := NormalizeHost(rawHost)
+	if err != nil {
+		return "", fmt.Errorf("invalid default hostname %q: %w", rawHost, err)
+	}
+	return host, nil
+}
+
+func mapRemoteHostsWithPreserve(authCfg gh.AuthConfig, hosts []string, preserveGistHost func(string) bool) ([]string, error) {
 	seen := map[string]struct{}{}
 	var out []string
 	for _, raw := range hosts {
@@ -417,8 +463,12 @@ func mapRemoteHostsWithPreserve(authCfg gh.AuthConfig, hosts []string, preserveG
 		if err != nil {
 			return nil, fmt.Errorf("invalid remote hostname %q: %w", raw, err)
 		}
-		if norm == "gist.github.com" && !preserveGistGitHub && !hasDirectHostAccounts(authCfg, norm) {
-			norm = "github.com"
+		if parent, ok := authresolve.GistParentHost(norm); ok && !authCfg.HasStoredHostConfig(norm) {
+			if gistHost, hasGist := GistCredentialHost(parent); hasGist && gistHost == norm {
+				if preserveGistHost == nil || !preserveGistHost(norm) {
+					norm = parent
+				}
+			}
 		}
 		if _, exists := seen[norm]; exists {
 			continue
@@ -473,14 +523,14 @@ func buildExplainScope(cwdCanon string, probe rawRepoRevParse, probed bool) Expl
 	}
 	if probe.isBare {
 		return ExplainScope{
-			Kind:   "bare_repository",
+			Kind:   ScopeBareRepository,
 			Path:   probe.commonDir,
 			InRepo: true,
 		}
 	}
 	if probe.isModuleSubmodule {
 		return ExplainScope{
-			Kind:   "submodule",
+			Kind:   ScopeSubmodule,
 			Path:   probe.gitDir,
 			InRepo: true,
 		}
@@ -494,35 +544,20 @@ func buildExplainScope(cwdCanon string, probe rawRepoRevParse, probed bool) Expl
 	}
 }
 
-func resolveExplainHost(ctx context.Context, opts ExplainOptions, gitClient *git.Client, cwdCanon string, scope ExplainScope, snap StoreSnapshot, probe rawRepoRevParse, probed bool) (string, error) {
-	if strings.TrimSpace(opts.Hostname) != "" {
-		return NormalizeHost(opts.Hostname)
-	}
-	if scope.InRepo {
-		hosts, err := opts.RepoRemoteHosts(ctx, gitClient, cwdCanon)
-		if err == nil {
-			preserveGist := hasMatchingHostBinding(snap, "gist.github.com", cwdCanon, probe, probed)
-			mapped, mapErr := mapRemoteHostsWithPreserve(opts.AuthConfig, hosts, preserveGist)
-			if mapErr != nil {
-				return "", mapErr
-			}
-			if len(mapped) == 1 {
-				return mapped[0], nil
-			}
-			if len(mapped) > 1 {
-				return "", fmt.Errorf("repository has remotes on multiple hosts (%s); specify `--hostname` to choose which host to explain", strings.Join(mapped, ", "))
-			}
-		}
-	}
-	rawHost, _ := opts.AuthConfig.DefaultHost()
-	if rawHost == "" {
-		rawHost = ghinstance.Default()
-	}
-	host, err := NormalizeHost(rawHost)
-	if err != nil {
-		return "", fmt.Errorf("invalid default hostname %q: %w", rawHost, err)
-	}
-	return host, nil
+func resolveExplainHost(ctx context.Context, opts ExplainOptions, cwdCanon string, scope ExplainScope, snap StoreSnapshot, probe rawRepoRevParse, probed bool) (string, error) {
+	return ResolveTargetHost(ctx, ResolveHostOptions{
+		AuthConfig: opts.AuthConfig,
+		GitClient:  opts.GitClient,
+		FlagHost:   opts.Hostname,
+		InRepo:     scope.InRepo,
+		RepoDir:    cwdCanon,
+		PreserveGistHost: func(h string) bool {
+			return hasMatchingHostBinding(snap, h, cwdCanon, probe, probed)
+		},
+		IgnoreRemoteErr: true,
+		ActionVerb:      "explain",
+		RepoRemoteHosts: opts.RepoRemoteHosts,
+	})
 }
 
 func evalEnvTokenLevel(authCfg gh.AuthConfig, host string) ExplainPrecedenceLevel {
@@ -537,13 +572,13 @@ func evalEnvTokenLevel(authCfg gh.AuthConfig, host string) ExplainPrecedenceLeve
 
 func evalInvocationOverrideLevel(authCfg gh.AuthConfig, envLookup func(string) (string, bool), host string) (ExplainPrecedenceLevel, string) {
 	level := ExplainPrecedenceLevel{Level: ExplainLevelInvocationOverride}
-	raw, ok := envLookup("GH_ACCOUNT")
+	raw, ok := envLookup(authresolve.AccountEnvVar)
 	trimmed := strings.TrimSpace(raw)
 	if !ok || trimmed == "" {
 		return level, ""
 	}
 	level.Present = true
-	level.EnvVar = "GH_ACCOUNT"
+	level.EnvVar = authresolve.AccountEnvVar
 	if canonical, loggedIn := matchLoggedInUserOnHost(authCfg, host, trimmed); loggedIn {
 		level.Account = canonical
 		level.Status = ExplainStatusLoggedIn
@@ -661,20 +696,46 @@ func evalDirectoryBindingLevel(
 
 func evalActiveAccountLevel(authCfg gh.AuthConfig, host string) ExplainPrecedenceLevel {
 	level := ExplainPrecedenceLevel{Level: ExplainLevelActiveAccount}
-	activeUser := activeUserOnHost(authCfg, host)
+	activeUser := authresolve.ActiveUserForHost(authCfg, host)
 	if activeUser != "" {
 		level.Present = true
 		level.Account = activeUser
 		level.Status = ExplainStatusLoggedIn
+		return level
+	}
+	// Legacy host-level oauth_token or unkeyed keyring tokens can authenticate
+	// without a saved username.
+	if _, ok := readStoredActiveTokenReadOnly(authCfg, host); ok {
+		level.Present = true
+		level.Status = ExplainStatusLoggedIn
+		level.Detail = "stored token (username unknown)"
 	}
 	return level
 }
 
+// readStoredActiveTokenReadOnly reads a stored (non-environment) active
+// credential for host without triggering OAuth token refresh.
+func readStoredActiveTokenReadOnly(authCfg gh.AuthConfig, host string) (gh.Credential, bool) {
+	// If an env token is set for host, ActiveToken would return the env token
+	// instead of stored credentials; check keyring storage directly so env
+	// vars never masquerade as a stored active token.
+	if _, hasEnv := authCfg.EnvToken(host); hasEnv {
+		if tok, err := authCfg.TokenFromKeyring(host); err == nil && tok != "" {
+			return gh.Credential{Token: tok, Source: gh.TokenSourceKeyring}, true
+		}
+		return gh.Credential{}, false
+	}
+
+	cred := authCfg.ActiveToken(host)
+	if cred.Token == "" {
+		return gh.Credential{}, false
+	}
+	return cred, true
+}
+
 func resolveBindingAccountState(store *Store, authCfg gh.AuthConfig, snap StoreSnapshot, b Binding) (status, account, warning string) {
-	scopeLabel := "directory"
 	src := authresolve.SourceBindingDirectory
 	if b.Kind == ScopeRepository {
-		scopeLabel = "repository"
 		src = authresolve.SourceBindingRepository
 	}
 	unsetCmd := authresolve.FormatUnsetCommand(src, b.Path, b.Host)
@@ -682,80 +743,82 @@ func resolveBindingAccountState(store *Store, authCfg gh.AuthConfig, snap StoreS
 	if _, failed := snap.IdentityErrs[b.Identity]; failed {
 		return ExplainStatusMissingIdentity, "", fmt.Sprintf(
 			"identity %q bound to this %s has an invalid or unreadable identity config (%s); run `%s`",
-			b.Identity, scopeLabel, store.IdentityPath(b.Identity), unsetCmd,
+			b.Identity, src.ScopeLabel(), store.IdentityPath(b.Identity), unsetCmd,
 		)
 	}
-	id, ok := snap.Identities[b.Identity]
-	if !ok {
-		return ExplainStatusMissingIdentity, "", fmt.Sprintf(
-			"identity %q bound to this %s does not exist; run `%s`",
-			b.Identity, scopeLabel, unsetCmd,
-		)
-	}
+	id := snap.Identities[b.Identity]
 	if canonical, loggedIn := matchLoggedInUserOnHost(authCfg, b.Host, id.Account); loggedIn {
 		return ExplainStatusLoggedIn, canonical, ""
 	}
-	return ExplainStatusLoggedOut, id.Account, fmt.Sprintf(
-		"identity %q binds this %s to %s account %q, which is not logged in; run `gh auth login --hostname %s` or `%s`",
-		b.Identity, scopeLabel, b.Host, id.Account, b.Host, unsetCmd,
-	)
+	return ExplainStatusLoggedOut, id.Account, (&authresolve.BoundAccountMissingError{
+		Host:      b.Host,
+		Account:   id.Account,
+		Identity:  b.Identity,
+		Source:    src,
+		ScopePath: b.Path,
+	}).Error()
 }
 
 // verifyEffectiveCredentialReadOnly checks the winning account's stored
-// credential directly without invoking ScopeProvider or OAuth refresh endpoints.
+// credential directly.
 func verifyEffectiveCredentialReadOnly(authCfg gh.AuthConfig, host string, effective ExplainEffective) string {
 	if effective.Status != ExplainStatusLoggedIn {
 		return ""
 	}
+	now := time.Now()
 	switch effective.Source {
 	case ExplainLevelInvocationOverride, ExplainLevelRepositoryBinding, ExplainLevelDirectoryBinding:
 		if effective.Account != "" {
 			if storedHost, matched, found := findSavedUserWithHost(authCfg, host, effective.Account); found {
 				cred, err := authCfg.TokenForUser(storedHost, matched)
 				if err != nil || cred.Token == "" {
-					return fmt.Sprintf("stored token for %s account %q could not be read; run `gh auth login --hostname %s`", host, matched, host)
+					return fmt.Sprintf("stored token for %[1]s account %q could not be read; run `gh auth login --hostname %[1]s`", host, matched)
 				}
-				if isRefreshTokenExpired(cred) {
-					return (&authresolve.ExpiredTokenError{Host: host, Account: matched}).Error()
-				}
+				return checkCredentialExpiryWarning(host, matched, cred, now)
 			}
 		}
 		return ""
 	case ExplainLevelActiveAccount:
-		// Match authresolve's active-account tier: exact-key storage for
-		// subdomain hosts that go-gh would normalize away, otherwise ActiveToken
-		// (which covers both users.<active> and host-level oauth_token).
-		if !strings.EqualFold(ghauth.NormalizeHostname(host), host) {
-			if effective.Account != "" {
-				if storedHost, matched, found := findSavedUserWithHost(authCfg, host, effective.Account); found {
-					if cred, err := authCfg.TokenForUser(storedHost, matched); err == nil && cred.Token != "" {
-						if isRefreshTokenExpired(cred) {
-							return (&authresolve.ExpiredTokenError{Host: host, Account: matched}).Error()
-						}
-						return ""
-					}
+		if effective.Account != "" {
+			if storedHost, matched, found := findSavedUserWithHost(authCfg, host, effective.Account); found {
+				if cred, err := authCfg.TokenForUser(storedHost, matched); err == nil && cred.Token != "" {
+					return checkCredentialExpiryWarning(host, matched, cred, now)
 				}
 			}
-			if tok, err := authCfg.TokenFromKeyring(host); err == nil && tok != "" {
-				return ""
-			}
-			return fmt.Sprintf("stored token for %s could not be read; run `gh auth login --hostname %s`", host, host)
 		}
-		cred := authCfg.ActiveToken(host)
-		if cred.Token == "" {
-			return fmt.Sprintf("stored token for %s could not be read; run `gh auth login --hostname %s`", host, host)
+		cred, ok := readStoredActiveTokenReadOnly(authCfg, host)
+		if !ok {
+			return fmt.Sprintf("stored token for %[1]s could not be read; run `gh auth login --hostname %[1]s`", host)
 		}
-		if isRefreshTokenExpired(cred) {
-			return (&authresolve.ExpiredTokenError{Host: host, Account: effective.Account}).Error()
-		}
-		return ""
+		return checkCredentialExpiryWarning(host, effective.Account, cred, now)
 	default:
 		return ""
 	}
 }
 
-func isRefreshTokenExpired(cred gh.Credential) bool {
-	return cred.IsRefreshable() && cred.RefreshTokenExpiresAt != nil && !cred.RefreshTokenExpiresAt.After(time.Now())
+// checkCredentialExpiryWarning distinguishes an already-expired credential
+// (access token expired with no valid refresh token) from a refresh token that
+// has expired while the current access token is still valid.
+func checkCredentialExpiryWarning(host, account string, cred gh.Credential, now time.Time) string {
+	accessExpired := cred.ExpiresAt != nil && !cred.ExpiresAt.After(now)
+	refreshExpired := cred.IsRefreshable() && cred.RefreshTokenExpiresAt != nil && !cred.RefreshTokenExpiresAt.After(now)
+
+	if accessExpired && (!cred.IsRefreshable() || refreshExpired) {
+		return (&authresolve.ExpiredTokenError{Host: host, Account: account}).Error()
+	}
+	if refreshExpired {
+		if account != "" {
+			return fmt.Sprintf(
+				"refresh token for %[1]s account %s has expired; the current access token is still valid, but future automatic renewal will require `gh auth login --hostname %[1]s`",
+				host, account,
+			)
+		}
+		return fmt.Sprintf(
+			"refresh token for %[1]s has expired; the current access token is still valid, but future automatic renewal will require `gh auth login --hostname %[1]s`",
+			host,
+		)
+	}
+	return ""
 }
 
 type orderedExplainHelper struct {
@@ -763,16 +826,24 @@ type orderedExplainHelper struct {
 	entry  ExplainGitEntry
 }
 
-func inspectLiveGitProvenance(
-	ctx context.Context,
-	opts ExplainOptions,
-	store *Store,
-	gitClient *git.Client,
-	cwdCanon, host string,
-	scope ExplainScope,
-	hasBinding, bindingGoverns bool,
-	boundIdentity, boundAccount, boundStatus string,
-) (ExplainGitProvenance, []string) {
+type liveGitProvenanceInput struct {
+	cwdCanon       string
+	host           string
+	scope          ExplainScope
+	hasBinding     bool
+	bindingGoverns bool
+	boundIdentity  string
+	boundAccount   string
+	boundStatus    string
+}
+
+func inspectLiveGitProvenance(ctx context.Context, opts ExplainOptions, in liveGitProvenanceInput) (ExplainGitProvenance, []string) {
+	store := opts.Store
+	gitClient := opts.GitClient
+	cwdCanon := in.cwdCanon
+	host := in.host
+	scope := in.scope
+
 	var prov ExplainGitProvenance
 	var warnings []string
 
@@ -813,11 +884,12 @@ func inspectLiveGitProvenance(
 	}
 
 	// Inspect global auth.gitconfig inclusion, host-wide effective username
-	// (declaration-order last-value-wins, with empty value clearing), and
-	// sanitized active credential helper chain in exact declaration order.
+	// (declaration-order last-value-wins, with empty value clearing), active
+	// host/wildcard credential helpers, and path/user-scoped conditional helpers.
 	var (
-		effectiveUser    *ExplainGitEntry
-		survivingHelpers []orderedExplainHelper
+		effectiveUser      *ExplainGitEntry
+		hostHelpers        []ExplainGitEntry
+		conditionalHelpers []orderedExplainHelper
 	)
 
 	for _, e := range entries {
@@ -851,11 +923,11 @@ func inspectLiveGitProvenance(
 		if m.attr == "helper" {
 			if m.kind == credMatchPath {
 				if strings.TrimSpace(e.value) == "" {
-					survivingHelpers = slices.DeleteFunc(survivingHelpers, func(h orderedExplainHelper) bool {
+					conditionalHelpers = slices.DeleteFunc(conditionalHelpers, func(h orderedExplainHelper) bool {
 						return h.rawKey == e.key
 					})
 				} else {
-					survivingHelpers = append(survivingHelpers, orderedExplainHelper{
+					conditionalHelpers = append(conditionalHelpers, orderedExplainHelper{
 						rawKey: e.key,
 						entry: ExplainGitEntry{
 							Scope:  e.scope,
@@ -869,33 +941,32 @@ func inspectLiveGitProvenance(
 				continue
 			}
 			if strings.TrimSpace(e.value) == "" {
-				survivingHelpers = nil
+				hostHelpers = nil
+				conditionalHelpers = nil
 			} else {
-				survivingHelpers = append(survivingHelpers, orderedExplainHelper{
-					rawKey: e.key,
-					entry: ExplainGitEntry{
-						Scope:  e.scope,
-						Origin: e.origin,
-						Key:    safeKey,
-						Value:  sanitizedExplainHelperValue(isWindowsPlatform, e.value),
-						IsGH:   isGHHelperValue(isWindowsPlatform, e.value),
-					},
+				hostHelpers = append(hostHelpers, ExplainGitEntry{
+					Scope:  e.scope,
+					Origin: e.origin,
+					Key:    safeKey,
+					Value:  sanitizedExplainHelperValue(isWindowsPlatform, e.value),
+					IsGH:   isGHHelperValue(isWindowsPlatform, e.value),
 				})
 			}
 		}
 	}
 
 	prov.EffectiveUsername = effectiveUser
-	if len(survivingHelpers) > 0 {
-		prov.CredentialHelpers = make([]ExplainGitEntry, len(survivingHelpers))
-		for i, h := range survivingHelpers {
-			prov.CredentialHelpers[i] = h.entry
+	prov.CredentialHelpers = hostHelpers
+	if len(conditionalHelpers) > 0 {
+		prov.ConditionalHelpers = make([]ExplainGitEntry, len(conditionalHelpers))
+		for i, h := range conditionalHelpers {
+			prov.ConditionalHelpers[i] = h.entry
 		}
 	}
 
 	// Collect live blocking conflicts when a persistent binding applies.
-	if hasBinding {
-		report := classifyCredentialEntries(isWindowsPlatform, store, host, boundAccount, entries)
+	if in.hasBinding {
+		report := classifyCredentialEntries(isWindowsPlatform, store, host, in.boundAccount, entries)
 		for _, b := range report.Blocking {
 			val := b.Value
 			if strings.HasSuffix(b.Key, ".helper") {
@@ -911,17 +982,17 @@ func inspectLiveGitProvenance(
 		}
 
 		// Flag HTTPS remotes embedding a conflicting URL username only when the
-		// binding governs (not when an env token or valid GH_ACCOUNT overrides it).
-		if bindingGoverns && scope.Kind == string(ScopeRepository) {
-			remoteConflicts, remoteWarnings := detectConflictingBoundHTTPSRemotes(ctx, gitClient, cwdCanon, host, boundIdentity, boundAccount, boundStatus)
+		// binding governs.
+		if in.bindingGoverns && scope.Kind == string(ScopeRepository) {
+			remoteConflicts, remoteWarnings := detectConflictingBoundHTTPSRemotes(ctx, gitClient, cwdCanon, host, in.boundIdentity, in.boundAccount, in.boundStatus)
 			prov.BlockingConflicts = append(prov.BlockingConflicts, remoteConflicts...)
 			warnings = append(warnings, remoteWarnings...)
 		}
 
 		if len(report.Blocking) > 0 {
 			warnings = append(warnings, fmt.Sprintf(
-				"conflicting Git credential settings override `gh` for %s (%d blocking %s found)",
-				host, len(report.Blocking), explainPluralize(len(report.Blocking), "entry", "entries"),
+				"conflicting Git credential settings override `gh` for %s (%s found)",
+				host, text.Pluralize(len(report.Blocking), "blocking conflict"),
 			))
 		}
 	}
@@ -940,8 +1011,8 @@ func inspectLiveGitProvenance(
 				names = append(names, fmt.Sprintf("%s (%s)", r.Name, safeURL))
 			}
 			warnings = append(warnings, fmt.Sprintf(
-				"SSH %s detected for %s (%s); Core HTTPS bindings do not route SSH remotes",
-				explainPluralize(len(sshRemotes), "remote", "remotes"), host, strings.Join(names, ", "),
+				"%s detected for %s (%s); Core HTTPS bindings do not route SSH remotes",
+				text.Pluralize(len(sshRemotes), "SSH remote"), host, strings.Join(names, ", "),
 			))
 		}
 	}
@@ -1023,78 +1094,18 @@ func formatIdentityAccountSummary(account, status string) string {
 	return "unknown account"
 }
 
-func explainMatchingHostKeys(authCfg gh.AuthConfig, host string) []string {
-	var extras []string
-	seen := map[string]struct{}{host: {}}
-	for _, known := range authCfg.Hosts() {
-		if _, exists := seen[known]; exists {
-			continue
-		}
-		if strings.EqualFold(known, host) {
-			seen[known] = struct{}{}
-			extras = append(extras, known)
-		}
-	}
-	slices.Sort(extras)
-	return append([]string{host}, extras...)
-}
-
-func explainLoggedInUsers(authCfg gh.AuthConfig, host string) []string {
-	seen := map[string]struct{}{}
-	var merged []string
-	for _, key := range explainMatchingHostKeys(authCfg, host) {
-		users := slices.Clone(authCfg.UsersForHost(key))
-		slices.Sort(users)
-		for _, u := range users {
-			lower := strings.ToLower(u)
-			if _, exists := seen[lower]; exists {
-				continue
-			}
-			seen[lower] = struct{}{}
-			merged = append(merged, u)
-		}
-	}
-	slices.Sort(merged)
-	return merged
-}
-
 func findSavedUserWithHost(authCfg gh.AuthConfig, host, candidate string) (string, string, bool) {
-	for _, key := range explainMatchingHostKeys(authCfg, host) {
+	for _, key := range authresolve.MatchingHostKeys(authCfg, host) {
 		users := slices.Clone(authCfg.UsersForHost(key))
 		slices.Sort(users)
-		for _, u := range users {
-			if strings.EqualFold(u, candidate) {
-				return key, u, true
-			}
+		if u, ok := authresolve.MatchLoggedInUser(users, candidate); ok {
+			return key, u, true
 		}
 	}
 	return "", "", false
 }
 
-func activeUserOnHost(authCfg gh.AuthConfig, host string) string {
-	for _, key := range explainMatchingHostKeys(authCfg, host) {
-		if activeUser, err := authCfg.ActiveUser(key); err == nil && activeUser != "" {
-			return activeUser
-		}
-	}
-	return ""
-}
-
 func matchLoggedInUserOnHost(authCfg gh.AuthConfig, host, candidate string) (string, bool) {
 	_, u, ok := findSavedUserWithHost(authCfg, host, candidate)
 	return u, ok
-}
-
-func hasDirectHostAccounts(authCfg gh.AuthConfig, host string) bool {
-	if len(explainLoggedInUsers(authCfg, host)) > 0 {
-		return true
-	}
-	return activeUserOnHost(authCfg, host) != ""
-}
-
-func explainPluralize(n int, singular, plural string) string {
-	if n == 1 {
-		return singular
-	}
-	return plural
 }
