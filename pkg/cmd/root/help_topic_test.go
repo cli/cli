@@ -1,9 +1,15 @@
 package root
 
 import (
+	"bytes"
+	"strings"
 	"testing"
 
+	"github.com/cli/cli/v2/internal/telemetry"
+	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/cli/cli/v2/pkg/iostreams"
+	"github.com/spf13/cobra"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -53,8 +59,9 @@ func TestCmdHelpTopic(t *testing.T) {
 			flags:          []string{},
 			errorAssertion: require.NoError,
 			expectedAnnotations: map[string]string{
-				"markdown:generate": "true",
-				"markdown:basename": "gh_help_test-topic",
+				"disableAccountOverride": "true",
+				"markdown:generate":      "true",
+				"markdown:basename":      "gh_help_test-topic",
 			},
 		},
 	}
@@ -84,4 +91,56 @@ func TestCmdHelpTopic(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMultiAccountHelpTopicGating(t *testing.T) {
+	t.Run("hidden from root help and unknown when multi-account gate is off even if an alias or extension has the same name", func(t *testing.T) {
+		t.Setenv(cmdutil.EnvExperimentalMultiAccount, "")
+		f := newTestRootFactory(t, nil)
+		rootCmd, err := NewCmdRoot(f, &telemetry.NoOpService{}, "1.0.0", "")
+		require.NoError(t, err)
+
+		assert.Nil(t, findCommand(rootCmd, "multi-account"))
+
+		// Simulate a user extension or alias named "multi-account" while the gate is off.
+		rootCmd.AddCommand(&cobra.Command{Use: "multi-account", Short: "User extension"})
+
+		var buf bytes.Buffer
+		WriteHelp(&buf, f.IOStreams.ColorScheme(), rootCmd)
+		helpText := buf.String()
+		_, afterTopics, found := strings.Cut(helpText, "HELP TOPICS")
+		require.True(t, found)
+		topicsSection, _, _ := strings.Cut(afterTopics, "\n\n")
+		assert.NotContains(t, topicsSection, "multi-account:")
+	})
+
+	t.Run("registered, rendered without --account in generated markdown, and shown in root help when enabled", func(t *testing.T) {
+		t.Setenv(cmdutil.EnvExperimentalMultiAccount, "1")
+		ios, _, stdout, _ := iostreams.Test()
+		f := newTestRootFactory(t, nil)
+		f.IOStreams = ios
+		rootCmd, err := NewCmdRoot(f, &telemetry.NoOpService{}, "1.0.0", "")
+		require.NoError(t, err)
+
+		topicCmd := findCommand(rootCmd, "multi-account")
+		require.NotNil(t, topicCmd)
+		assert.Equal(t, "true", topicCmd.Annotations["markdown:generate"])
+		assert.Equal(t, "gh_help_multi-account", topicCmd.Annotations["markdown:basename"])
+		assert.False(t, cmdutil.IsAccountOverrideEnabled(topicCmd))
+
+		var rootHelp bytes.Buffer
+		WriteHelp(&rootHelp, f.IOStreams.ColorScheme(), rootCmd)
+		assert.Contains(t, rootHelp.String(), "multi-account:")
+
+		rootCmd.SetArgs([]string{"help", "multi-account"})
+		require.NoError(t, rootCmd.Execute())
+
+		out := stdout.String()
+		assert.Contains(t, out, "PRECEDENCE")
+		assert.Contains(t, out, "GH_TOKEN")
+		assert.Contains(t, out, "GH_ACCOUNT")
+		assert.Contains(t, out, "gh auth identity")
+		assert.Contains(t, out, "gh auth use --explain")
+		assert.Contains(t, out, "Git 2.26")
+	})
 }

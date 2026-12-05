@@ -178,6 +178,9 @@ func WriteHelp(w io.Writer, cs *iostreams.ColorScheme, command *cobra.Command) {
 		if c := findCommand(command, "actions"); c != nil {
 			helpTopics = append(helpTopics, rpad(c.Name()+":", namePadding)+c.Short)
 		}
+		if c := findCommand(command, multiAccountHelpTopic.name); c != nil && c.Hidden && c.Annotations["markdown:basename"] == "gh_help_"+multiAccountHelpTopic.name {
+			helpTopics = append(helpTopics, rpad(c.Name()+":", namePadding)+c.Short)
+		}
 		for _, helpTopic := range HelpTopics {
 			helpTopics = append(helpTopics, rpad(helpTopic.name+":", namePadding)+helpTopic.short)
 		}
