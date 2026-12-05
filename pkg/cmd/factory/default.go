@@ -18,6 +18,7 @@ import (
 	"github.com/cli/cli/v2/internal/gh"
 	"github.com/cli/cli/v2/internal/gh/ghtelemetry"
 	"github.com/cli/cli/v2/internal/ghrepo"
+	"github.com/cli/cli/v2/internal/identity"
 	"github.com/cli/cli/v2/internal/prompter"
 	"github.com/cli/cli/v2/pkg/cmd/extension"
 	"github.com/cli/cli/v2/pkg/cmdutil"
@@ -48,7 +49,14 @@ func New(appVersion string, invokingAgent string, cfgFunc func() (gh.Config, err
 	f.OAuthAppHttpClient = oauthAppHttpClientFunc(appVersion, invokingAgent, telemetryDisabler)
 	f.ExternalHttpClient = externalHttpClientFunc(ios, appVersion)
 	f.GitClient = newGitClient(f) // Depends on IOStreams, and Executable
-	f.Remotes = remotesFunc(f)    // Depends on Config, and GitClient
+	if cmdutil.IsMultiAccountEnabled(f) {
+		store := identity.NewStore(identity.StoreOptions{
+			GhPath:    executablePath,
+			GitClient: f.GitClient,
+		})
+		f.AccountResolver.SetScopeProvider(identity.NewScopeProvider(store, f.GitClient, nil))
+	}
+	f.Remotes = remotesFunc(f) // Depends on Config, and GitClient
 	f.BaseRepo = BaseRepoFunc(f.Remotes)
 	f.Prompter = newPrompter(f)              // Depends on Config and IOStreams
 	f.Browser = newBrowser(f)                // Depends on Config, and IOStreams

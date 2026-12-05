@@ -1,12 +1,15 @@
 package authswitch
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
 
 	"github.com/MakeNowJust/heredoc"
+	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/cli/cli/v2/internal/gh"
+	"github.com/cli/cli/v2/internal/identity"
 	"github.com/cli/cli/v2/pkg/cmd/auth/shared"
 	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/cli/cli/v2/pkg/iostreams"
@@ -14,11 +17,13 @@ import (
 )
 
 type SwitchOptions struct {
-	IO       *iostreams.IOStreams
-	Config   func() (gh.Config, error)
-	Prompter shared.Prompt
-	Hostname string
-	Username string
+	IO            *iostreams.IOStreams
+	Config        func() (gh.Config, error)
+	Prompter      shared.Prompt
+	MultiAccount  bool
+	ScopeProvider func() authresolve.ScopeProvider
+	Hostname      string
+	Username      string
 }
 
 func NewCmdSwitch(f *cmdutil.Factory, runF func(*SwitchOptions) error) *cobra.Command {
@@ -55,8 +60,25 @@ func NewCmdSwitch(f *cmdutil.Factory, runF func(*SwitchOptions) error) *cobra.Co
 			if runF != nil {
 				return runF(&opts)
 			}
+			if cmdutil.IsMultiAccountEnabled(f) {
+				opts.MultiAccount = true
+				if opts.ScopeProvider == nil {
+					opts.ScopeProvider = func() authresolve.ScopeProvider {
+						if f.AccountResolver != nil {
+							if sp := f.AccountResolver.ScopeProvider(); sp != nil {
+								return sp
+							}
+						}
+						store := identity.NewStore(identity.StoreOptions{
+							GhPath:    f.ExecutablePath,
+							GitClient: f.GitClient,
+						})
+						return identity.NewScopeProvider(store, f.GitClient, nil)
+					}
+				}
+			}
 
-			return switchRun(&opts)
+			return switchRunWithContext(c.Context(), &opts)
 		},
 	}
 
@@ -75,6 +97,10 @@ type hostUser struct {
 type candidates []hostUser
 
 func switchRun(opts *SwitchOptions) error {
+	return switchRunWithContext(context.Background(), opts)
+}
+
+func switchRunWithContext(ctx context.Context, opts *SwitchOptions) error {
 	hostname := opts.Hostname
 	username := opts.Username
 
@@ -173,5 +199,31 @@ func switchRun(opts *SwitchOptions) error {
 	fmt.Fprintf(opts.IO.ErrOut, "%s Switched active account for %s to %s\n",
 		cs.SuccessIcon(), hostname, cs.Bold(username))
 
+	if opts.MultiAccount && opts.ScopeProvider != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		warnActiveBinding(ctx, opts.IO, opts.ScopeProvider(), hostname)
+	}
+
 	return nil
+}
+
+func warnActiveBinding(ctx context.Context, ios *iostreams.IOStreams, sp authresolve.ScopeProvider, hostname string) {
+	if sp == nil {
+		return
+	}
+	match, ok, err := sp.ResolveScope(ctx, hostname)
+	if err != nil || !ok {
+		return
+	}
+	scopeLabel := "directory"
+	if match.Source == authresolve.SourceRepository {
+		scopeLabel = "repository"
+	}
+	cs := ios.ColorScheme()
+	fmt.Fprintf(ios.ErrOut, "%s Note: this %s is bound to identity %s (%s account %s), which overrides the saved active account here.\n",
+		cs.WarningIcon(), scopeLabel, cs.Bold(match.Identity), match.Host, cs.Bold(match.Account))
+	fmt.Fprintf(ios.ErrOut, "  Run `%s` to stop overriding the active account in this %s.\n",
+		authresolve.FormatUnsetCommand(match.Source, match.ScopePath, match.Host), scopeLabel)
 }

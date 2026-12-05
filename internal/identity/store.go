@@ -350,6 +350,28 @@ func (s *Store) SetBinding(ctx context.Context, b Binding) error {
 	return s.applyBindingLocked(ctx, id, b, nil)
 }
 
+// SetBindingIfIdentityUnchanged binds b only if, under the store lock, the
+// persisted identity still matches expected (Name, Host, Account). If another
+// process modified or replaced the identity in the meantime, it leaves bindings
+// unchanged and returns an error wrapping ErrIdentityChanged.
+func (s *Store) SetBindingIfIdentityUnchanged(ctx context.Context, b Binding, expected Identity) error {
+	unlock, err := acquireLock(ctx, s.lockPath())
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	id, err := s.GetIdentity(b.Identity)
+	if err != nil {
+		return err
+	}
+	if id.Name != expected.Name || id.Host != expected.Host || id.Account != expected.Account {
+		return fmt.Errorf("%w: identity %q changed from %s (%s) to %s (%s); retry the command",
+			ErrIdentityChanged, b.Identity, expected.Host, expected.Account, id.Host, id.Account)
+	}
+	return s.applyBindingLocked(ctx, id, b, nil)
+}
+
 // CreateIdentityAndBind atomically creates an immutable identity and binds it
 // to scope b under a single advisory lock, rolling back both the new identity
 // file and binding files if updating global Git config fails.

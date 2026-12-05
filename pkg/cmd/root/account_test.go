@@ -543,7 +543,7 @@ func TestAccountFlagWiring(t *testing.T) {
 	})
 
 	t.Run("auth identity create uses local --account while sibling subcommands reject global --account", func(t *testing.T) {
-		t.Run("omits auth identity when gate is off", func(t *testing.T) {
+		t.Run("omits auth identity and auth use when gate is off", func(t *testing.T) {
 			t.Setenv(cmdutil.EnvExperimentalMultiAccount, "")
 			f := newTestRootFactory(t, nil)
 			rootCmd, err := NewCmdRoot(f, &telemetry.NoOpService{}, "1.0.0", "")
@@ -551,6 +551,8 @@ func TestAccountFlagWiring(t *testing.T) {
 
 			cmd, _, _ := rootCmd.Find([]string{"auth", "identity"})
 			assert.NotEqual(t, "identity", cmd.Name())
+			useCmd, _, _ := rootCmd.Find([]string{"auth", "use"})
+			assert.NotEqual(t, "use", useCmd.Name())
 		})
 
 		t.Run("create shows local --account in help and accepts local flag positions only", func(t *testing.T) {
@@ -743,6 +745,11 @@ func TestAccountFlagWiring(t *testing.T) {
 					path:    []string{"auth", "identity", "delete"},
 					args:    []string{"auth", "identity", "delete", "work", "--account", "bob"},
 					wantErr: "`--account` is not supported for `gh auth identity delete`",
+				},
+				{
+					path:    []string{"auth", "use"},
+					args:    []string{"auth", "use", "work", "--account", "bob"},
+					wantErr: "`--account` is not supported for `gh auth use`",
 				},
 			} {
 				f := newTestRootFactory(t, nil)
