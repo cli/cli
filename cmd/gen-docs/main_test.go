@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -39,5 +40,23 @@ func Test_run(t *testing.T) {
 		if strings.Contains(md, "### Options inherited from parent commands") || strings.Contains(md, "<code>--account &lt;string&gt;</code>") {
 			t.Fatalf("expected %s to omit inherited --account option:\n%s", name, md)
 		}
+	}
+}
+
+func Test_run_multiAccountHelpTopic(t *testing.T) {
+	dir := t.TempDir()
+	if err := run([]string{"--website", "--doc-path", dir}); err != nil {
+		t.Fatalf("got error: %v", err)
+	}
+	content, err := os.ReadFile(filepath.Join(dir, "gh_help_multi-account.md"))
+	if err != nil {
+		t.Fatalf("error reading gh_help_multi-account.md: %v", err)
+	}
+	md := string(content)
+	if strings.Contains(md, "### Options inherited from parent commands") || strings.Contains(md, "<code>--account &lt;string&gt;</code>") {
+		t.Fatalf("expected gh_help_multi-account.md to omit inherited --account option:\n%s", md)
+	}
+	if !strings.Contains(md, "PRECEDENCE") {
+		t.Fatalf("expected gh_help_multi-account.md to include precedence documentation")
 	}
 }
