@@ -424,6 +424,34 @@ func TestSwitchRun(t *testing.T) {
 			},
 		},
 		{
+			name: "warns with --owner unset advice for owner binding",
+			opts: SwitchOptions{
+				ScopeProvider: resolveStub(stubScopeProvider{
+					match: authresolve.ScopeMatch{
+						Identity:  "acme-work",
+						Host:      "github.com",
+						Account:   "active-user",
+						Source:    authresolve.SourceBindingOwner,
+						ScopePath: "acme",
+					},
+					ok: true,
+				}),
+			},
+			cfgHosts: []hostUsers{
+				{"github.com", []user{
+					{"inactive-user", "inactive-user-token"},
+					{"active-user", "active-user-token"},
+				}},
+			},
+			expectedSuccess: successfulExpectation{
+				switchedHost: "github.com",
+				activeUser:   "inactive-user",
+				activeToken:  "inactive-user-token",
+				hostsCfg:     "github.com:\n    git_protocol: ssh\n    users:\n        inactive-user:\n        active-user:\n    user: inactive-user\n",
+				stderr:       "owner acme is bound to identity acme-work (github.com account active-user), which overrides the saved active account here.\n  Run `gh auth use --unset --owner acme --hostname github.com`",
+			},
+		},
+		{
 			name: "ignores scope provider error during switch",
 			opts: SwitchOptions{
 				ScopeProvider: resolveStub(stubScopeProvider{
