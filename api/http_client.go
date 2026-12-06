@@ -41,6 +41,13 @@ type TokenResolver interface {
 	ResolveToken(ctx context.Context, host string) (auth.Credential, error)
 }
 
+// RequestTokenResolver is optionally implemented by a TokenResolver that
+// inspects the outgoing HTTP request (for example to apply opt-in owner-based
+// multi-account routing).
+type RequestTokenResolver interface {
+	ResolveRequestToken(ctx context.Context, host string, req *http.Request) (auth.Credential, error)
+}
+
 type HTTPClientOptions struct {
 	AppVersion    string
 	InvokingAgent string
@@ -288,8 +295,19 @@ func AddAuthTokenHeaderWithRefresh(rt http.RoundTripper, cfg refreshingConfig) h
 }
 
 // AddAuthTokenHeaderWithResolver wraps rt using an error-aware TokenResolver.
-// Resolution errors fail the request before any network call is sent.
+// If resolver also implements RequestTokenResolver, each request is passed to
+// ResolveRequestToken. Resolution errors fail the request before any network
+// call is sent.
 func AddAuthTokenHeaderWithResolver(rt http.RoundTripper, resolver TokenResolver) http.RoundTripper {
+	if reqResolver, ok := resolver.(RequestTokenResolver); ok {
+		return addAuthHeaderRoundTripperWithRequest(rt, func(ctx context.Context, host string, req *http.Request) (string, error) {
+			cred, err := reqResolver.ResolveRequestToken(ctx, host, req)
+			if err != nil {
+				return "", err
+			}
+			return cred.Token, nil
+		})
+	}
 	return addAuthHeaderRoundTripper(rt, func(ctx context.Context, host string) (string, error) {
 		cred, err := resolver.ResolveToken(ctx, host)
 		if err != nil {
@@ -303,6 +321,12 @@ func AddAuthTokenHeaderWithResolver(rt http.RoundTripper, resolver TokenResolver
 // host, unless the Authorization header is already set or the request is a redirect to a different host. tokenForHost
 // encapsulates how the token is resolved across the primitive, refresh-aware, and resolver-backed paths.
 func addAuthHeaderRoundTripper(rt http.RoundTripper, tokenForHost func(ctx context.Context, host string) (string, error)) http.RoundTripper {
+	return addAuthHeaderRoundTripperWithRequest(rt, func(ctx context.Context, host string, _ *http.Request) (string, error) {
+		return tokenForHost(ctx, host)
+	})
+}
+
+func addAuthHeaderRoundTripperWithRequest(rt http.RoundTripper, tokenForRequest func(ctx context.Context, host string, req *http.Request) (string, error)) http.RoundTripper {
 	return &funcTripper{roundTrip: func(req *http.Request) (*http.Response, error) {
 		// If the header is already set in the request, don't overwrite it.
 		if req.Header.Get(authorization) != "" {
@@ -315,8 +339,20 @@ func addAuthHeaderRoundTripper(rt http.RoundTripper, tokenForHost func(ctx conte
 			return rt.RoundTrip(req)
 		}
 
+		// On a same-host redirect, carry forward the previous hop's Authorization
+		// header so owner-routed requests redirected to ownerless URLs (such as
+		// /repositories/{id}) keep the account selected for the initial request.
+		if req.Response != nil && req.Response.Request != nil {
+			if prevAuth := req.Response.Request.Header.Get(authorization); prevAuth != "" {
+				cloned := *req
+				cloned.Header = req.Header.Clone()
+				cloned.Header.Set(authorization, prevAuth)
+				return rt.RoundTrip(&cloned)
+			}
+		}
+
 		hostnameInRequest := ghauth.NormalizeHostname(getHostname(req))
-		token, err := tokenForHost(req.Context(), hostnameInRequest)
+		token, err := tokenForRequest(req.Context(), hostnameInRequest, req)
 		if err != nil {
 			if req.Body != nil {
 				_ = req.Body.Close()

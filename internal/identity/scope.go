@@ -3,7 +3,9 @@ package identity
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 
@@ -11,9 +13,15 @@ import (
 	"github.com/cli/cli/v2/internal/authresolve"
 )
 
-// ScopeProvider implements authresolve.ScopeProvider using gh's Git-config-only
-// binding store. When auth.gitconfig does not exist (or has no binding for the
-// requested host), it returns immediately without spawning any git subprocess.
+type cachedRemoteOwners struct {
+	owners []string
+	err    error
+}
+
+// ScopeProvider implements authresolve.ScopeProvider and
+// authresolve.OwnerScopeProvider using `gh`'s Git-config-only binding store.
+// When auth.gitconfig does not exist (or has no binding for the requested
+// host), it returns immediately without spawning any git subprocess.
 type ScopeProvider struct {
 	store     *Store
 	gitClient *git.Client
@@ -27,6 +35,9 @@ type ScopeProvider struct {
 	cwdCanon string
 	probe    rawRepoRevParse
 	repoErr  error
+
+	remoteOwnersMu sync.Mutex
+	remoteOwners   map[string]cachedRemoteOwners
 }
 
 // NewScopeProvider creates a ScopeProvider backed by store and gitClient.
@@ -42,15 +53,51 @@ func NewScopeProvider(store *Store, gitClient *git.Client, cwdFunc func() (strin
 	}
 }
 
+// HasOwnerBindings reports read-only whether any persistent owner binding
+// exists for host without spawning any git subprocesses.
+func (p *ScopeProvider) HasOwnerBindings(host string) bool {
+	if p == nil || p.store == nil || host == "" {
+		return false
+	}
+	normHost, err := NormalizeHost(host)
+	if err != nil {
+		return false
+	}
+	snap, err := p.loadSnapshot(context.Background())
+	if err != nil || len(snap.Bindings) == 0 {
+		return false
+	}
+	for _, b := range snap.Bindings {
+		if b.Kind == ScopeOwner && strings.EqualFold(b.Host, normHost) {
+			return true
+		}
+	}
+	return false
+}
+
+// ExtractRequestOwners extracts candidate repository/organization owners from
+// an outgoing GitHub HTTP request without consuming req.Body.
+func (p *ScopeProvider) ExtractRequestOwners(req *http.Request) ([]string, error) {
+	return RequestOwners(req)
+}
+
 // ResolveScope resolves the highest-precedence persistent identity binding for
 // host in the current working context:
 //   - Inside a non-bare, non-submodule Git repository: repository binding
 //     (matching the common Git directory, so linked worktrees inherit it) >
 //     deepest directory binding matching the main repository root (when the
-//     common Git directory is "<root>/.git").
-//   - Bare repositories and submodules are excluded.
+//     common Git directory is "<root>/.git") > unique matching HTTPS remote
+//     owner binding.
+//   - Bare repositories and submodules are excluded from cwd-based bindings.
 //   - Outside a Git repository: deepest directory binding matching cwd.
 func (p *ScopeProvider) ResolveScope(ctx context.Context, host string) (authresolve.ScopeMatch, bool, error) {
+	return p.ResolveScopeForOwner(ctx, host, "")
+}
+
+// ResolveScopeForOwner resolves the highest-precedence persistent identity
+// binding for host, optionally matching explicit owner when no repository or
+// directory binding applies (repository > deepest directory > owner).
+func (p *ScopeProvider) ResolveScopeForOwner(ctx context.Context, host, owner string) (authresolve.ScopeMatch, bool, error) {
 	if p == nil || p.store == nil || host == "" {
 		return authresolve.ScopeMatch{}, false, nil
 	}
@@ -68,51 +115,126 @@ func (p *ScopeProvider) ResolveScope(ctx context.Context, host string) (authreso
 		return authresolve.ScopeMatch{}, false, nil
 	}
 
-	var hostBindings []Binding
+	var (
+		hostBindings  []Binding
+		ownerBindings []Binding
+		hasPathScope  bool
+	)
 	for _, b := range snap.Bindings {
-		if strings.EqualFold(b.Host, normHost) {
-			hostBindings = append(hostBindings, b)
+		if !strings.EqualFold(b.Host, normHost) {
+			continue
+		}
+		hostBindings = append(hostBindings, b)
+		if b.Kind == ScopeOwner {
+			ownerBindings = append(ownerBindings, b)
+		} else {
+			hasPathScope = true
 		}
 	}
 	if len(hostBindings) == 0 {
 		return authresolve.ScopeMatch{}, false, nil
 	}
 
-	cwdCanon, probe, err := p.resolveContext(ctx)
-	if err != nil {
-		return authresolve.ScopeMatch{}, false, err
-	}
-
 	var matched *Binding
 	var source authresolve.Source
 
-	if probe.inRepo {
-		// Exclude bare repositories (including bare-repo linked worktrees) and
-		// standard /.git/modules/ submodules, matching Git's gitdir:**/.git rules.
-		if probe.isBare || probe.isModuleSubmodule {
-			return authresolve.ScopeMatch{}, false, nil
+	// Fast path: when only owner bindings exist for host and an explicit owner
+	// was supplied (for example from an HTTP request or Git credential path),
+	// resolve directly in memory without spawning git.
+	var (
+		cwdCanon string
+		probe    rawRepoRevParse
+		probed   bool
+	)
+	if hasPathScope || owner == "" {
+		cwdCanon, probe, err = p.resolveContext(ctx)
+		if err != nil {
+			return authresolve.ScopeMatch{}, false, err
 		}
-		// 1. Repository/worktree binding matches common Git directory.
-		for i := range hostBindings {
-			b := &hostBindings[i]
-			if b.Kind == ScopeRepository && pathsEqual(isWindowsPlatform, b.Path, probe.commonDir) {
-				matched = b
-				source = authresolve.SourceRepository
-				break
+		probed = true
+	}
+
+	if probed && hasPathScope {
+		if probe.inRepo {
+			// Exclude bare repositories (including bare-repo linked worktrees) and
+			// standard /.git/modules/ submodules, matching Git's gitdir:**/.git rules.
+			if !probe.isBare && !probe.isModuleSubmodule {
+				// 1. Repository/worktree binding matches common Git directory.
+				for i := range hostBindings {
+					b := &hostBindings[i]
+					if b.Kind == ScopeRepository && pathsEqual(isWindowsPlatform, b.Path, probe.commonDir) {
+						matched = b
+						source = authresolve.SourceRepository
+						break
+					}
+				}
+				// 2. Otherwise deepest directory binding matching main repository root.
+				if matched == nil && probe.mainWorktreeRoot != "" {
+					if dirBinding := matchDeepestDirectory(hostBindings, probe.mainWorktreeRoot); dirBinding != nil {
+						matched = dirBinding
+						source = authresolve.SourceDirectory
+					}
+				}
 			}
-		}
-		// 2. Otherwise deepest directory binding matching main repository root.
-		if matched == nil && probe.mainWorktreeRoot != "" {
-			if dirBinding := matchDeepestDirectory(hostBindings, probe.mainWorktreeRoot); dirBinding != nil {
+		} else {
+			// Outside a Git repository: deepest directory binding matching cwd.
+			if dirBinding := matchDeepestDirectory(hostBindings, cwdCanon); dirBinding != nil {
 				matched = dirBinding
 				source = authresolve.SourceDirectory
 			}
 		}
-	} else {
-		// Outside a Git repository: deepest directory binding matching cwd.
-		if dirBinding := matchDeepestDirectory(hostBindings, cwdCanon); dirBinding != nil {
-			matched = dirBinding
-			source = authresolve.SourceDirectory
+	}
+
+	// 3. Owner binding when no repository or directory binding matched.
+	if matched == nil && len(ownerBindings) > 0 {
+		if owner != "" {
+			if normOwner, ownerErr := NormalizeOwner(owner); ownerErr == nil {
+				for i := range ownerBindings {
+					if strings.EqualFold(ownerBindings[i].Path, normOwner) {
+						matched = &ownerBindings[i]
+						source = authresolve.SourceOwner
+						break
+					}
+				}
+			}
+		} else if probed && probe.inRepo {
+			remoteOwners, remoteErr := p.repoHTTPSRemoteOwners(ctx, cwdCanon, normHost)
+			if remoteErr != nil {
+				return authresolve.ScopeMatch{}, false, remoteErr
+			}
+			var (
+				matchedOwnerBindings []*Binding
+				matchedOwnerNames    []string
+				matchedIdentities    []string
+			)
+			for _, ro := range remoteOwners {
+				for i := range ownerBindings {
+					b := &ownerBindings[i]
+					if !strings.EqualFold(b.Path, ro) {
+						continue
+					}
+					matchedOwnerBindings = append(matchedOwnerBindings, b)
+					if !slices.Contains(matchedOwnerNames, b.Path) {
+						matchedOwnerNames = append(matchedOwnerNames, b.Path)
+					}
+					if !slices.Contains(matchedIdentities, b.Identity) {
+						matchedIdentities = append(matchedIdentities, b.Identity)
+					}
+				}
+			}
+			if len(matchedIdentities) > 1 {
+				slices.Sort(matchedOwnerNames)
+				slices.Sort(matchedIdentities)
+				return authresolve.ScopeMatch{}, false, &authresolve.AmbiguousOwnerBindingError{
+					Host:       normHost,
+					Owners:     matchedOwnerNames,
+					Identities: matchedIdentities,
+				}
+			}
+			if len(matchedOwnerBindings) > 0 {
+				matched = matchedOwnerBindings[0]
+				source = authresolve.SourceOwner
+			}
 		}
 	}
 
@@ -135,6 +257,26 @@ func (p *ScopeProvider) ResolveScope(ctx context.Context, host string) (authreso
 		Source:    source,
 		ScopePath: matched.Path,
 	}, true, nil
+}
+
+func (p *ScopeProvider) repoHTTPSRemoteOwners(ctx context.Context, cwdCanon, normHost string) ([]string, error) {
+	p.remoteOwnersMu.Lock()
+	if cached, ok := p.remoteOwners[normHost]; ok {
+		p.remoteOwnersMu.Unlock()
+		return cached.owners, cached.err
+	}
+	p.remoteOwnersMu.Unlock()
+
+	owners, err := RepoHTTPSRemoteOwners(ctx, p.gitClient, cwdCanon, normHost)
+
+	p.remoteOwnersMu.Lock()
+	if p.remoteOwners == nil {
+		p.remoteOwners = map[string]cachedRemoteOwners{}
+	}
+	p.remoteOwners[normHost] = cachedRemoteOwners{owners: owners, err: err}
+	p.remoteOwnersMu.Unlock()
+
+	return owners, err
 }
 
 func (p *ScopeProvider) loadSnapshot(_ context.Context) (StoreSnapshot, error) {
