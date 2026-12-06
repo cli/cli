@@ -699,27 +699,39 @@ func isAllowedSSHRemotePort(rawURL string) bool {
 
 // RepoSSHRemoteOwners returns the sorted unique normalized repository owners
 // across all SSH fetch remotes (`remote.<name>.url`, excluding `pushurl` to
-// match Git's `hasconfig:remote.*.url:`) targeting host or any alias in
-// extraHosts in repoDir. Remotes using non-default ports (anything other than
-// omitted/:22, or :443 on ssh.github.com / ssh.<tenant>.ghe.com) are ignored.
-func RepoSSHRemoteOwners(ctx context.Context, gitClient *git.Client, repoDir, host string, extraHosts []string, translator SSHTranslator) ([]string, error) {
-	normHost, err := NormalizeHost(host)
-	if err != nil {
-		return nil, err
-	}
-	if translator == nil {
-		translator = ghssh.NewTranslator()
-	}
+// match Git's `hasconfig:remote.*.url:`) targeting host, ssh.<host> (for
+// github.com and *.ghe.com tenancies), or sshHost in repoDir. Arbitrary
+// ~/.ssh/config aliases and aliases from other bindings are not matched so
+// owner discovery stays strictly aligned with Git's rendered hasconfig rules.
+// Remotes using non-default ports (anything other than omitted/:22, or :443 on
+// ssh.github.com / ssh.<tenant>.ghe.com) are ignored.
+func RepoSSHRemoteOwners(ctx context.Context, gitClient *git.Client, repoDir, host, sshHost string) ([]string, error) {
 	urls, err := readRepoFetchRemoteURLs(ctx, gitClient, repoDir)
 	if err != nil {
 		return nil, err
 	}
-	allowedAliases := make(map[string]struct{}, len(extraHosts))
-	for _, h := range extraHosts {
-		if trimmed := strings.TrimSpace(h); trimmed != "" {
-			allowedAliases[strings.ToLower(trimmed)] = struct{}{}
-		}
+	return RepoSSHRemoteOwnersForURLs(urls, host, sshHost)
+}
+
+// RepoSSHRemoteOwnersForURLs extracts the sorted unique normalized repository
+// owners from pre-read SSH fetch remote URLs matching ONLY host, ssh.<host>
+// (for github.com and *.ghe.com tenancies), or sshHost (matching Git's
+// ownerSSHIncludePatterns for a single binding).
+func RepoSSHRemoteOwnersForURLs(urls []string, host, sshHost string) ([]string, error) {
+	normHost, err := NormalizeHost(host)
+	if err != nil {
+		return nil, err
 	}
+	allowedHosts := map[string]struct{}{
+		normHost: {},
+	}
+	if strings.EqualFold(normHost, "github.com") || ghauth.IsTenancy(normHost) {
+		allowedHosts["ssh."+normHost] = struct{}{}
+	}
+	if trimmed := strings.TrimSpace(sshHost); trimmed != "" {
+		allowedHosts[strings.ToLower(trimmed)] = struct{}{}
+	}
+
 	seen := map[string]struct{}{}
 	var owners []string
 	for _, rawURL := range urls {
@@ -730,19 +742,7 @@ func RepoSSHRemoteOwners(ctx context.Context, gitClient *git.Client, repoDir, ho
 		if parseErr != nil || u.Scheme != "ssh" {
 			continue
 		}
-		rawHost := normalizeSSHRemoteHost(u.Hostname())
-		matchedHost := rawHost == normHost
-		if !matchedHost {
-			_, matchedHost = allowedAliases[strings.ToLower(u.Hostname())]
-		}
-		if !matchedHost && translator != nil {
-			if tr := translator.Translate(u); tr != nil {
-				if normalizeSSHRemoteHost(tr.Hostname()) == normHost {
-					matchedHost = true
-				}
-			}
-		}
-		if !matchedHost {
+		if _, matched := allowedHosts[strings.ToLower(u.Hostname())]; !matched {
 			continue
 		}
 		owner, ok := ExtractGitPathOwner(u.Path)

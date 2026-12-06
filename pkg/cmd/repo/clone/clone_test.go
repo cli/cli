@@ -4,8 +4,11 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/cli/cli/v2/git"
@@ -705,5 +708,255 @@ func TestSSHCloneCommandModifiers(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, mods)
 		assert.Empty(t, idName)
+	})
+}
+
+type noopRunnable struct{}
+
+func (noopRunnable) Run() error              { return nil }
+func (noopRunnable) Output() ([]byte, error) { return nil, nil }
+
+func envSliceLookup(env []string) func(string) (string, bool) {
+	return func(key string) (string, bool) {
+		for _, e := range slices.Backward(env) {
+			k, v, ok := strings.Cut(e, "=")
+			if ok && strings.EqualFold(k, key) {
+				return v, true
+			}
+		}
+		return "", false
+	}
+}
+
+func TestRepoClone_ScopedSSHAndForkUpstreamHandoff(t *testing.T) {
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not found in PATH")
+	}
+	git.IsolateConfig(t)
+	for _, k := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_ACCOUNT", "GIT_SSH_COMMAND", "GIT_SSH_VARIANT", identity.EnvIdentitySSHCommand, identity.EnvIdentitySSHIdentity} {
+		t.Setenv(k, "")
+	}
+
+	cfg, _ := config.NewIsolatedTestConfig(t, "")
+	_, err = cfg.Authentication().Login("github.com", "alice", "ALICE_TOK", "ssh", false)
+	require.NoError(t, err)
+	_, err = cfg.Authentication().Login("github.com", "bob", "BOB_TOK", "ssh", false)
+	require.NoError(t, err)
+	_, err = cfg.Authentication().Login("github.com", "carol", "CAROL_TOK", "ssh", false)
+	require.NoError(t, err)
+	require.NoError(t, cfg.Authentication().SwitchUser("github.com", "alice"))
+
+	tmp := t.TempDir()
+	globalGitCfg := filepath.Join(tmp, "global.gitconfig")
+	t.Setenv("GIT_CONFIG_GLOBAL", globalGitCfg)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	gc := &git.Client{GitPath: gitPath, GhPath: "/usr/local/bin/gh"}
+	store := identity.NewStore(identity.StoreOptions{
+		ConfigDir:       filepath.Join(tmp, "gh-config"),
+		GhPath:          "/usr/local/bin/gh",
+		GitClient:       gc,
+		GlobalGitConfig: globalGitCfg,
+	})
+
+	_, err = store.CreateIdentity(t.Context(), identity.Identity{Name: "repo-ssh", Host: "github.com", Account: "bob", SSHHost: "github-repo"})
+	require.NoError(t, err)
+	_, err = store.CreateIdentity(t.Context(), identity.Identity{Name: "fork-ssh", Host: "github.com", Account: "bob", SSHHost: "github-fork"})
+	require.NoError(t, err)
+	_, err = store.CreateIdentity(t.Context(), identity.Identity{Name: "upstream-ssh", Host: "github.com", Account: "carol", SSHHost: "github-upstream"})
+	require.NoError(t, err)
+	_, err = store.CreateIdentity(t.Context(), identity.Identity{Name: "upstream-https", Host: "github.com", Account: "alice"})
+	require.NoError(t, err)
+
+	boundRepo := filepath.Join(tmp, "bound-repo")
+	unboundDir := filepath.Join(tmp, "unbound-dir")
+	cloneTarget := filepath.Join(tmp, "cloned-app")
+	for _, d := range []string{boundRepo, unboundDir, cloneTarget} {
+		require.NoError(t, os.MkdirAll(d, 0o755))
+	}
+	require.NoError(t, exec.Command(gitPath, "-C", boundRepo, "init", "-q").Run())
+
+	require.NoError(t, store.SetBinding(t.Context(), identity.Binding{
+		Identity: "repo-ssh",
+		Host:     "github.com",
+		Kind:     identity.ScopeRepository,
+		Path:     filepath.Join(boundRepo, ".git"),
+	}))
+	require.NoError(t, store.SetBinding(t.Context(), identity.Binding{
+		Identity: "fork-ssh",
+		Host:     "github.com",
+		Kind:     identity.ScopeOwner,
+		Path:     "fork-org",
+	}))
+	require.NoError(t, store.SetBinding(t.Context(), identity.Binding{
+		Identity: "upstream-ssh",
+		Host:     "github.com",
+		Kind:     identity.ScopeOwner,
+		Path:     "upstream-org",
+	}))
+	require.NoError(t, store.SetBinding(t.Context(), identity.Binding{
+		Identity: "upstream-https",
+		Host:     "github.com",
+		Kind:     identity.ScopeOwner,
+		Path:     "upstream-https-org",
+	}))
+
+	type capturedCmd struct {
+		args []string
+		env  []string
+	}
+	runForkClone := func(t *testing.T, cwd, forkOwner, parentOwner string) ([]capturedCmd, error) {
+		t.Helper()
+		reg := &httpmock.Registry{}
+		reg.Register(
+			httpmock.GraphQL(`query RepositoryInfo\b`),
+			httpmock.StringResponse(`{
+				"data": { "repository": {
+					"name": "app",
+					"owner": { "login": "`+forkOwner+`" },
+					"sshUrl": "git@github.com:`+forkOwner+`/app.git",
+					"parent": {
+						"name": "app",
+						"owner": { "login": "`+parentOwner+`" },
+						"sshUrl": "git@github.com:`+parentOwner+`/app.git",
+						"defaultBranchRef": { "name": "main" }
+					}
+				} }
+			}`))
+
+		var captured []capturedCmd
+		origPrepare := run.PrepareCmd
+		run.PrepareCmd = func(cmd *exec.Cmd) run.Runnable {
+			// Let ScopeProvider's read-only `git rev-parse` probes run against
+			// the real temp repository while stubbing mutating/network git steps.
+			if slices.Contains(cmd.Args, "rev-parse") {
+				return origPrepare(cmd)
+			}
+			captured = append(captured, capturedCmd{
+				args: append([]string(nil), cmd.Args...),
+				env:  append([]string(nil), cmd.Env...),
+			})
+			return noopRunnable{}
+		}
+		defer func() { run.PrepareCmd = origPrepare }()
+
+		ios, _, _, _ := iostreams.Test()
+		resolver := authresolve.New(func() (gh.Config, error) { return cfg, nil })
+		resolver.SetScopeProvider(identity.NewScopeProvider(store, gc, func() (string, error) { return cwd, nil }))
+		err := cloneRun(&CloneOptions{
+			IO:              ios,
+			HttpClient:      func() (*http.Client, error) { return &http.Client{Transport: reg}, nil },
+			GitClient:       gc,
+			Config:          func() (gh.Config, error) { return cfg, nil },
+			AccountResolver: resolver,
+			IdentityStore:   func() *identity.Store { return store },
+			ExecutablePath:  "/usr/local/bin/gh",
+			EnvLookup:       func(string) (string, bool) { return "", false },
+			Repository:      forkOwner + "/app",
+			GitArgs:         []string{cloneTarget},
+			UpstreamName:    "upstream",
+		})
+		return captured, err
+	}
+
+	findGitSubcmd := func(t *testing.T, cmds []capturedCmd, sub string) capturedCmd {
+		t.Helper()
+		for _, c := range cmds {
+			if slices.Contains(c.args, sub) {
+				return c
+			}
+		}
+		t.Fatalf("did not capture git %s invocation in %+v", sub, cmds)
+		return capturedCmd{}
+	}
+
+	t.Run("repository binding routes both SSH clone and fork upstream fetch in unbound cloneDir", func(t *testing.T) {
+		cmds, err := runForkClone(t, boundRepo, "some-fork", "unbound-upstream")
+		require.NoError(t, err)
+
+		cloneCmd := findGitSubcmd(t, cmds, "clone")
+		cloneEnv := envSliceLookup(cloneCmd.env)
+		sshCmdVal, ok := cloneEnv("GIT_SSH_COMMAND")
+		require.True(t, ok)
+		assert.Equal(t, identity.FormatGitSSHCommand("/usr/local/bin/gh"), sshCmdVal)
+
+		// Route clone SSH invocation from boundRepo cwd -> github-repo.
+		cloneRes, err := identity.RouteSSHInvocation(t.Context(), identity.SSHRouteOptions{
+			Args:          []string{"git@github.com", "git-upload-pack 'some-fork/app.git'"},
+			Store:         store,
+			ScopeProvider: identity.NewScopeProvider(store, gc, func() (string, error) { return boundRepo, nil }),
+			AuthConfig:    cfg.Authentication(),
+			GitClient:     gc,
+			Cwd:           func() (string, error) { return boundRepo, nil },
+			EnvLookup:     cloneEnv,
+		})
+		require.NoError(t, err)
+		assert.True(t, cloneRes.Rewritten)
+		assert.Equal(t, "github-repo", cloneRes.SSHHost)
+
+		// Route upstream fetch SSH invocation from UNBOUND cloneTarget -> GH_IDENTITY_SSH_IDENTITY hands off github-repo!
+		fetchCmd := findGitSubcmd(t, cmds, "fetch")
+		fetchEnv := envSliceLookup(fetchCmd.env)
+		hintVal, hasHint := fetchEnv(identity.EnvIdentitySSHIdentity)
+		require.True(t, hasHint)
+		assert.Equal(t, "repo-ssh", hintVal)
+
+		fetchRes, err := identity.RouteSSHInvocation(t.Context(), identity.SSHRouteOptions{
+			Args:          []string{"git@github.com", "git-upload-pack 'unbound-upstream/app.git'"},
+			Store:         store,
+			ScopeProvider: identity.NewScopeProvider(store, gc, func() (string, error) { return cloneTarget, nil }),
+			AuthConfig:    cfg.Authentication(),
+			GitClient:     gc,
+			Cwd:           func() (string, error) { return cloneTarget, nil },
+			EnvLookup:     fetchEnv,
+		})
+		require.NoError(t, err)
+		assert.True(t, fetchRes.Rewritten)
+		assert.Equal(t, "github-repo", fetchRes.SSHHost)
+	})
+
+	t.Run("fork upstream with distinct owner binding uses upstream SSH alias instead of fork identity", func(t *testing.T) {
+		cmds, err := runForkClone(t, unboundDir, "fork-org", "upstream-org")
+		require.NoError(t, err)
+
+		cloneCmd := findGitSubcmd(t, cmds, "clone")
+		cloneRes, err := identity.RouteSSHInvocation(t.Context(), identity.SSHRouteOptions{
+			Args:          []string{"git@github.com", "git-upload-pack 'fork-org/app.git'"},
+			Store:         store,
+			ScopeProvider: identity.NewScopeProvider(store, gc, func() (string, error) { return unboundDir, nil }),
+			AuthConfig:    cfg.Authentication(),
+			GitClient:     gc,
+			Cwd:           func() (string, error) { return unboundDir, nil },
+			EnvLookup:     envSliceLookup(cloneCmd.env),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "github-fork", cloneRes.SSHHost)
+
+		fetchCmd := findGitSubcmd(t, cmds, "fetch")
+		fetchEnv := envSliceLookup(fetchCmd.env)
+		hintVal, _ := fetchEnv(identity.EnvIdentitySSHIdentity)
+		assert.Empty(t, hintVal, "upstream binding must not be overridden by fork identity hint")
+
+		fetchRes, err := identity.RouteSSHInvocation(t.Context(), identity.SSHRouteOptions{
+			Args:          []string{"git@github.com", "git-upload-pack 'upstream-org/app.git'"},
+			Store:         store,
+			ScopeProvider: identity.NewScopeProvider(store, gc, func() (string, error) { return cloneTarget, nil }),
+			AuthConfig:    cfg.Authentication(),
+			GitClient:     gc,
+			Cwd:           func() (string, error) { return cloneTarget, nil },
+			EnvLookup:     fetchEnv,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "github-upstream", fetchRes.SSHHost)
+	})
+
+	t.Run("fork upstream with HTTPS-only owner binding fails closed instead of using fork SSH identity", func(t *testing.T) {
+		cmds, err := runForkClone(t, unboundDir, "fork-org", "upstream-https-org")
+		require.ErrorContains(t, err, `identity "upstream-https" has no SSH host alias`)
+		for _, c := range cmds {
+			for _, a := range c.args {
+				assert.NotEqual(t, "fetch", a, "upstream git fetch must not execute when upstream binding lacks --ssh-host")
+			}
+		}
 	})
 }

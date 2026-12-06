@@ -200,12 +200,22 @@ func TestRouteSSHInvocationIsolationAndPrecedence(t *testing.T) {
 		assert.Equal(t, []string{"-o", "SendEnv=GIT_PROTOCOL", "git@github-work", "git-upload-pack 'any/app.git'"}, res.Args)
 	})
 
-	t.Run("passes unbound non-GitHub host through unchanged", func(t *testing.T) {
+	t.Run("passes unbound non-GitHub host through unchanged even when an unused identity file is malformed", func(t *testing.T) {
+		corruptPath := store.IdentityPath("corrupt-unused")
+		require.NoError(t, os.WriteFile(corruptPath, []byte("[broken\n"), 0o600))
+		t.Cleanup(func() { _ = os.Remove(corruptPath) })
+
 		args := []string{"-o", "SendEnv=GIT_PROTOCOL", "git@gitlab.com", "git-upload-pack 'team/repo.git'"}
 		res, err := RouteSSHInvocation(ctx, makeOpts(workRepo, args, nil))
 		require.NoError(t, err)
 		assert.False(t, res.Rewritten)
 		assert.Equal(t, args, res.Args)
+
+		// Also passes through unchanged when GH_ACCOUNT is set for an unrelated host.
+		resWithAcc, err := RouteSSHInvocation(ctx, makeOpts(workRepo, args, map[string]string{"GH_ACCOUNT": "bob"}))
+		require.NoError(t, err)
+		assert.False(t, resWithAcc.Rewritten)
+		assert.Equal(t, args, resWithAcc.Args)
 	})
 
 	t.Run("owner binding routes matching owner remote and passes unbound fork remote through unchanged", func(t *testing.T) {
@@ -344,6 +354,16 @@ func TestRouteSSHInvocationIsolationAndPrecedence(t *testing.T) {
 			"GIT_SSH_VARIANT": "plink",
 		}))
 		require.ErrorContains(t, err, "unsupported GIT_SSH_VARIANT")
+
+		// Plink executables are rejected via both GIT_SSH and core.sshCommand / GH_IDENTITY_SSH_COMMAND.
+		_, err = RouteSSHInvocation(ctx, makeOpts(workRepo, []string{"git@github.com"}, map[string]string{
+			"GIT_SSH": "plink.exe",
+		}))
+		require.ErrorContains(t, err, "unsupported")
+		_, err = RouteSSHInvocation(ctx, makeOpts(workRepo, []string{"git@github.com"}, map[string]string{
+			EnvIdentitySSHCommand: "plink",
+		}))
+		require.ErrorContains(t, err, "unsupported")
 
 		// Compatible pre-include global core.sshCommand is chained when no env command is set.
 		prevGlobal, readErr := os.ReadFile(globalGitCfg)

@@ -455,12 +455,12 @@ func RouteSSHInvocation(ctx context.Context, opts SSHRouteOptions) (SSHRouteResu
 		translator = ghssh.NewTranslator()
 	}
 
-	allIDs, listErr := loadAllIdentitiesIfStore(opts.Store)
-	if listErr != nil {
-		return SSHRouteResult{}, listErr
-	}
+	// Read only referenced bound identities first (never scanning unrelated or
+	// malformed unused files in identities/) so unbound hosts like gitlab.com
+	// pass through unchanged even if an unused identity file is corrupted.
+	boundIDs := loadBoundIdentitiesBestEffort(opts.Store)
 
-	canonicalHost, ok := canonicalizeSSHDestHost(parsed.host, translator, allIDs)
+	canonicalHost, ok := canonicalizeSSHDestHost(parsed.host, translator, boundIDs)
 	if !ok {
 		return passThrough(), nil
 	}
@@ -480,7 +480,7 @@ func RouteSSHInvocation(ctx context.Context, opts SSHRouteOptions) (SSHRouteResu
 	// rather than falling back to OpenSSH's default key. Unbound hosts and
 	// unbound remotes still pass through unchanged.
 	if envTokenVar, hasEnvToken := authoritativeEnvTokenVarForSSH(opts.AuthConfig, canonicalHost, envLookup); hasEnvToken {
-		if envAccount != "" && isKnownSSHHost(canonicalHost, opts.AuthConfig, allIDs) {
+		if envAccount != "" && isKnownSSHHost(canonicalHost, opts.AuthConfig, boundIDs) {
 			return SSHRouteResult{}, fmt.Errorf(
 				"environment token (%s) overrides HTTP authentication for %s and cannot be applied to SSH; unset %s or use HTTPS remotes",
 				envTokenVar, canonicalHost, envTokenVar,
@@ -523,11 +523,15 @@ func RouteSSHInvocation(ctx context.Context, opts SSHRouteOptions) (SSHRouteResu
 	// 2. Explicit GH_ACCOUNT invocation override selects the matching logged-in
 	// identity with SSHHost != "" for (canonicalHost, GH_ACCOUNT) on known hosts.
 	if envAccount != "" {
-		if !isKnownSSHHost(canonicalHost, opts.AuthConfig, allIDs) {
+		if !isKnownSSHHost(canonicalHost, opts.AuthConfig, boundIDs) {
 			res := passThrough()
 			res.OriginalHost = parsed.host
 			res.CanonicalHost = canonicalHost
 			return res, nil
+		}
+		allIDs, listErr := loadAllIdentitiesIfStore(opts.Store)
+		if listErr != nil {
+			return SSHRouteResult{}, listErr
 		}
 		return routeSSHForAccountOverride(underlyingCmd, opts.Args, parsed, canonicalHost, envAccount, opts.AuthConfig, allIDs)
 	}
@@ -552,6 +556,10 @@ func RouteSSHInvocation(ctx context.Context, opts SSHRouteOptions) (SSHRouteResu
 					Account: hintedID.Account,
 					Source:  authresolve.SourceFlag,
 				}
+			}
+			allIDs, listErr := loadAllIdentitiesIfStore(opts.Store)
+			if listErr != nil {
+				return SSHRouteResult{}, listErr
 			}
 			if err := checkSSHHostCollision(allIDs, hintedID); err != nil {
 				return SSHRouteResult{}, err
@@ -639,6 +647,10 @@ func RouteSSHInvocation(ctx context.Context, opts SSHRouteOptions) (SSHRouteResu
 		}
 	}
 
+	allIDs, listErr := loadAllIdentitiesIfStore(opts.Store)
+	if listErr != nil {
+		return SSHRouteResult{}, listErr
+	}
 	if err := checkSSHHostCollision(allIDs, id); err != nil {
 		return SSHRouteResult{}, err
 	}
@@ -652,6 +664,21 @@ func RouteSSHInvocation(ctx context.Context, opts SSHRouteOptions) (SSHRouteResu
 		SSHHost:       id.SSHHost,
 		Identity:      id.Name,
 	}, nil
+}
+
+func loadBoundIdentitiesBestEffort(store *Store) []Identity {
+	if store == nil {
+		return nil
+	}
+	snap, err := store.LoadSnapshotReadOnly()
+	if err != nil || len(snap.Identities) == 0 {
+		return nil
+	}
+	ids := make([]Identity, 0, len(snap.Identities))
+	for _, id := range snap.Identities {
+		ids = append(ids, id)
+	}
+	return ids
 }
 
 func loadAllIdentitiesIfStore(store *Store) ([]Identity, error) {

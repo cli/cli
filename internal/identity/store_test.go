@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/cli/cli/v2/git"
+	"github.com/cli/cli/v2/internal/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -2111,9 +2112,66 @@ func TestSSHHostStorageScopedRenderingAndInspect(t *testing.T) {
 		runGit(t, gitPath, repoDir, "remote", "add", "bad-443", "ssh://git@github.com:443/bad443/app.git")
 
 		gc := &git.Client{GitPath: gitPath}
-		owners, err := RepoSSHRemoteOwners(t.Context(), gc, repoDir, "github.com", nil, mapSSHTranslator{})
+		owners, err := RepoSSHRemoteOwners(t.Context(), gc, repoDir, "github.com", "")
 		require.NoError(t, err)
 		assert.Equal(t, []string{"owner22", "owner443", "ownerscp"}, owners)
+	})
+
+	t.Run("SSH owner matching isolates each binding's own SSHHost alias in ScopeProvider and Explain", func(t *testing.T) {
+		git.IsolateConfig(t)
+		gitPath, err := exec.LookPath("git")
+		require.NoError(t, err)
+		ctx := t.Context()
+
+		store, tmp, _ := newIsolatedTestStore(t)
+		gc := &git.Client{GitPath: gitPath, GhPath: "/usr/local/bin/gh"}
+		cfg, _ := config.NewIsolatedTestConfig(t, "")
+		_, err = cfg.Authentication().Login("github.com", "alice", "ALICE_TOK", "ssh", false)
+		require.NoError(t, err)
+		_, err = cfg.Authentication().Login("github.com", "bob", "BOB_TOK", "ssh", false)
+		require.NoError(t, err)
+		require.NoError(t, cfg.Authentication().SwitchUser("github.com", "alice"))
+
+		_, err = store.CreateIdentity(ctx, Identity{Name: "acme-work", Host: "github.com", Account: "bob", SSHHost: "github-work"})
+		require.NoError(t, err)
+		_, err = store.CreateIdentity(ctx, Identity{Name: "personal-home", Host: "github.com", Account: "alice", SSHHost: "github-home"})
+		require.NoError(t, err)
+		require.NoError(t, store.SetBinding(ctx, Binding{Identity: "acme-work", Host: "github.com", Kind: ScopeOwner, Path: "acme"}))
+		require.NoError(t, store.SetBinding(ctx, Binding{Identity: "personal-home", Host: "github.com", Kind: ScopeOwner, Path: "personal"}))
+
+		// Remote uses personal's alias (github-home) with acme's owner path: Git matches neither, so gh must match neither!
+		mismatchRepo := filepath.Join(tmp, "mismatch-alias")
+		require.NoError(t, os.MkdirAll(mismatchRepo, 0o755))
+		runGit(t, gitPath, mismatchRepo, "init", "-q")
+		runGit(t, gitPath, mismatchRepo, "remote", "add", "origin", "git@github-home:acme/app.git")
+
+		spMismatch := NewScopeProvider(store, gc, func() (string, error) { return mismatchRepo, nil })
+		_, matched, err := spMismatch.ResolveScope(ctx, "github.com")
+		require.NoError(t, err)
+		assert.False(t, matched, "acme binding must not match another binding's SSH alias (github-home)")
+
+		report, err := Explain(ctx, ExplainOptions{
+			Store:      store,
+			AuthConfig: cfg.Authentication(),
+			GitClient:  gc,
+			Cwd:        func() (string, error) { return mismatchRepo, nil },
+			Hostname:   "github.com",
+			EnvLookup:  func(string) (string, bool) { return "", false },
+		})
+		require.NoError(t, err)
+		assert.Equal(t, ExplainLevelActiveAccount, report.Effective.Source)
+
+		// Matching the binding's OWN alias (github-work + acme) DOES match acme-work.
+		matchRepo := filepath.Join(tmp, "match-alias")
+		require.NoError(t, os.MkdirAll(matchRepo, 0o755))
+		runGit(t, gitPath, matchRepo, "init", "-q")
+		runGit(t, gitPath, matchRepo, "remote", "add", "origin", "git@github-work:acme/app.git")
+
+		spMatch := NewScopeProvider(store, gc, func() (string, error) { return matchRepo, nil })
+		m, matched, err := spMatch.ResolveScope(ctx, "github.com")
+		require.NoError(t, err)
+		require.True(t, matched)
+		assert.Equal(t, "acme-work", m.Identity)
 	})
 
 	t.Run("FormatSSHCommandDisplay redacts env/unrecognized tokens and ParseUnderlyingSSHCommand validates prefixes and Windows escaped spaces", func(t *testing.T) {
@@ -2139,6 +2197,13 @@ func TestSSHHostStorageScopedRenderingAndInspect(t *testing.T) {
 		require.ErrorContains(t, err, "relative path")
 		_, err = parseUnderlyingSSHCommandFor(true, `.\ssh.exe`)
 		require.ErrorContains(t, err, "relative path")
+		// Known non-OpenSSH Plink executables are rejected.
+		for _, plinkCmd := range []string{"plink", "plink.exe", "/usr/bin/plink", "tortoiseplink", "TortoisePlink.exe"} {
+			_, err = parseUnderlyingSSHCommandFor(false, plinkCmd)
+			require.ErrorContains(t, err, "unsupported", plinkCmd)
+		}
+		_, err = parseUnderlyingSSHCommandFor(true, `C:\PuTTY\PLINK.EXE`)
+		require.ErrorContains(t, err, "unsupported")
 
 		// Windows backslash-escaped spaces are preserved cleanly.
 		toks, err := parseUnderlyingSSHCommandFor(true, `C:/Program\ Files/OpenSSH/ssh.exe -o BatchMode=yes`)

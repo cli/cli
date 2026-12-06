@@ -106,29 +106,34 @@ func parseUnderlyingSSHCommandFor(isWindows bool, raw string) ([]string, error) 
 	return tokens, nil
 }
 
-// validateSSHExecutablePath rejects relative executable paths containing a
-// path separator (such as "./ssh" or "bin/ssh") so an untrusted repository
-// checkout cannot hijack execution from cwd. Leading "~/" is expanded safely
-// against gitUserHomeDir and verified to be absolute.
+// validateSSHExecutablePath rejects known non-OpenSSH Plink binaries and
+// relative executable paths containing a path separator (such as "./ssh" or
+// "bin/ssh") so an untrusted repository checkout cannot hijack execution from
+// cwd. Leading "~/" is expanded safely against gitUserHomeDir and verified to
+// be absolute.
 func validateSSHExecutablePath(isWindows bool, exe string) (string, error) {
-	if !strings.ContainsAny(exe, `/\`) {
-		return exe, nil
-	}
-	if strings.HasPrefix(exe, "~/") || (isWindows && strings.HasPrefix(exe, `~\`)) {
-		home, err := gitUserHomeDir()
-		if err != nil || home == "" {
-			return "", errors.New("SSH command executable path cannot expand `~/`")
+	resolved := exe
+	if strings.ContainsAny(exe, `/\`) {
+		if strings.HasPrefix(exe, "~/") || (isWindows && strings.HasPrefix(exe, `~\`)) {
+			home, err := gitUserHomeDir()
+			if err != nil || home == "" {
+				return "", errors.New("SSH command executable path cannot expand `~/`")
+			}
+			expanded := filepath.Join(home, filepath.FromSlash(exe[2:]))
+			if !isAbsoluteSSHPath(isWindows, expanded) {
+				return "", errors.New("SSH command executable path must be absolute or a bare executable name")
+			}
+			resolved = expanded
+		} else if !isAbsoluteSSHPath(isWindows, exe) {
+			return "", errors.New("SSH command executable path cannot be a relative path")
 		}
-		expanded := filepath.Join(home, filepath.FromSlash(exe[2:]))
-		if !isAbsoluteSSHPath(isWindows, expanded) {
-			return "", errors.New("SSH command executable path must be absolute or a bare executable name")
-		}
-		return expanded, nil
 	}
-	if !isAbsoluteSSHPath(isWindows, exe) {
-		return "", errors.New("SSH command executable path cannot be a relative path")
+	base := strings.ToLower(path.Base(strings.ReplaceAll(resolved, `\`, "/")))
+	switch base {
+	case "plink", "plink.exe", "tortoiseplink", "tortoiseplink.exe":
+		return "", fmt.Errorf("SSH executable %q is unsupported; `gh auth git-ssh` requires an OpenSSH-compatible client", base)
 	}
-	return exe, nil
+	return resolved, nil
 }
 
 func isAbsoluteSSHPath(isWindows bool, p string) bool {

@@ -486,7 +486,7 @@ func Explain(ctx context.Context, opts ExplainOptions) (ExplainReport, error) {
 				matchesCwdOwner = true
 			}
 			if !matchesCwdOwner && boundID.SSHHost != "" {
-				if sshOwners, err := RepoSSHRemoteOwners(ctx, gitClient, cwdCanon, host, []string{boundID.SSHHost}, nil); err == nil && slices.ContainsFunc(sshOwners, func(o string) bool {
+				if sshOwners, err := RepoSSHRemoteOwners(ctx, gitClient, cwdCanon, host, boundID.SSHHost); err == nil && slices.ContainsFunc(sshOwners, func(o string) bool {
 					return strings.EqualFold(o, normOwner)
 				}) {
 					matchesCwdOwner = true
@@ -858,26 +858,26 @@ func evalOwnerBindingLevel(
 			}
 		}
 	}
-	var sshAliases []string
 	hasSSHOwnerBinding := false
 	for _, b := range ownerBindings {
 		if id, ok := snap.Identities[b.Identity]; ok && id.SSHHost != "" {
 			hasSSHOwnerBinding = true
-			if !slices.Contains(sshAliases, id.SSHHost) {
-				sshAliases = append(sshAliases, id.SSHHost)
-			}
+			break
 		}
 	}
 	if hasSSHOwnerBinding {
-		if sshOwners, sshErr := RepoSSHRemoteOwners(ctx, gitClient, cwdCanon, host, sshAliases, nil); sshErr == nil {
-			for _, ro := range sshOwners {
-				for _, b := range ownerBindings {
-					id, ok := snap.Identities[b.Identity]
-					if !ok || id.SSHHost == "" {
-						continue
-					}
-					if strings.EqualFold(b.Path, ro) {
-						addMatch(b)
+		if fetchURLs, fetchErr := readRepoFetchRemoteURLs(ctx, gitClient, cwdCanon); fetchErr == nil {
+			for _, b := range ownerBindings {
+				id, ok := snap.Identities[b.Identity]
+				if !ok || id.SSHHost == "" {
+					continue
+				}
+				if sshOwners, sshErr := RepoSSHRemoteOwnersForURLs(fetchURLs, host, id.SSHHost); sshErr == nil {
+					for _, ro := range sshOwners {
+						if strings.EqualFold(b.Path, ro) {
+							addMatch(b)
+							break
+						}
 					}
 				}
 			}
