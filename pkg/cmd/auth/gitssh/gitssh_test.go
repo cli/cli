@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/cli/cli/v2/git"
@@ -127,6 +128,9 @@ func TestGitSSHRun(t *testing.T) {
 	_, err = cfg.Authentication().Login("github.com", "bob", "BOB_TOK", "ssh", false)
 	require.NoError(t, err)
 
+	customWrapper := filepath.ToSlash(filepath.Join(tmp, "secret", "custom-wrapper"))
+	quotedCustomWrapper := "'" + strings.ReplaceAll(customWrapper, "'", `'\''`) + "'"
+
 	tests := []struct {
 		name         string
 		cwd          string
@@ -173,9 +177,9 @@ func TestGitSSHRun(t *testing.T) {
 			name:       "sanitizes unrecognized executable name in start error",
 			cwd:        boundRepo,
 			args:       []string{"git@github.com", "git-upload-pack 'acme/app.git'"},
-			env:        map[string]string{identity.EnvIdentitySSHCommand: "/secret/custom-wrapper"},
+			env:        map[string]string{identity.EnvIdentitySSHCommand: quotedCustomWrapper},
 			execErr:    exec.ErrNotFound,
-			wantExe:    "/secret/custom-wrapper",
+			wantExe:    customWrapper,
 			wantErr:    cmdutil.SilentError,
 			wantStderr: "could not start <configured command>: executable not found",
 		},
