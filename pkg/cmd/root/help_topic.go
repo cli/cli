@@ -335,8 +335,8 @@ var HelpTopics = []helpTopic{
 		name:  "multi-account",
 		short: "Using multiple GitHub accounts with `gh`",
 		long: heredoc.Docf(`
-			Use multiple GitHub accounts with %[1]sgh%[1]s and HTTPS Git operations without
-			changing your global active account.
+			Use multiple GitHub accounts with %[1]sgh%[1]s and HTTPS or scoped SSH Git operations
+			without changing your global active account.
 
 			PRECEDENCE (HIGHEST TO LOWEST)
 
@@ -360,11 +360,13 @@ var HelpTopics = []helpTopic{
 			    for a single invocation.
 			  - %[1]sgh auth identity create|edit|list|view|delete|reset%[1]s: manage reusable named
 			    identities mapping an identity name to a host and account login, with
-			    optional scoped Git commit attribution (%[1]s--git-name%[1]s and %[1]s--git-email%[1]s).
-			    Use %[1]sedit%[1]s to update or %[1]s--clear-git%[1]s to remove Git attribution in place
-			    (host and account stay immutable), and %[1]sreset%[1]s to remove all managed
-			    identities, bindings, credential configs, and global Git config includes
-			    without modifying saved accounts or repository files.
+			    optional scoped Git commit attribution (%[1]s--git-name%[1]s and %[1]s--git-email%[1]s)
+			    and optional scoped SSH host alias (%[1]s--ssh-host <alias>%[1]s).
+			    Use %[1]sedit%[1]s to update or clear Git attribution (%[1]s--clear-git%[1]s) and SSH
+			    aliases (%[1]s--clear-ssh%[1]s) in place (host and account stay immutable), and
+			    %[1]sreset%[1]s to remove all managed identities, bindings, credential configs,
+			    and global Git config includes without modifying saved accounts or
+			    repository files.
 			  - %[1]sgh auth use <identity-or-account>%[1]s: bind an existing identity, or pass a
 			    logged-in account login directly to create and bind an identity automatically.
 			    Use %[1]s--directory <path>%[1]s for a directory tree, %[1]s--owner <owner>%[1]s for an
@@ -374,19 +376,30 @@ var HelpTopics = []helpTopic{
 			    to remove a binding, and %[1]s--override-git-credential-helper%[1]s to acknowledge
 			    overriding non-%[1]sgh%[1]s Git credential helpers non-interactively.
 
-			CORE HTTPS SCOPE AND REQUIREMENTS
+			HTTPS AND SCOPED SSH REQUIREMENTS
 
 			  - Core HTTPS bindings apply to HTTPS remotes only. Repositories with SSH
-			    remotes for the target host are refused without modifying configuration.
+			    remotes for the target host are refused unless the identity sets
+			    %[1]s--ssh-host <alias>%[1]s (matching a %[1]sHost%[1]s entry in %[1]s~/.ssh/config%[1]s).
+			  - Scoped SSH routing is strictly opt-in: %[1]scredentials/ssh/config.gitconfig%[1]s
+			    (setting %[1]score.sshCommand%[1]s to %[1]sgh auth git-ssh%[1]s and %[1]sssh.variant = ssh%[1]s) is
+			    created only when at least one bound identity sets %[1]s--ssh-host%[1]s and is
+			    included only inside matching %[1]s[includeIf]%[1]s blocks (never unscoped
+			    globally). Unbound repositories and non-bound SSH hosts are unaffected.
+			  - %[1]sgh repo clone%[1]s applies scoped SSH routing automatically over SSH when a
+			    matching identity configures %[1]s--ssh-host%[1]s; plain %[1]sgit clone git@...%[1]s runs
+			    before a repository %[1]s.git%[1]s directory exists, so use %[1]sgh repo clone%[1]s or the
+			    SSH alias directly when cloning.
 			  - Repository and directory bindings require Git 2.26 or newer. Opt-in
 			    owner bindings (%[1]s--owner%[1]s) require Git 2.36 or newer for
 			    %[1]shasconfig:remote.*.url:%[1]s.
 			  - Managed Git config files are stored under %[1]sGH_CONFIG_DIR%[1]s
-			    (%[1]sauth.gitconfig%[1]s, %[1]sidentities/<name>.gitconfig%[1]s, and
-			    %[1]scredentials/<host>.gitconfig%[1]s) and included from your global Git config.
-			    Owner bindings use a separate %[1]scredentials/owners/<host>.gitconfig%[1]s
-			    enabling %[1]suseHttpPath = true%[1]s only inside %[1]shasconfig:%[1]s blocks; HTTP
-			    request owner inspection runs only when owner bindings exist for that host.
+			    (%[1]sauth.gitconfig%[1]s, %[1]sidentities/<name>.gitconfig%[1]s,
+			    %[1]scredentials/<host>.gitconfig%[1]s, and when opted in,
+			    %[1]scredentials/owners/<host>.gitconfig%[1]s and %[1]scredentials/ssh/config.gitconfig%[1]s)
+			    and included from your global Git config. Owner bindings enable
+			    %[1]suseHttpPath = true%[1]s only inside %[1]shasconfig:%[1]s blocks; HTTP request owner
+			    inspection runs only when owner bindings exist for that host.
 			  - Optional Git commit attribution (%[1]s--git-name%[1]s, %[1]s--git-email%[1]s) is opt-in per
 			    identity and applies only inside bound scopes. When unset, existing Git
 			    %[1]suser.name%[1]s and %[1]suser.email%[1]s settings are untouched. Because Git's
@@ -396,20 +409,23 @@ var HelpTopics = []helpTopic{
 			    hosts cannot set conflicting Git attribution.
 			  - Existing non-%[1]sgh%[1]s Git credential helpers are neutralized inside bound scopes
 			    only after confirmation; unbound repositories are not modified.
-			  - Bound scopes fail closed when the bound account is logged out instead of
-			    falling back to the global active account.
+			  - Bound scopes fail closed when the bound account is logged out (or when a
+			    nested bound identity inside an SSH-enabled directory has no %[1]s--ssh-host%[1]s)
+			    instead of falling back to the global active account or wrong SSH key.
 		`, "`"),
 		example: heredoc.Doc(`
 			# Run one command with a specific logged-in account
 			$ gh --account work-user pr list
 
-			# Create a reusable named identity with optional Git commit attribution
+			# Create a reusable named identity with optional Git attribution and SSH alias
 			$ gh auth identity create work --hostname github.com --account work-user \
-			  --git-name "Ada Lovelace" --git-email ada@corp.example
+			  --git-name "Ada Lovelace" --git-email ada@corp.example --ssh-host github-work
 
-			# Update or clear Git attribution on an existing identity
+			# Update or clear Git attribution or SSH alias on an existing identity
 			$ gh auth identity edit work --git-email ada.lovelace@corp.example
 			$ gh auth identity edit work --clear-git
+			$ gh auth identity edit work --ssh-host github-work
+			$ gh auth identity edit work --clear-ssh
 
 			# Bind the current repository (auto-creating an identity when given a login)
 			$ gh auth use work-user

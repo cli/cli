@@ -97,8 +97,9 @@ func bindRun(ctx context.Context, opts *UseOptions) error {
 	}
 
 	// 3. Refuse repositories with SSH remotes targeting the identity's host
-	// across the main checkout and all linked worktrees before prompting or
-	// writing anything to disk.
+	// across the main checkout and all linked worktrees unless the identity
+	// opts into scoped SSH routing via --ssh-host. Even when --ssh-host is set,
+	// refuse gist.<host> SSH remotes because --ssh-host only routes resolvedID.Host.
 	if scopeKind == idstore.ScopeRepository {
 		detectSSH := opts.DetectSSHRemotes
 		if detectSSH == nil {
@@ -109,7 +110,18 @@ func bindRun(ctx context.Context, opts *UseOptions) error {
 			return err
 		}
 		if len(sshRemotes) > 0 {
-			return formatSSHRefusalError(resolvedID.Host, sshRemotes)
+			if resolvedID.SSHHost == "" {
+				return formatSSHRefusalError(resolvedID, autoCreate, sshRemotes)
+			}
+			var unsupportedRemotes []idstore.SSHRemote
+			for _, r := range sshRemotes {
+				if !strings.EqualFold(r.Host, resolvedID.Host) {
+					unsupportedRemotes = append(unsupportedRemotes, r)
+				}
+			}
+			if len(unsupportedRemotes) > 0 {
+				return formatUnsupportedSSHHostRefusalError(resolvedID, unsupportedRemotes)
+			}
 		}
 	}
 
@@ -163,6 +175,30 @@ func bindRun(ctx context.Context, opts *UseOptions) error {
 		}
 		fmt.Fprintln(opts.IO.ErrOut, "  Remove or update those Git config entries and retry. No configuration was modified.")
 		return cmdutil.SilentError
+	}
+
+	if resolvedID.SSHHost != "" {
+		inspectSSH := opts.InspectSSH
+		if inspectSSH == nil {
+			inspectSSH = idstore.InspectSSHConfig
+		}
+		sshReport, err := inspectSSH(ctx, store, opts.GitClient, idstore.InspectSSHOptions{
+			ScopeDirs:  inspectDirs,
+			GlobalOnly: scopeKind == idstore.ScopeOwner,
+			EnvLookup:  opts.EnvLookup,
+		})
+		if err != nil {
+			return err
+		}
+		if len(sshReport.Blocking) > 0 {
+			fmt.Fprintf(opts.IO.ErrOut, "%s Cannot bind %s with SSH host alias %q because conflicting Git SSH settings take precedence:\n",
+				cs.FailureIcon(), scopeKindLabel(scopeKind), resolvedID.SSHHost)
+			for _, issue := range sshReport.Blocking {
+				fmt.Fprintf(opts.IO.ErrOut, "  - [%s] %s = %s (%s): %s\n", issue.Scope, issue.Key, issue.Value, issue.Origin, issue.Reason)
+			}
+			fmt.Fprintln(opts.IO.ErrOut, "  Remove or update those Git SSH settings and retry. No configuration was modified.")
+			return cmdutil.SilentError
+		}
 	}
 
 	if len(report.Overridable) > 0 {
@@ -368,14 +404,31 @@ func detectSSHAcrossWorktrees(
 	return all, nil
 }
 
-func formatSSHRefusalError(host string, remotes []idstore.SSHRemote) error {
+func formatSSHRefusalError(id idstore.Identity, autoCreate bool, remotes []idstore.SSHRemote) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "cannot bind repository for %s because it uses SSH %s (Core HTTPS bindings do not route SSH remotes; no configuration was modified):",
-		host, pluralize(len(remotes), "remote", "remotes"))
+		id.Host, pluralize(len(remotes), "remote", "remotes"))
 	for _, r := range remotes {
 		fmt.Fprintf(&b, "\n  - %s (%s)", r.Name, idstore.SanitizeRemoteURL(r.URL))
 	}
-	b.WriteString("\nSwitch the remote URL to HTTPS to use Core HTTPS identity bindings.")
+	if autoCreate {
+		fmt.Fprintf(&b, "\nSwitch the remote URL to HTTPS, or create an identity with `--ssh-host <alias>` using `gh auth identity create %s --hostname %s --account %s --ssh-host <alias>`.",
+			id.Name, id.Host, id.Account)
+	} else {
+		fmt.Fprintf(&b, "\nSwitch the remote URL to HTTPS, or configure an SSH host alias with `gh auth identity edit %s --ssh-host <alias>`.",
+			id.Name)
+	}
+	return errors.New(b.String())
+}
+
+func formatUnsupportedSSHHostRefusalError(id idstore.Identity, remotes []idstore.SSHRemote) error {
+	var b strings.Builder
+	fmt.Fprintf(&b, "cannot bind repository for %s because it uses SSH %s on a separate host not routed by `--ssh-host` (no configuration was modified):",
+		id.Host, pluralize(len(remotes), "remote", "remotes"))
+	for _, r := range remotes {
+		fmt.Fprintf(&b, "\n  - %s (%s)", r.Name, idstore.SanitizeRemoteURL(r.URL))
+	}
+	fmt.Fprintf(&b, "\nSwitch the gist remote URL to HTTPS, or bind a separate identity explicitly targeting that host.")
 	return errors.New(b.String())
 }
 

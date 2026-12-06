@@ -1142,3 +1142,143 @@ func TestExplainOwnerBindingAndAmbiguity(t *testing.T) {
 		assert.Contains(t, strings.Join(report.Warnings, "\n"), "multiple owner bindings on github.com match")
 	})
 }
+
+func TestExplainScopedSSH(t *testing.T) {
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not found in PATH")
+	}
+	ctx := t.Context()
+	for _, k := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_ACCOUNT", "GIT_SSH_COMMAND", "GIT_SSH_VARIANT"} {
+		t.Setenv(k, "")
+	}
+
+	store, root, _ := newIsolatedTestStore(t)
+	gc := &git.Client{GitPath: gitPath, GhPath: "/usr/local/bin/gh"}
+	cfg, _ := config.NewIsolatedTestConfig(t, "")
+	_, err = cfg.Authentication().Login("github.com", "alice", "gho_alice", "ssh", false)
+	require.NoError(t, err)
+	_, err = cfg.Authentication().Login("github.com", "bob", "gho_bob", "ssh", false)
+	require.NoError(t, err)
+	require.NoError(t, cfg.Authentication().SwitchUser("github.com", "alice"))
+
+	_, err = store.CreateIdentity(ctx, Identity{Name: "work-ssh", Host: "github.com", Account: "bob", SSHHost: "github-work"})
+	require.NoError(t, err)
+	_, err = store.CreateIdentity(ctx, Identity{Name: "https-only", Host: "github.com", Account: "alice"})
+	require.NoError(t, err)
+
+	workDir := filepath.Join(root, "work")
+	sshRepo := filepath.Join(workDir, "ssh-app")
+	nestedHTTPS := filepath.Join(workDir, "nested-https")
+	ownerSSHRepo := filepath.Join(root, "owner-ssh-app")
+	for _, d := range []string{workDir, sshRepo, nestedHTTPS, ownerSSHRepo} {
+		require.NoError(t, os.MkdirAll(d, 0o755))
+	}
+	for _, r := range []string{sshRepo, nestedHTTPS, ownerSSHRepo} {
+		runGit(t, gitPath, r, "init", "-q")
+	}
+	runGit(t, gitPath, sshRepo, "remote", "add", "origin", "git@github.com:octo/app.git")
+	runGit(t, gitPath, nestedHTTPS, "remote", "add", "origin", "git@github.com:octo/nested.git")
+	runGit(t, gitPath, ownerSSHRepo, "remote", "add", "origin", "git@github.com:acme/service.git")
+
+	require.NoError(t, store.SetBinding(ctx, Binding{Identity: "work-ssh", Host: "github.com", Kind: ScopeDirectory, Path: workDir}))
+	require.NoError(t, store.SetBinding(ctx, Binding{Identity: "https-only", Host: "github.com", Kind: ScopeRepository, Path: filepath.Join(nestedHTTPS, ".git")}))
+	require.NoError(t, store.SetBinding(ctx, Binding{Identity: "work-ssh", Host: "github.com", Kind: ScopeOwner, Path: "acme"}))
+
+	makeOpts := func(dir string, env map[string]string) ExplainOptions {
+		return ExplainOptions{
+			Store:      store,
+			AuthConfig: cfg.Authentication(),
+			GitClient:  gc,
+			Cwd:        func() (string, error) { return dir, nil },
+			EnvLookup: func(k string) (string, bool) {
+				v, ok := env[k]
+				return v, ok
+			},
+			RepoRemoteHosts: func(ctx context.Context, client *git.Client, d string) ([]string, error) {
+				return RepoRemoteHostsWithTranslator(ctx, client, d, mapSSHTranslator{})
+			},
+			DetectSSHRemotes: func(ctx context.Context, client *git.Client, d, h string) ([]SSHRemote, error) {
+				return DetectSSHRemotesWithTranslator(ctx, client, d, h, mapSSHTranslator{})
+			},
+		}
+	}
+
+	t.Run("SSH-enabled binding reports SSHHost, managed SSHCommand, and zero refusal warnings", func(t *testing.T) {
+		report, err := Explain(ctx, makeOpts(sshRepo, nil))
+		require.NoError(t, err)
+		assert.Equal(t, "github-work", report.Effective.SSHHost)
+		require.NotNil(t, report.Git.SSHCommand)
+		assert.Equal(t, "gh auth git-ssh", report.Git.SSHCommand.Value)
+		assert.True(t, report.Git.SSHCommand.IsGH)
+		require.NotNil(t, report.Git.SSHVariant)
+		assert.Equal(t, "ssh", report.Git.SSHVariant.Value)
+		require.Len(t, report.Git.SSHRemotes, 1)
+		assert.Empty(t, report.Git.BlockingConflicts)
+		assert.Empty(t, report.Warnings)
+	})
+
+	t.Run("SSH-only repo matches SSH-enabled owner binding", func(t *testing.T) {
+		report, err := Explain(ctx, makeOpts(ownerSSHRepo, nil))
+		require.NoError(t, err)
+		assert.Equal(t, ExplainLevelOwnerBinding, report.Effective.Source)
+		assert.Equal(t, "work-ssh", report.Effective.Identity)
+		assert.Equal(t, "github-work", report.Effective.SSHHost)
+		require.NotNil(t, report.Git.SSHCommand)
+		assert.True(t, report.Git.SSHCommand.IsGH)
+		assert.Empty(t, report.Warnings)
+	})
+
+	t.Run("nested HTTPS-only repo inside SSH-enabled directory warns that SSH remotes fail closed", func(t *testing.T) {
+		report, err := Explain(ctx, makeOpts(nestedHTTPS, nil))
+		require.NoError(t, err)
+		assert.Equal(t, "https-only", report.Effective.Identity)
+		assert.Empty(t, report.Effective.SSHHost)
+		require.NotNil(t, report.Git.SSHCommand)
+		assert.True(t, report.Git.SSHCommand.IsGH)
+		assert.Contains(t, strings.Join(report.Warnings, "\n"), "SSH operations will fail closed")
+	})
+
+	t.Run("local core.sshCommand and GIT_SSH_COMMAND env override warn without leaking raw args", func(t *testing.T) {
+		runGit(t, gitPath, sshRepo, "config", "--local", "core.sshCommand", "ssh -i /secret/local_key")
+		t.Cleanup(func() {
+			_ = exec.Command(gitPath, "-C", sshRepo, "config", "--local", "--unset", "core.sshCommand").Run()
+		})
+		report, err := Explain(ctx, makeOpts(sshRepo, map[string]string{
+			"GIT_SSH_COMMAND": "ssh -i /secret/env_key",
+		}))
+		require.NoError(t, err)
+		require.NotEmpty(t, report.Git.BlockingConflicts)
+		joinedWarn := strings.Join(report.Warnings, "\n")
+		assert.Contains(t, joinedWarn, "GIT_SSH_COMMAND")
+		assert.NotContains(t, joinedWarn, "/secret/local_key")
+		assert.NotContains(t, joinedWarn, "/secret/env_key")
+		for _, c := range report.Git.BlockingConflicts {
+			assert.NotContains(t, c.Value, "/secret/local_key")
+		}
+		// Overridden SSH remotes must never be labeled as routed.
+		for _, r := range report.Git.SSHRemotes {
+			assert.Empty(t, r.RoutedVia)
+		}
+	})
+
+	t.Run("per-remote RoutedVia distinguishes bound owner remote from unbound fork and gist remotes", func(t *testing.T) {
+		forkSSH := filepath.Join(root, "owner-ssh-fork")
+		require.NoError(t, os.MkdirAll(forkSSH, 0o755))
+		runGit(t, gitPath, forkSSH, "init", "-q")
+		runGit(t, gitPath, forkSSH, "remote", "add", "origin", "git@github.com:acme/app.git")
+		runGit(t, gitPath, forkSSH, "remote", "add", "upstream", "git@github.com:other-org/app.git")
+		runGit(t, gitPath, forkSSH, "remote", "add", "gist", "git@gist.github.com:123456.git")
+
+		report, err := Explain(ctx, makeOpts(forkSSH, nil))
+		require.NoError(t, err)
+		byName := map[string]ExplainSSHRemote{}
+		for _, r := range report.Git.SSHRemotes {
+			byName[r.Name] = r
+		}
+		assert.Equal(t, "github-work", byName["origin"].RoutedVia)
+		assert.Empty(t, byName["upstream"].RoutedVia)
+		assert.Empty(t, byName["gist"].RoutedVia)
+		assert.Contains(t, strings.Join(report.Warnings, "\n"), "separate host")
+	})
+}

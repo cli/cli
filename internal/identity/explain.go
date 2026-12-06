@@ -74,6 +74,7 @@ type ExplainEffective struct {
 	Source     string `json:"source"`
 	Account    string `json:"account,omitempty"`
 	Identity   string `json:"identity,omitempty"`
+	SSHHost    string `json:"sshHost,omitempty"`
 	EnvVar     string `json:"envVar,omitempty"`
 	ScopePath  string `json:"scopePath,omitempty"`
 	ConfigFile string `json:"configFile,omitempty"`
@@ -127,9 +128,10 @@ type ExplainGitConflict struct {
 
 // ExplainSSHRemote is a sanitized SSH remote targeting Host.
 type ExplainSSHRemote struct {
-	Name string `json:"name"`
-	URL  string `json:"url"`
-	Host string `json:"host"`
+	Name      string `json:"name"`
+	URL       string `json:"url"`
+	Host      string `json:"host"`
+	RoutedVia string `json:"routedVia,omitempty"`
 }
 
 // ExplainGitProvenance reports live observed Git credential configuration,
@@ -145,6 +147,8 @@ type ExplainGitProvenance struct {
 	UseHTTPPath            *ExplainGitEntry     `json:"useHttpPath,omitempty"`
 	UserName               *ExplainGitEntry     `json:"userName,omitempty"`
 	UserEmail              *ExplainGitEntry     `json:"userEmail,omitempty"`
+	SSHCommand             *ExplainGitEntry     `json:"sshCommand,omitempty"`
+	SSHVariant             *ExplainGitEntry     `json:"sshVariant,omitempty"`
 	CredentialHelpers      []ExplainGitEntry    `json:"credentialHelpers,omitempty"`
 	ConditionalHelpers     []ExplainGitEntry    `json:"conditionalHelpers,omitempty"`
 	BlockingConflicts      []ExplainGitConflict `json:"blockingConflicts,omitempty"`
@@ -458,6 +462,13 @@ func Explain(ctx context.Context, opts ExplainOptions) (ExplainReport, error) {
 	bindingGoverns := effective.Source == ExplainLevelRepositoryBinding ||
 		effective.Source == ExplainLevelDirectoryBinding ||
 		effective.Source == ExplainLevelOwnerBinding
+	var boundID Identity
+	if hasBinding {
+		boundID = snap.Identities[boundIdentity]
+		if bindingGoverns && boundID.SSHHost != "" {
+			report.Effective.SSHHost = boundID.SSHHost
+		}
+	}
 	ownerGoverns := effective.Source == ExplainLevelOwnerBinding
 	boundOwner := ""
 	if ownerGoverns {
@@ -467,23 +478,42 @@ func Explain(ctx context.Context, opts ExplainOptions) (ExplainReport, error) {
 	if normOwner != "" && ownerGoverns {
 		if !scope.InRepo {
 			ownerGlobalOnly = true
-		} else if remoteOwners, err := RepoHTTPSRemoteOwners(ctx, gitClient, cwdCanon, host); err != nil || !slices.ContainsFunc(remoteOwners, func(o string) bool {
-			return strings.EqualFold(o, normOwner)
-		}) {
-			ownerGlobalOnly = true
+		} else {
+			matchesCwdOwner := false
+			if remoteOwners, err := RepoHTTPSRemoteOwners(ctx, gitClient, cwdCanon, host); err == nil && slices.ContainsFunc(remoteOwners, func(o string) bool {
+				return strings.EqualFold(o, normOwner)
+			}) {
+				matchesCwdOwner = true
+			}
+			if !matchesCwdOwner && boundID.SSHHost != "" {
+				if sshOwners, err := RepoSSHRemoteOwners(ctx, gitClient, cwdCanon, host, boundID.SSHHost); err == nil && slices.ContainsFunc(sshOwners, func(o string) bool {
+					return strings.EqualFold(o, normOwner)
+				}) {
+					matchesCwdOwner = true
+				}
+			}
+			if !matchesCwdOwner {
+				ownerGlobalOnly = true
+			}
 		}
 	}
-	var boundID Identity
-	if hasBinding {
-		boundID = snap.Identities[boundIdentity]
-	}
-	gitProv, gitWarnings, inheritedNameOrigin, inheritedEmailOrigin := inspectLiveGitProvenance(ctx, opts, store, gitClient, cwdCanon, host, scope, hasBinding, bindingGoverns, ownerGoverns, ownerGlobalOnly, boundOwner, boundIdentity, boundAccount, boundStatus, boundID)
+	gitProv, gitWarnings, inheritedNameOrigin, inheritedEmailOrigin := inspectLiveGitProvenance(ctx, opts, store, gitClient, envLookup, cwdCanon, host, scope, hasBinding, bindingGoverns, ownerGoverns, ownerGlobalOnly, boundOwner, boundIdentity, boundAccount, boundStatus, boundID)
 	report.Git = gitProv
 	for _, w := range gitWarnings {
 		addWarning(w)
 	}
 	for _, w := range checkGitAttributionEnvOverrides(envLookup, hasBinding, boundID, inheritedNameOrigin, inheritedEmailOrigin) {
 		addWarning(w)
+	}
+	if hasBinding && boundID.SSHHost != "" {
+		if collisions, colErr := store.FindSSHHostCollisions(boundID); colErr == nil && len(collisions) > 0 {
+			for _, other := range collisions {
+				addWarning(fmt.Sprintf(
+					"SSH host alias %q on identity %q conflicts with identity %q (%s account %s); SSH routing will fail closed",
+					boundID.SSHHost, boundID.Name, other.Name, other.Host, other.Account,
+				))
+			}
+		}
 	}
 	report.Warnings = warnings
 	return report, nil
@@ -812,17 +842,44 @@ func evalOwnerBindingLevel(
 		matchedOwnerNames []string
 		matchedIdentities []string
 	)
+	addMatch := func(b Binding) {
+		matchedBindings = append(matchedBindings, b)
+		if !slices.Contains(matchedOwnerNames, b.Path) {
+			matchedOwnerNames = append(matchedOwnerNames, b.Path)
+		}
+		if !slices.Contains(matchedIdentities, b.Identity) {
+			matchedIdentities = append(matchedIdentities, b.Identity)
+		}
+	}
 	for _, ro := range remoteOwners {
 		for _, b := range ownerBindings {
-			if !strings.EqualFold(b.Path, ro) {
-				continue
+			if strings.EqualFold(b.Path, ro) {
+				addMatch(b)
 			}
-			matchedBindings = append(matchedBindings, b)
-			if !slices.Contains(matchedOwnerNames, b.Path) {
-				matchedOwnerNames = append(matchedOwnerNames, b.Path)
-			}
-			if !slices.Contains(matchedIdentities, b.Identity) {
-				matchedIdentities = append(matchedIdentities, b.Identity)
+		}
+	}
+	hasSSHOwnerBinding := false
+	for _, b := range ownerBindings {
+		if id, ok := snap.Identities[b.Identity]; ok && id.SSHHost != "" {
+			hasSSHOwnerBinding = true
+			break
+		}
+	}
+	if hasSSHOwnerBinding {
+		if fetchURLs, fetchErr := readRepoFetchRemoteURLs(ctx, gitClient, cwdCanon); fetchErr == nil {
+			for _, b := range ownerBindings {
+				id, ok := snap.Identities[b.Identity]
+				if !ok || id.SSHHost == "" {
+					continue
+				}
+				if sshOwners, sshErr := RepoSSHRemoteOwnersForURLs(fetchURLs, host, id.SSHHost); sshErr == nil {
+					for _, ro := range sshOwners {
+						if strings.EqualFold(b.Path, ro) {
+							addMatch(b)
+							break
+						}
+					}
+				}
 			}
 		}
 	}
@@ -1031,6 +1088,7 @@ func inspectLiveGitProvenance(
 	opts ExplainOptions,
 	store *Store,
 	gitClient *git.Client,
+	envLookup func(string) (string, bool),
 	cwdCanon, host string,
 	scope ExplainScope,
 	hasBinding, bindingGoverns, ownerGoverns, ownerGlobalOnly bool,
@@ -1092,6 +1150,8 @@ func inspectLiveGitProvenance(
 	var (
 		effectiveUser          *ExplainGitEntry
 		effectiveUseHTTPPath   *ExplainGitEntry
+		effectiveSSHCmd        *ExplainGitEntry
+		effectiveSSHVar        *ExplainGitEntry
 		effectiveGitUserName   *ExplainGitEntry
 		effectiveGitUserEmail  *ExplainGitEntry
 		lastManagedUserName    *ExplainGitEntry
@@ -1149,6 +1209,24 @@ func inspectLiveGitProvenance(
 			continue
 		case "committer.email":
 			effectiveCommitterMail = makeAttributionEntry("committer.email", e)
+			continue
+		case "core.sshcommand":
+			effectiveSSHCmd = &ExplainGitEntry{
+				Scope:  e.scope,
+				Origin: e.origin,
+				Key:    "core.sshCommand",
+				Value:  formatSSHCommandDisplayFor(isWindowsPlatform, e.value),
+				IsGH:   store.IsManagedOrigin(e.origin),
+			}
+			continue
+		case "ssh.variant":
+			effectiveSSHVar = &ExplainGitEntry{
+				Scope:  e.scope,
+				Origin: e.origin,
+				Key:    "ssh.variant",
+				Value:  strings.TrimSpace(e.value),
+				IsGH:   store.IsManagedOrigin(e.origin),
+			}
 			continue
 		}
 		if lowerKey := strings.ToLower(e.key); lowerKey == "credential.usehttppath" || lowerKey == "credential.https://"+host+".usehttppath" {
@@ -1222,6 +1300,12 @@ func inspectLiveGitProvenance(
 	prov.EffectiveUsername = effectiveUser
 	if effectiveUseHTTPPath != nil && (effectiveUseHTTPPath.IsGH || strings.EqualFold(effectiveUseHTTPPath.Value, "true")) && hasBinding {
 		prov.UseHTTPPath = effectiveUseHTTPPath
+	}
+	if effectiveSSHCmd != nil && (boundID.SSHHost != "" || effectiveSSHCmd.IsGH) {
+		prov.SSHCommand = effectiveSSHCmd
+		if effectiveSSHVar != nil {
+			prov.SSHVariant = effectiveSSHVar
+		}
 	}
 	prov.CredentialHelpers = hostHelpers
 	if len(conditionalHelpers) > 0 {
@@ -1404,11 +1488,131 @@ func inspectLiveGitProvenance(
 				host, len(report.Blocking), explainPluralize(len(report.Blocking), "entry", "entries"),
 			))
 		}
-	}
 
-	// Detect SSH remotes for host inside any repository (including bare repos and submodules),
-	// skipping unrelated cwd repositories when evaluating an explicit --owner globally.
-	if scope.InRepo && !ownerGlobalOnly {
+		// Inspect scoped SSH configuration conflicts whenever this identity
+		// opts into --ssh-host or inherits managed credentials/ssh/config.gitconfig.
+		var (
+			sshBlockingCount       int
+			hasBlockingSSHEnvIssue bool
+		)
+		if hasBinding && boundID.SSHHost != "" && !prov.AuthConfigIncluded {
+			warnings = append(warnings, fmt.Sprintf(
+				"identity %q sets SSH host alias %q, but `auth.gitconfig` is not included in global Git config",
+				boundID.Name, boundID.SSHHost,
+			))
+		}
+		if boundID.SSHHost != "" || (prov.SSHCommand != nil && prov.SSHCommand.IsGH) {
+			sshIssues := classifySSHConfigEntries(isWindowsPlatform, store, entries)
+			sshBlockingCount = len(sshIssues)
+			for _, issue := range sshIssues {
+				prov.BlockingConflicts = append(prov.BlockingConflicts, ExplainGitConflict{
+					Scope:  issue.Scope,
+					Origin: issue.Origin,
+					Key:    issue.Key,
+					Value:  issue.Value,
+					Reason: issue.Reason,
+				})
+			}
+			if len(sshIssues) > 0 {
+				warnings = append(warnings, fmt.Sprintf(
+					"conflicting Git SSH settings override `gh auth git-ssh` (%d blocking %s found)",
+					len(sshIssues), explainPluralize(len(sshIssues), "entry", "entries"),
+				))
+			}
+			for _, envIssue := range classifySSHEnvIssues(isWindowsPlatform, envLookup) {
+				hasBlockingSSHEnvIssue = true
+				warnings = append(warnings, fmt.Sprintf(
+					"%s (%s) is set in the environment: %s",
+					envIssue.Key, envIssue.Value, envIssue.Reason,
+				))
+			}
+		}
+
+		// Detect SSH remotes for host inside any repository (including bare repos and submodules),
+		// skipping unrelated cwd repositories when evaluating an explicit --owner globally.
+		if scope.InRepo && !ownerGlobalOnly {
+			detectSSH := opts.DetectSSHRemotes
+			if detectSSH == nil {
+				detectSSH = DetectSSHRemotes
+			}
+			if sshRemotes, sshErr := detectSSH(ctx, gitClient, cwdCanon, host); sshErr == nil && len(sshRemotes) > 0 {
+				sshActive := prov.SSHCommand != nil && prov.SSHCommand.IsGH && sshBlockingCount == 0 && !hasBlockingSSHEnvIssue
+				var (
+					allNames         []string
+					separateHostList []string
+					inactiveNames    []string
+				)
+				for _, r := range sshRemotes {
+					safeURL := SanitizeRemoteURL(r.URL)
+					label := fmt.Sprintf("%s (%s)", r.Name, safeURL)
+					allNames = append(allNames, label)
+
+					sameHost := strings.EqualFold(r.Host, host)
+					ownerMatches := !ownerGoverns
+					if ownerGoverns && sameHost {
+						if isAllowedSSHRemotePort(r.URL) {
+							if parsedURL, parseErr := git.ParseURL(r.URL); parseErr == nil {
+								if ro, ok := ExtractGitPathOwner(parsedURL.Path); ok && strings.EqualFold(ro, boundOwner) {
+									ownerMatches = true
+								}
+							}
+						}
+					}
+
+					routedVia := ""
+					if bindingGoverns && boundID.SSHHost != "" && sameHost && ownerMatches {
+						if sshActive {
+							routedVia = boundID.SSHHost
+						} else {
+							inactiveNames = append(inactiveNames, label)
+						}
+					} else if bindingGoverns && boundID.SSHHost != "" && !sameHost {
+						separateHostList = append(separateHostList, label)
+					}
+
+					prov.SSHRemotes = append(prov.SSHRemotes, ExplainSSHRemote{
+						Name:      r.Name,
+						URL:       safeURL,
+						Host:      r.Host,
+						RoutedVia: routedVia,
+					})
+				}
+
+				switch {
+				case bindingGoverns && boundID.SSHHost != "":
+					if len(separateHostList) > 0 {
+						warnings = append(warnings, fmt.Sprintf(
+							"SSH %s on a separate host (%s) will not be routed by `--ssh-host` for %s and will fail closed; switch gist remotes to HTTPS",
+							explainPluralize(len(separateHostList), "remote", "remotes"), strings.Join(separateHostList, ", "), host,
+						))
+					}
+					if len(inactiveNames) > 0 && sshBlockingCount == 0 && !hasBlockingSSHEnvIssue && prov.AuthConfigIncluded {
+						warnings = append(warnings, fmt.Sprintf(
+							"SSH %s detected for %s (%s), but managed `core.sshCommand` (`gh auth git-ssh`) is not active in this repository",
+							explainPluralize(len(inactiveNames), "remote", "remotes"), host, strings.Join(inactiveNames, ", "),
+						))
+					}
+				case bindingGoverns && boundID.SSHHost == "":
+					if prov.SSHCommand != nil && prov.SSHCommand.IsGH {
+						warnings = append(warnings, fmt.Sprintf(
+							"SSH %s detected for %s (%s), but identity %q has no `--ssh-host` alias; SSH operations will fail closed until you run `gh auth identity edit %s --ssh-host <alias>`",
+							explainPluralize(len(sshRemotes), "remote", "remotes"), host, strings.Join(allNames, ", "), boundIdentity, boundIdentity,
+						))
+					} else {
+						warnings = append(warnings, fmt.Sprintf(
+							"SSH %s detected for %s (%s); identity %q has no `--ssh-host` alias (set `--ssh-host <alias>` or switch remotes to HTTPS)",
+							explainPluralize(len(sshRemotes), "remote", "remotes"), host, strings.Join(allNames, ", "), boundIdentity,
+						))
+					}
+				default:
+					warnings = append(warnings, fmt.Sprintf(
+						"SSH %s detected for %s (%s); Core HTTPS bindings do not route SSH remotes unless an identity configures `--ssh-host`",
+						explainPluralize(len(sshRemotes), "remote", "remotes"), host, strings.Join(allNames, ", "),
+					))
+				}
+			}
+		}
+	} else if scope.InRepo && !ownerGlobalOnly {
 		detectSSH := opts.DetectSSHRemotes
 		if detectSSH == nil {
 			detectSSH = DetectSSHRemotes
@@ -1425,7 +1629,7 @@ func inspectLiveGitProvenance(
 				names = append(names, fmt.Sprintf("%s (%s)", r.Name, safeURL))
 			}
 			warnings = append(warnings, fmt.Sprintf(
-				"SSH %s detected for %s (%s); Core HTTPS bindings do not route SSH remotes",
+				"SSH %s detected for %s (%s); Core HTTPS bindings do not route SSH remotes unless an identity configures `--ssh-host`",
 				explainPluralize(len(sshRemotes), "remote", "remotes"), host, strings.Join(names, ", "),
 			))
 		}

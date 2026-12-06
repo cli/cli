@@ -25,3 +25,7 @@ func CanonicalizeFSPath(p string) (string, error) {
 func renameAtomic(tmpPath, targetPath string) error {
 	return os.Rename(tmpPath, targetPath)
 }
+
+func formatGitSSHCommandForOS(ghPath string) string {
+	return posixSingleQuote(ghPath) + " auth git-ssh"
+}

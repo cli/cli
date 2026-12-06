@@ -24,6 +24,9 @@ func TestNewCmdEdit(t *testing.T) {
 		wantGitEmail        string
 		wantGitEmailChanged bool
 		wantClearGit        bool
+		wantSSHHost         string
+		wantSSHHostChanged  bool
+		wantClearSSH        bool
 		expectedErrMsg      string
 	}{
 		{
@@ -39,7 +42,7 @@ func TestNewCmdEdit(t *testing.T) {
 		{
 			name:           "requires at least one edit flag",
 			input:          "work",
-			expectedErrMsg: "specify at least one of `--git-name`, `--git-email`, or `--clear-git`",
+			expectedErrMsg: "specify at least one of `--git-name`, `--git-email`, `--clear-git`, `--ssh-host`, or `--clear-ssh`",
 		},
 		{
 			name:           "clear-git mutually exclusive with git-name",
@@ -50,6 +53,21 @@ func TestNewCmdEdit(t *testing.T) {
 			name:           "clear-git mutually exclusive with git-email",
 			input:          `work --clear-git --git-email ada@corp.example`,
 			expectedErrMsg: "cannot use `--clear-git` with `--git-name` or `--git-email`",
+		},
+		{
+			name:           "clear-ssh mutually exclusive with ssh-host",
+			input:          `work --clear-ssh --ssh-host github-work`,
+			expectedErrMsg: "cannot use `--clear-ssh` with `--ssh-host`",
+		},
+		{
+			name:           "empty ssh-host directs to clear-ssh",
+			input:          `work --ssh-host=""`,
+			expectedErrMsg: "`--ssh-host` cannot be empty; use `--clear-ssh` to remove the SSH host alias",
+		},
+		{
+			name:           "invalid ssh-host rejected",
+			input:          `work --ssh-host "bad host"`,
+			expectedErrMsg: "may contain only ASCII letters",
 		},
 		{
 			name:           "empty git-name directs to clear-git",
@@ -110,6 +128,19 @@ func TestNewCmdEdit(t *testing.T) {
 			wantName:     "work",
 			wantClearGit: true,
 		},
+		{
+			name:               "sets ssh-host",
+			input:              `work --ssh-host github-work`,
+			wantName:           "work",
+			wantSSHHost:        "github-work",
+			wantSSHHostChanged: true,
+		},
+		{
+			name:         "clears ssh-host",
+			input:        `work --clear-ssh`,
+			wantName:     "work",
+			wantClearSSH: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -141,6 +172,9 @@ func TestNewCmdEdit(t *testing.T) {
 			assert.Equal(t, tt.wantGitEmail, gotOpts.GitEmail)
 			assert.Equal(t, tt.wantGitEmailChanged, gotOpts.GitEmailChanged)
 			assert.Equal(t, tt.wantClearGit, gotOpts.ClearGit)
+			assert.Equal(t, tt.wantSSHHost, gotOpts.SSHHost)
+			assert.Equal(t, tt.wantSSHHostChanged, gotOpts.SSHHostChanged)
+			assert.Equal(t, tt.wantClearSSH, gotOpts.ClearSSH)
 		})
 	}
 }
@@ -239,6 +273,86 @@ func TestEditRun(t *testing.T) {
 			wantUserSec: false,
 			wantStderr: []string{
 				"Cleared Git attribution on identity work",
+				"Applies to 1 bound scope.",
+			},
+		},
+		{
+			name: "sets and clears ssh-host on bound identity updating credentials/ssh/config.gitconfig",
+			existing: &idstore.Identity{
+				Name:    "work",
+				Host:    "github.com",
+				Account: "bob",
+			},
+			bindWorkDir: true,
+			opts: EditOptions{
+				Name:           "work",
+				SSHHost:        "github-work",
+				SSHHostChanged: true,
+			},
+			wantIdentity: &idstore.Identity{
+				Name:    "work",
+				Host:    "github.com",
+				Account: "bob",
+				SSHHost: "github-work",
+			},
+			wantStderr: []string{
+				"Updated identity work",
+				"SSH host:  github-work",
+				"~/.ssh/config",
+				"Applies to 1 bound scope.",
+			},
+		},
+		{
+			name: "edit --ssh-host refuses when bound scope has blocking SSH config override",
+			existing: &idstore.Identity{
+				Name:    "work",
+				Host:    "github.com",
+				Account: "bob",
+			},
+			bindWorkDir: true,
+			opts: EditOptions{
+				Name:           "work",
+				SSHHost:        "github-work",
+				SSHHostChanged: true,
+				EnvLookup: func(k string) (string, bool) {
+					if k == "GIT_SSH_COMMAND" {
+						return "ssh -i /secret/env-key", true
+					}
+					return "", false
+				},
+			},
+			wantErrIs: cmdutil.SilentError,
+			wantIdentity: &idstore.Identity{
+				Name:    "work",
+				Host:    "github.com",
+				Account: "bob",
+			},
+			wantStderr: []string{
+				"conflicting Git SSH settings take precedence in bound scopes",
+				"GIT_SSH_COMMAND",
+				"No configuration was modified.",
+			},
+		},
+		{
+			name: "clear-ssh removes sshHost and prunes credentials/ssh/config.gitconfig",
+			existing: &idstore.Identity{
+				Name:    "work",
+				Host:    "github.com",
+				Account: "bob",
+				SSHHost: "github-work",
+			},
+			bindWorkDir: true,
+			opts: EditOptions{
+				Name:     "work",
+				ClearSSH: true,
+			},
+			wantIdentity: &idstore.Identity{
+				Name:    "work",
+				Host:    "github.com",
+				Account: "bob",
+			},
+			wantStderr: []string{
+				"Cleared SSH host alias on identity work",
 				"Applies to 1 bound scope.",
 			},
 		},

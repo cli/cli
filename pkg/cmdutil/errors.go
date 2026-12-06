@@ -34,6 +34,15 @@ func (fe *FlagError) Unwrap() error {
 // SilentError is an error that triggers exit code 1 without any error messaging
 var SilentError = errors.New("SilentError")
 
+// SilentExitError triggers exit with Code without printing additional error messaging.
+type SilentExitError struct {
+	Code int
+}
+
+func (e *SilentExitError) Error() string {
+	return fmt.Sprintf("exit status %d", e.Code)
+}
+
 // CancelError signals user-initiated cancellation
 var CancelError = errors.New("CancelError")
 

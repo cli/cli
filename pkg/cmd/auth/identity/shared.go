@@ -21,6 +21,7 @@ var identityJSONFields = []string{
 	"host",
 	"loggedIn",
 	"name",
+	"sshHost",
 }
 
 type identityBindingExport struct {
@@ -34,6 +35,7 @@ type identityExport struct {
 	Account    string                  `json:"account"`
 	GitName    string                  `json:"gitName"`
 	GitEmail   string                  `json:"gitEmail"`
+	SSHHost    string                  `json:"sshHost"`
 	LoggedIn   bool                    `json:"loggedIn"`
 	ConfigPath string                  `json:"configPath"`
 	Bindings   []identityBindingExport `json:"bindings"`
@@ -66,6 +68,7 @@ func buildIdentityExport(store *idstore.Store, id idstore.Identity, bindings []i
 		Account:    id.Account,
 		GitName:    id.GitName,
 		GitEmail:   id.GitEmail,
+		SSHHost:    id.SSHHost,
 		LoggedIn:   loggedIn,
 		ConfigPath: store.IdentityPath(id.Name),
 		Bindings:   exportedBindings,

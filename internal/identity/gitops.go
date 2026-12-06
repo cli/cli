@@ -657,6 +657,108 @@ func RepoHTTPSRemoteOwners(ctx context.Context, gitClient *git.Client, repoDir, 
 	return owners, nil
 }
 
+// isSSH443Host reports whether h is GitHub's official SSH-over-443 endpoint
+// (ssh.github.com or ssh.<tenant>.ghe.com).
+func isSSH443Host(h string) bool {
+	lower := strings.ToLower(strings.TrimSpace(h))
+	if lower == "ssh.github.com" {
+		return true
+	}
+	if stripped, ok := strings.CutPrefix(lower, "ssh."); ok && ghauth.IsTenancy(stripped) {
+		return true
+	}
+	return false
+}
+
+// isAllowedSSHRemotePort checks explicit ports on ssh:// and git+ssh:// URLs
+// BEFORE git.ParseURL strips ports: omitted and :22 are allowed on normal
+// hosts, and :443 is allowed ONLY on ssh.github.com and ssh.<tenant>.ghe.com.
+func isAllowedSSHRemotePort(rawURL string) bool {
+	lower := strings.ToLower(strings.TrimSpace(rawURL))
+	if !strings.HasPrefix(lower, "ssh://") && !strings.HasPrefix(lower, "git+ssh://") {
+		// SCP-style URLs cannot carry an explicit port.
+		return true
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	port := parsed.Port()
+	if port == "" {
+		return true
+	}
+	n, convErr := strconv.Atoi(port)
+	if convErr != nil {
+		return false
+	}
+	if n == 22 {
+		return true
+	}
+	return n == 443 && isSSH443Host(parsed.Hostname())
+}
+
+// RepoSSHRemoteOwners returns the sorted unique normalized repository owners
+// across all SSH fetch remotes (`remote.<name>.url`, excluding `pushurl` to
+// match Git's `hasconfig:remote.*.url:`) targeting host, ssh.<host> (for
+// github.com and *.ghe.com tenancies), or sshHost in repoDir. Arbitrary
+// ~/.ssh/config aliases and aliases from other bindings are not matched so
+// owner discovery stays strictly aligned with Git's rendered hasconfig rules.
+// Remotes using non-default ports (anything other than omitted/:22, or :443 on
+// ssh.github.com / ssh.<tenant>.ghe.com) are ignored.
+func RepoSSHRemoteOwners(ctx context.Context, gitClient *git.Client, repoDir, host, sshHost string) ([]string, error) {
+	urls, err := readRepoFetchRemoteURLs(ctx, gitClient, repoDir)
+	if err != nil {
+		return nil, err
+	}
+	return RepoSSHRemoteOwnersForURLs(urls, host, sshHost)
+}
+
+// RepoSSHRemoteOwnersForURLs extracts the sorted unique normalized repository
+// owners from pre-read SSH fetch remote URLs matching ONLY host, ssh.<host>
+// (for github.com and *.ghe.com tenancies), or sshHost (matching Git's
+// ownerSSHIncludePatterns for a single binding).
+func RepoSSHRemoteOwnersForURLs(urls []string, host, sshHost string) ([]string, error) {
+	normHost, err := NormalizeHost(host)
+	if err != nil {
+		return nil, err
+	}
+	allowedHosts := map[string]struct{}{
+		normHost: {},
+	}
+	if strings.EqualFold(normHost, "github.com") || ghauth.IsTenancy(normHost) {
+		allowedHosts["ssh."+normHost] = struct{}{}
+	}
+	if trimmed := strings.TrimSpace(sshHost); trimmed != "" {
+		allowedHosts[strings.ToLower(trimmed)] = struct{}{}
+	}
+
+	seen := map[string]struct{}{}
+	var owners []string
+	for _, rawURL := range urls {
+		if !isAllowedSSHRemotePort(rawURL) {
+			continue
+		}
+		u, parseErr := git.ParseURL(rawURL)
+		if parseErr != nil || u.Scheme != "ssh" {
+			continue
+		}
+		if _, matched := allowedHosts[strings.ToLower(u.Hostname())]; !matched {
+			continue
+		}
+		owner, ok := ExtractGitPathOwner(u.Path)
+		if !ok {
+			continue
+		}
+		if _, exists := seen[owner]; exists {
+			continue
+		}
+		seen[owner] = struct{}{}
+		owners = append(owners, owner)
+	}
+	sort.Strings(owners)
+	return owners, nil
+}
+
 // readRepoFetchRemoteURLs reads configured `remote.<name>.url` fetch URLs for
 // repoDir (matching Git's `hasconfig:remote.*.url:` without including pushurl).
 func readRepoFetchRemoteURLs(ctx context.Context, gitClient *git.Client, repoDir string) ([]string, error) {

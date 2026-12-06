@@ -25,6 +25,7 @@ func TestNewCmdCreate(t *testing.T) {
 		wantAccount    string
 		wantGitName    string
 		wantGitEmail   string
+		wantSSHHost    string
 		expectedErrMsg string
 	}{
 		{
@@ -104,6 +105,26 @@ func TestNewCmdCreate(t *testing.T) {
 			tty:            false,
 			expectedErrMsg: "git email cannot contain control characters",
 		},
+		{
+			name:        "with optional ssh-host",
+			input:       `work --account bob --ssh-host github-work`,
+			tty:         false,
+			wantName:    "work",
+			wantAccount: "bob",
+			wantSSHHost: "github-work",
+		},
+		{
+			name:           "explicit empty ssh-host fails",
+			input:          `work --account bob --ssh-host=""`,
+			tty:            false,
+			expectedErrMsg: "`--ssh-host` cannot be empty",
+		},
+		{
+			name:           "invalid ssh-host with leading dash fails",
+			input:          `work --account bob --ssh-host=-oProxyCommand=evil`,
+			tty:            false,
+			expectedErrMsg: "must start with an ASCII letter or digit",
+		},
 	}
 
 	for _, tt := range tests {
@@ -139,6 +160,7 @@ func TestNewCmdCreate(t *testing.T) {
 			assert.Equal(t, tt.wantAccount, gotOpts.Account)
 			assert.Equal(t, tt.wantGitName, gotOpts.GitName)
 			assert.Equal(t, tt.wantGitEmail, gotOpts.GitEmail)
+			assert.Equal(t, tt.wantSSHHost, gotOpts.SSHHost)
 		})
 	}
 }
@@ -201,6 +223,32 @@ func TestCreateRun(t *testing.T) {
 				"Git email: ada@corp.example",
 				"Config file:",
 				"gh auth use work-git",
+			},
+		},
+		{
+			name: "creates identity with ssh-host and prints ssh config reminder and collision warning",
+			opts: CreateOptions{
+				Name:    "work-ssh",
+				Account: "bob",
+				SSHHost: "github-work",
+			},
+			accounts: []testAccount{
+				{host: "github.com", user: "alice", active: true},
+				{host: "github.com", user: "bob"},
+			},
+			existing: []idstore.Identity{
+				{Name: "other-alice", Host: "github.com", Account: "alice", SSHHost: "github-work"},
+			},
+			wantIdentity: &idstore.Identity{
+				Name:    "work-ssh",
+				Host:    "github.com",
+				Account: "bob",
+				SSHHost: "github-work",
+			},
+			wantStderr: []string{
+				"SSH host:  github-work",
+				"~/.ssh/config",
+				`already used by identity "other-alice"`,
 			},
 		},
 		{
