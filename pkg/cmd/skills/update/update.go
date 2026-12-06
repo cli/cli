@@ -300,6 +300,7 @@ func updateRun(opts *UpdateOptions) error {
 			resolved, resolveErr := discovery.ResolveRef(apiClient, s.repoHost, s.owner, s.repo, "")
 			if resolveErr != nil {
 				repoErrors[key] = true
+				lookupFailed = true
 				opts.IO.StopProgressIndicator()
 				fmt.Fprintf(opts.IO.ErrOut, "%s Skipping %s: could not resolve %s/%s: %v\n", cs.WarningIcon(), s.name, s.owner, s.repo, resolveErr)
 				startProgress()
@@ -310,6 +311,7 @@ func updateRun(opts *UpdateOptions) error {
 			skills, discoverErr := discovery.DiscoverSkills(apiClient, s.repoHost, s.owner, s.repo, resolved.SHA)
 			if discoverErr != nil {
 				repoErrors[key] = true
+				lookupFailed = true
 				opts.IO.StopProgressIndicator()
 				fmt.Fprintf(opts.IO.ErrOut, "%s Skipping %s: %v\n", cs.WarningIcon(), s.name, discoverErr)
 				startProgress()
