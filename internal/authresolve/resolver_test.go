@@ -3,13 +3,17 @@ package authresolve
 import (
 	"context"
 	"errors"
-	"fmt"
-	"io/fs"
+	"io"
+	"net/http"
+	"os"
+	"strings"
 	"testing"
 
+	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/internal/config"
 	"github.com/cli/cli/v2/internal/gh"
 	"github.com/cli/cli/v2/internal/keyring"
+	pkgauth "github.com/cli/cli/v2/pkg/auth"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -98,10 +102,6 @@ func (f *fakeAuthProvider) HostForAPIHost(apiHost string) (string, bool) {
 	return h, ok
 }
 
-func (f *fakeAuthProvider) TokenFromKeyring(_ string) (string, error) {
-	return "", keyring.ErrNotFound
-}
-
 func (f *fakeAuthProvider) Hosts() []string {
 	hosts := make([]string, 0, len(f.users))
 	for h := range f.users {
@@ -125,20 +125,22 @@ func (s *stubScopeProvider) ResolveScope(_ context.Context, host string) (ScopeM
 
 func TestResolverPrecedence(t *testing.T) {
 	tests := []struct {
-		name         string
-		auth         *fakeAuthProvider
-		selection    Selection
-		scope        *stubScopeProvider
-		host         string
-		readOnly     bool
-		wantHost     string
-		wantAccount  string
-		wantSource   Source
-		wantIdentity string
-		wantToken    string
-		wantWarnings []string
-		wantErrAs    any
-		wantErrSub   string
+		name            string
+		auth            *fakeAuthProvider
+		selection       Selection
+		scope           *stubScopeProvider
+		host            string
+		readOnly        bool
+		wantHost        string
+		wantAccount     string
+		wantSource      Source
+		wantIdentity    string
+		wantToken       string
+		wantWarnings    []string
+		wantErrAs       any
+		wantErrSub      string
+		wantMustAbort   bool
+		wantNonFatalErr string
 	}{
 		{
 			name: "falls back to saved active account",
@@ -173,7 +175,7 @@ func TestResolverPrecedence(t *testing.T) {
 			selection: Selection{Account: "bobwork", Source: SourceFlag},
 			scope: &stubScopeProvider{
 				matches: map[string]ScopeMatch{
-					"github.com": {Identity: "personal", Host: "github.com", Account: "alice", Source: SourceRepository},
+					"github.com": {Identity: "personal", Host: "github.com", Account: "alice", Source: SourceBindingRepository},
 				},
 			},
 			host:        "github.com",
@@ -232,9 +234,10 @@ func TestResolverPrecedence(t *testing.T) {
 					"github.com": {"alice": {Token: "tok-alice", Source: gh.TokenSourceKeyring}},
 				},
 			},
-			selection: Selection{Account: "ghost", Source: SourceFlag},
-			host:      "github.com",
-			wantErrAs: new(*AccountNotFoundError),
+			selection:     Selection{Account: "ghost", Source: SourceFlag},
+			host:          "github.com",
+			wantErrAs:     new(*AccountNotFoundError),
+			wantMustAbort: true,
 		},
 		{
 			name: "persistent scope binding overrides saved active account",
@@ -250,13 +253,13 @@ func TestResolverPrecedence(t *testing.T) {
 			},
 			scope: &stubScopeProvider{
 				matches: map[string]ScopeMatch{
-					"github.com": {Identity: "work", Host: "github.com", Account: "bob", Source: SourceDirectory, ScopePath: "/work"},
+					"github.com": {Identity: "work", Host: "github.com", Account: "bob", Source: SourceBindingDirectory, ScopePath: "/work"},
 				},
 			},
 			host:         "github.com",
 			wantHost:     "github.com",
 			wantAccount:  "bob",
-			wantSource:   SourceDirectory,
+			wantSource:   SourceBindingDirectory,
 			wantIdentity: "work",
 			wantToken:    "tok-bob",
 		},
@@ -271,11 +274,12 @@ func TestResolverPrecedence(t *testing.T) {
 			},
 			scope: &stubScopeProvider{
 				matches: map[string]ScopeMatch{
-					"github.com": {Identity: "work", Host: "github.com", Account: "bob", Source: SourceRepository, ScopePath: "/work/repo/.git"},
+					"github.com": {Identity: "work", Host: "github.com", Account: "bob", Source: SourceBindingRepository, ScopePath: "/work/repo/.git"},
 				},
 			},
-			host:      "github.com",
-			wantErrAs: new(*BoundAccountMissingError),
+			host:          "github.com",
+			wantErrAs:     new(*BoundAccountMissingError),
+			wantMustAbort: true,
 		},
 		{
 			name: "api_host resolves through canonical host when api_host has no direct config",
@@ -324,7 +328,7 @@ func TestResolverPrecedence(t *testing.T) {
 			},
 			scope: &stubScopeProvider{
 				matches: map[string]ScopeMatch{
-					"ghe.internal": {Identity: "work", Host: "github.com", Account: "bob", Source: SourceRepository},
+					"ghe.internal": {Identity: "work", Host: "github.com", Account: "bob", Source: SourceBindingRepository},
 				},
 			},
 			host:        "ghe.internal",
@@ -334,7 +338,7 @@ func TestResolverPrecedence(t *testing.T) {
 			wantToken:   "tok-ghe",
 		},
 		{
-			name: "transient refresh error retains usable token for bound account",
+			name: "transient refresh error retains usable token alongside non-fatal error for bound account",
 			auth: &fakeAuthProvider{
 				activeUsers: map[string]string{"github.com": "alice"},
 				users:       map[string][]string{"github.com": {"alice", "bob"}},
@@ -353,15 +357,16 @@ func TestResolverPrecedence(t *testing.T) {
 			},
 			scope: &stubScopeProvider{
 				matches: map[string]ScopeMatch{
-					"github.com": {Identity: "work", Host: "github.com", Account: "bob", Source: SourceRepository},
+					"github.com": {Identity: "work", Host: "github.com", Account: "bob", Source: SourceBindingRepository},
 				},
 			},
-			host:         "github.com",
-			wantHost:     "github.com",
-			wantAccount:  "bob",
-			wantSource:   SourceRepository,
-			wantIdentity: "work",
-			wantToken:    "tok-bob-stale",
+			host:            "github.com",
+			wantHost:        "github.com",
+			wantAccount:     "bob",
+			wantSource:      SourceBindingRepository,
+			wantIdentity:    "work",
+			wantToken:       "tok-bob-stale",
+			wantNonFatalErr: "temporary network error",
 		},
 		{
 			name: "expired refresh token fails closed for selected account",
@@ -381,9 +386,79 @@ func TestResolverPrecedence(t *testing.T) {
 					"github.com": {"bob": gh.ErrRefreshTokenInvalid},
 				},
 			},
-			selection: Selection{Account: "bob", Source: SourceFlag},
-			host:      "github.com",
-			wantErrAs: new(*ExpiredTokenError),
+			selection:     Selection{Account: "bob", Source: SourceFlag},
+			host:          "github.com",
+			wantErrAs:     new(*ExpiredTokenError),
+			wantMustAbort: true,
+		},
+		{
+			name: "invalid refresh token sentinel fails closed with ErrMustAbort",
+			auth: &fakeAuthProvider{
+				activeUsers: map[string]string{"github.com": "alice"},
+				users:       map[string][]string{"github.com": {"alice", "bob"}},
+				userTokens: map[string]map[string]gh.Credential{
+					"github.com": {
+						"alice": {Token: "tok-alice", Source: gh.TokenSourceKeyring},
+						"bob":   {Token: "tok-bob-stale", Source: gh.TokenSourceKeyring, RefreshToken: "rtok"},
+					},
+				},
+				userStatus: map[string]map[string]gh.RefreshStatus{
+					"github.com": {"bob": gh.RefreshStatusFailed},
+				},
+				userErr: map[string]map[string]error{
+					"github.com": {"bob": gh.ErrRefreshTokenInvalid},
+				},
+			},
+			selection:     Selection{Account: "bob", Source: SourceFlag},
+			host:          "github.com",
+			wantErrSub:    gh.ErrRefreshTokenInvalid.Error(),
+			wantMustAbort: true,
+		},
+		{
+			name: "keyring ErrNotFound during refresh discards stale token and aborts",
+			auth: &fakeAuthProvider{
+				activeUsers: map[string]string{"github.com": "alice"},
+				users:       map[string][]string{"github.com": {"alice", "bob"}},
+				userTokens: map[string]map[string]gh.Credential{
+					"github.com": {
+						"alice": {Token: "tok-alice", Source: gh.TokenSourceKeyring},
+						"bob":   {Token: "tok-bob-stale", Source: gh.TokenSourceKeyring, RefreshToken: "rtok"},
+					},
+				},
+				userStatus: map[string]map[string]gh.RefreshStatus{
+					"github.com": {"bob": gh.RefreshStatusFailed},
+				},
+				userErr: map[string]map[string]error{
+					"github.com": {"bob": keyring.ErrNotFound},
+				},
+			},
+			selection:     Selection{Account: "bob", Source: SourceFlag},
+			host:          "github.com",
+			wantErrSub:    keyring.ErrNotFound.Error(),
+			wantMustAbort: true,
+		},
+		{
+			name: "os ErrNotExist during refresh discards stale token and aborts",
+			auth: &fakeAuthProvider{
+				activeUsers: map[string]string{"github.com": "alice"},
+				users:       map[string][]string{"github.com": {"alice", "bob"}},
+				userTokens: map[string]map[string]gh.Credential{
+					"github.com": {
+						"alice": {Token: "tok-alice", Source: gh.TokenSourceKeyring},
+						"bob":   {Token: "tok-bob-stale", Source: gh.TokenSourceOAuthToken, RefreshToken: "rtok"},
+					},
+				},
+				userStatus: map[string]map[string]gh.RefreshStatus{
+					"github.com": {"bob": gh.RefreshStatusFailed},
+				},
+				userErr: map[string]map[string]error{
+					"github.com": {"bob": os.ErrNotExist},
+				},
+			},
+			selection:     Selection{Account: "bob", Source: SourceFlag},
+			host:          "github.com",
+			wantErrSub:    os.ErrNotExist.Error(),
+			wantMustAbort: true,
 		},
 		{
 			name: "read-only resolution never calls refresh",
@@ -424,43 +499,28 @@ func TestResolverPrecedence(t *testing.T) {
 			wantToken:  "",
 		},
 		{
-			name: "api_host preserves exact storage key without re-normalizing subdomain",
+			name: "gateway with no active token maps to owning host instead of gateway account",
 			auth: &fakeAuthProvider{
-				activeUsers:   map[string]string{"garage.github.com": "alice"},
-				users:         map[string][]string{"garage.github.com": {"alice", "bob"}},
-				apiHostToHost: map[string]string{"gateway.internal": "garage.github.com"},
+				activeUsers:   map[string]string{"gateway.internal": "broken", "github.com": "alice"},
+				users:         map[string][]string{"gateway.internal": {"broken", "bob"}, "github.com": {"alice", "bob"}},
+				apiHostToHost: map[string]string{"gateway.internal": "github.com"},
 				userTokens: map[string]map[string]gh.Credential{
-					"garage.github.com": {
-						"alice": {Token: "tok-garage-alice", Source: gh.TokenSourceKeyring},
-						"bob":   {Token: "tok-garage-bob", Source: gh.TokenSourceKeyring},
+					"gateway.internal": {"bob": {Token: "tok-gw-bob", Source: gh.TokenSourceKeyring}},
+					"github.com": {
+						"alice": {Token: "tok-alice", Source: gh.TokenSourceKeyring},
+						"bob":   {Token: "tok-gh-bob", Source: gh.TokenSourceKeyring},
 					},
 				},
 			},
 			selection:   Selection{Account: "bob", Source: SourceFlag},
 			host:        "gateway.internal",
-			wantHost:    "garage.github.com",
+			wantHost:    "github.com",
 			wantAccount: "bob",
 			wantSource:  SourceFlag,
-			wantToken:   "tok-garage-bob",
+			wantToken:   "tok-gh-bob",
 		},
 		{
-			name: "gateway with missing active keyring token falls back to api_host on active path",
-			auth: &fakeAuthProvider{
-				activeUsers:   map[string]string{"gateway.internal": "broken", "github.com": "alice"},
-				users:         map[string][]string{"gateway.internal": {"broken"}, "github.com": {"alice"}},
-				apiHostToHost: map[string]string{"gateway.internal": "github.com"},
-				userTokens: map[string]map[string]gh.Credential{
-					"github.com": {"alice": {Token: "tok-alice", Source: gh.TokenSourceKeyring}},
-				},
-			},
-			host:        "gateway.internal",
-			wantHost:    "github.com",
-			wantAccount: "alice",
-			wantSource:  SourceActive,
-			wantToken:   "tok-alice",
-		},
-		{
-			name: "blank stored token for selected account fails closed",
+			name: "blank stored token for selected account fails closed with ErrMustAbort",
 			auth: &fakeAuthProvider{
 				activeUsers: map[string]string{"github.com": "alice"},
 				users:       map[string][]string{"github.com": {"alice", "bob"}},
@@ -471,93 +531,24 @@ func TestResolverPrecedence(t *testing.T) {
 					},
 				},
 			},
-			selection:  Selection{Account: "bob", Source: SourceFlag},
-			host:       "github.com",
-			wantErrSub: "no usable token found",
+			selection:     Selection{Account: "bob", Source: SourceFlag},
+			host:          "github.com",
+			wantErrSub:    "no usable token found",
+			wantMustAbort: true,
 		},
 		{
-			name: "deleted credential on refresh reread fails closed rather than reusing stale token",
+			name: "scope provider error fails closed with ErrMustAbort",
 			auth: &fakeAuthProvider{
 				activeUsers: map[string]string{"github.com": "alice"},
-				users:       map[string][]string{"github.com": {"alice", "bob"}},
+				users:       map[string][]string{"github.com": {"alice"}},
 				userTokens: map[string]map[string]gh.Credential{
-					"github.com": {
-						"alice": {Token: "tok-alice", Source: gh.TokenSourceKeyring},
-						"bob":   {Token: "tok-bob-stale", Source: gh.TokenSourceKeyring, RefreshToken: "rtok"},
-					},
-				},
-				userStatus: map[string]map[string]gh.RefreshStatus{
-					"github.com": {"bob": gh.RefreshStatusFailed},
-				},
-				userErr: map[string]map[string]error{
-					"github.com": {"bob": keyring.ErrNotFound},
+					"github.com": {"alice": {Token: "tok-alice", Source: gh.TokenSourceKeyring}},
 				},
 			},
-			selection:  Selection{Account: "bob", Source: SourceFlag},
-			host:       "github.com",
-			wantErrSub: keyring.ErrNotFound.Error(),
-		},
-		{
-			name: "no-match scope provider keeps active-path fallback to api_host",
-			auth: &fakeAuthProvider{
-				activeUsers:   map[string]string{"gateway.internal": "broken", "github.com": "alice"},
-				users:         map[string][]string{"gateway.internal": {"broken", "bob"}, "github.com": {"alice"}},
-				apiHostToHost: map[string]string{"gateway.internal": "github.com"},
-				userTokens: map[string]map[string]gh.Credential{
-					"gateway.internal": {"bob": {Token: "tok-gw-bob", Source: gh.TokenSourceKeyring}},
-					"github.com":       {"alice": {Token: "tok-alice", Source: gh.TokenSourceKeyring}},
-				},
-			},
-			scope:       &stubScopeProvider{matches: map[string]ScopeMatch{}},
-			host:        "gateway.internal",
-			wantHost:    "github.com",
-			wantAccount: "alice",
-			wantSource:  SourceActive,
-			wantToken:   "tok-alice",
-		},
-		{
-			name: "emptied access token on refresh reread fails closed",
-			auth: &fakeAuthProvider{
-				activeUsers: map[string]string{"github.com": "alice"},
-				users:       map[string][]string{"github.com": {"alice", "bob"}},
-				userTokens: map[string]map[string]gh.Credential{
-					"github.com": {
-						"alice": {Token: "tok-alice", Source: gh.TokenSourceKeyring},
-						"bob":   {Token: "tok-bob-stale", Source: gh.TokenSourceKeyring, RefreshToken: "rtok"},
-					},
-				},
-				userStatus: map[string]map[string]gh.RefreshStatus{
-					"github.com": {"bob": gh.RefreshStatusFailed},
-				},
-				userErr: map[string]map[string]error{
-					"github.com": {"bob": errors.New("invalid refreshable credential: access token is empty")},
-				},
-			},
-			selection:  Selection{Account: "bob", Source: SourceFlag},
-			host:       "github.com",
-			wantErrSub: "access token is empty",
-		},
-		{
-			name: "config reload failure during refresh fails closed instead of sending cached token",
-			auth: &fakeAuthProvider{
-				activeUsers: map[string]string{"github.com": "alice"},
-				users:       map[string][]string{"github.com": {"alice", "bob"}},
-				userTokens: map[string]map[string]gh.Credential{
-					"github.com": {
-						"alice": {Token: "tok-alice", Source: gh.TokenSourceKeyring},
-						"bob":   {Token: "tok-bob-cached", Source: gh.TokenSourceKeyring, RefreshToken: "rtok"},
-					},
-				},
-				userStatus: map[string]map[string]gh.RefreshStatus{
-					"github.com": {"bob": gh.RefreshStatusFailed},
-				},
-				userErr: map[string]map[string]error{
-					"github.com": {"bob": fmt.Errorf("could not reload configuration: %w", fs.ErrPermission)},
-				},
-			},
-			selection:  Selection{Account: "bob", Source: SourceFlag},
-			host:       "github.com",
-			wantErrSub: "could not reload configuration",
+			scope:         &stubScopeProvider{err: errors.New("scope store unavailable")},
+			host:          "github.com",
+			wantErrSub:    "scope store unavailable",
+			wantMustAbort: true,
 		},
 		{
 			name: "host-qualified scope binding fails closed when sole host account is logged out",
@@ -568,27 +559,30 @@ func TestResolverPrecedence(t *testing.T) {
 						Identity:  "work",
 						Host:      "github.com",
 						Account:   "bob",
-						Source:    SourceRepository,
+						Source:    SourceBindingRepository,
 						ScopePath: "/work/repo/.git",
 					},
 				},
 			},
-			host:      "github.com",
-			wantErrAs: new(*BoundAccountMissingError),
+			host:          "github.com",
+			wantErrAs:     new(*BoundAccountMissingError),
+			wantMustAbort: true,
 		},
 		{
-			name:      "zero saved hosts rejects selected account on built-in github.com",
-			auth:      &fakeAuthProvider{},
-			selection: Selection{Account: "alice", Source: SourceFlag},
-			host:      "github.com",
-			wantErrAs: new(*AccountNotFoundError),
+			name:          "zero saved hosts rejects selected account on built-in github.com",
+			auth:          &fakeAuthProvider{},
+			selection:     Selection{Account: "alice", Source: SourceFlag},
+			host:          "github.com",
+			wantErrAs:     new(*AccountNotFoundError),
+			wantMustAbort: true,
 		},
 		{
-			name:      "zero saved hosts rejects selected account on tenancy ghe.com host",
-			auth:      &fakeAuthProvider{},
-			selection: Selection{Account: "alice", Source: SourceFlag},
-			host:      "acme.ghe.com",
-			wantErrAs: new(*AccountNotFoundError),
+			name:          "zero saved hosts rejects selected account on tenancy ghe.com host",
+			auth:          &fakeAuthProvider{},
+			selection:     Selection{Account: "alice", Source: SourceFlag},
+			host:          "acme.ghe.com",
+			wantErrAs:     new(*AccountNotFoundError),
+			wantMustAbort: true,
 		},
 		{
 			name:       "zero saved hosts keeps external gist.githubusercontent.com anonymous when override is set",
@@ -612,7 +606,7 @@ func TestResolverPrecedence(t *testing.T) {
 			wantToken:  "tok-env",
 		},
 		{
-			name: "malformed refresh response from server still verifies and reuses stored token",
+			name: "malformed refresh response from server preserves usable stored token with non-fatal error",
 			auth: &fakeAuthProvider{
 				activeUsers: map[string]string{"github.com": "alice"},
 				users:       map[string][]string{"github.com": {"alice", "bob"}},
@@ -629,12 +623,13 @@ func TestResolverPrecedence(t *testing.T) {
 					"github.com": {"bob": errors.New("the server returned an invalid credential: access token is empty")},
 				},
 			},
-			selection:   Selection{Account: "bob", Source: SourceFlag},
-			host:        "github.com",
-			wantHost:    "github.com",
-			wantAccount: "bob",
-			wantSource:  SourceFlag,
-			wantToken:   "tok-bob-usable",
+			selection:       Selection{Account: "bob", Source: SourceFlag},
+			host:            "github.com",
+			wantHost:        "github.com",
+			wantAccount:     "bob",
+			wantSource:      SourceFlag,
+			wantToken:       "tok-bob-usable",
+			wantNonFatalErr: "the server returned an invalid credential",
 		},
 	}
 
@@ -653,23 +648,34 @@ func TestResolverPrecedence(t *testing.T) {
 				err error
 			)
 			if tt.readOnly {
-				res, err = r.ResolveReadOnly(context.Background(), Target{Host: tt.host})
-			} else {
 				res, err = r.Resolve(context.Background(), Target{Host: tt.host})
+			} else {
+				res, err = r.ResolveWithRefresh(context.Background(), Target{Host: tt.host})
 			}
 
 			if tt.wantErrAs != nil {
 				require.Error(t, err)
 				require.ErrorAs(t, err, tt.wantErrAs)
+				if tt.wantMustAbort {
+					assert.ErrorIs(t, err, pkgauth.ErrMustAbort)
+				}
 				return
 			}
 			if tt.wantErrSub != "" {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tt.wantErrSub)
+				if tt.wantMustAbort {
+					assert.ErrorIs(t, err, pkgauth.ErrMustAbort)
+				}
 				return
 			}
 
-			require.NoError(t, err)
+			if tt.wantNonFatalErr != "" {
+				require.ErrorContains(t, err, tt.wantNonFatalErr)
+				assert.NotErrorIs(t, err, pkgauth.ErrMustAbort)
+			} else {
+				require.NoError(t, err)
+			}
 			assert.Equal(t, tt.wantHost, res.Host)
 			assert.Equal(t, tt.wantAccount, res.Account)
 			assert.Equal(t, tt.wantSource, res.Source)
@@ -687,55 +693,56 @@ func TestResolverPrecedence(t *testing.T) {
 	}
 }
 
-func TestResolverNilSafety(t *testing.T) {
-	var nilResolver *Resolver
-	assert.Nil(t, nilResolver.Warnings())
-	assert.Equal(t, Selection{}, nilResolver.Selection())
-	assert.Nil(t, nilResolver.ScopeProvider())
-	nilResolver.SetSelection(Selection{Account: "bob"})
-	nilResolver.SetScopeProvider(nil)
-	_, err := nilResolver.Resolve(context.Background(), Target{Host: "github.com"})
-	require.ErrorContains(t, err, "account resolver is not configured")
+func TestResolverAPIHostMatchesTrunkBehavior(t *testing.T) {
+	t.Run("GH_ENTERPRISE_TOKEN wins on gateway host matching trunk", func(t *testing.T) {
+		cfg, _ := config.NewIsolatedTestConfig(t, "")
+		_, err := cfg.Authentication().Login("github.com", "alice", "TOK_ALICE", "", false)
+		require.NoError(t, err)
+		_, err = cfg.Authentication().Login("github.com", "bob", "TOK_BOB", "", false)
+		require.NoError(t, err)
+		require.NoError(t, cfg.Authentication().SwitchUser("github.com", "alice"))
+		cfg.Set("github.com", "api_host", "gateway.internal")
 
-	emptyResolver := NewWithAuth(nil)
-	_, err = emptyResolver.Resolve(context.Background(), Target{Host: "github.com"})
-	require.ErrorContains(t, err, "account resolver is not configured")
+		t.Setenv("GH_ENTERPRISE_TOKEN", "TOK_GHE_ENV")
 
-	nilAuthResolver := NewWithAuth(func() (AuthProvider, error) { return nil, nil })
-	_, err = nilAuthResolver.Resolve(context.Background(), Target{Host: "github.com"})
-	require.ErrorContains(t, err, "authentication provider is nil")
-}
+		r := New(func() (gh.Config, error) { return cfg, nil })
+		r.SetSelection(Selection{Account: "bob", Source: SourceFlag})
 
-func TestResolverAPIHostNotHijackedByEnterpriseEnvToken(t *testing.T) {
-	cfg, _ := config.NewIsolatedTestConfig(t, "")
-	_, err := cfg.Authentication().Login("github.com", "alice", "TOK_ALICE", "", false)
-	require.NoError(t, err)
-	_, err = cfg.Authentication().Login("github.com", "bob", "TOK_BOB", "", false)
-	require.NoError(t, err)
-	require.NoError(t, cfg.Authentication().SwitchUser("github.com", "alice"))
-	cfg.Set("github.com", "api_host", "gateway.internal")
+		res, err := r.ResolveWithRefresh(context.Background(), Target{Host: "gateway.internal"})
+		require.NoError(t, err)
+		assert.Equal(t, "gateway.internal", res.Host)
+		assert.Equal(t, SourceEnvToken, res.Source)
+		assert.Equal(t, "TOK_GHE_ENV", res.Credential.Token)
+		assert.Equal(t, "GH_ENTERPRISE_TOKEN", res.Credential.Source)
+	})
 
-	// Exporting GH_ENTERPRISE_TOKEN must not hijack github.com's api_host gateway.
-	t.Setenv("GH_ENTERPRISE_TOKEN", "TOK_GHE_ENV")
+	t.Run("maps gateway to owning host for account selection and GH_TOKEN when gateway has no token", func(t *testing.T) {
+		cfg, _ := config.NewIsolatedTestConfig(t, "")
+		_, err := cfg.Authentication().Login("github.com", "alice", "TOK_ALICE", "", false)
+		require.NoError(t, err)
+		_, err = cfg.Authentication().Login("github.com", "bob", "TOK_BOB", "", false)
+		require.NoError(t, err)
+		require.NoError(t, cfg.Authentication().SwitchUser("github.com", "alice"))
+		cfg.Set("github.com", "api_host", "gateway.internal")
 
-	r := New(func() (gh.Config, error) { return cfg, nil })
-	r.SetSelection(Selection{Account: "bob", Source: SourceFlag})
+		r := New(func() (gh.Config, error) { return cfg, nil })
+		r.SetSelection(Selection{Account: "bob", Source: SourceFlag})
 
-	res, err := r.Resolve(context.Background(), Target{Host: "gateway.internal"})
-	require.NoError(t, err)
-	assert.Equal(t, "github.com", res.Host)
-	assert.Equal(t, "bob", res.Account)
-	assert.Equal(t, SourceFlag, res.Source)
-	assert.Equal(t, "TOK_BOB", res.Credential.Token)
+		res, err := r.ResolveWithRefresh(context.Background(), Target{Host: "gateway.internal"})
+		require.NoError(t, err)
+		assert.Equal(t, "github.com", res.Host)
+		assert.Equal(t, "bob", res.Account)
+		assert.Equal(t, SourceFlag, res.Source)
+		assert.Equal(t, "TOK_BOB", res.Credential.Token)
 
-	// When GH_TOKEN is also set, it applies cleanly to github.com through the gateway.
-	t.Setenv("GH_TOKEN", "TOK_GH_ENV")
-	res, err = r.Resolve(context.Background(), Target{Host: "gateway.internal"})
-	require.NoError(t, err)
-	assert.Equal(t, "github.com", res.Host)
-	assert.Equal(t, SourceEnvToken, res.Source)
-	assert.Equal(t, "TOK_GH_ENV", res.Credential.Token)
-	assert.Equal(t, "GH_TOKEN", res.Credential.Source)
+		t.Setenv("GH_TOKEN", "TOK_GH_ENV")
+		res, err = r.ResolveWithRefresh(context.Background(), Target{Host: "gateway.internal"})
+		require.NoError(t, err)
+		assert.Equal(t, "github.com", res.Host)
+		assert.Equal(t, SourceEnvToken, res.Source)
+		assert.Equal(t, "TOK_GH_ENV", res.Credential.Token)
+		assert.Equal(t, "GH_TOKEN", res.Credential.Source)
+	})
 }
 
 func TestResolverActivePathKeyringReadCount(t *testing.T) {
@@ -748,7 +755,7 @@ func TestResolverActivePathKeyringReadCount(t *testing.T) {
 			},
 		}
 		r := NewWithAuth(func() (AuthProvider, error) { return auth, nil })
-		res, err := r.Resolve(context.Background(), Target{Host: "github.com"})
+		res, err := r.ResolveWithRefresh(context.Background(), Target{Host: "github.com"})
 		require.NoError(t, err)
 		assert.Equal(t, "tok-alice", res.Credential.Token)
 		assert.Equal(t, 1, auth.tokenReadCalls)
@@ -764,55 +771,51 @@ func TestResolverActivePathKeyringReadCount(t *testing.T) {
 			},
 		}
 		r := NewWithAuth(func() (AuthProvider, error) { return auth, nil })
-		res, err := r.Resolve(context.Background(), Target{Host: "github.com"})
+		res, err := r.ResolveWithRefresh(context.Background(), Target{Host: "github.com"})
 		require.NoError(t, err)
 		assert.Equal(t, "tok-env", res.Credential.Token)
 		assert.Equal(t, 0, auth.tokenReadCalls)
 	})
 }
 
-func TestResolverAPIHostPreservesSubdomainStorageKeyOnActivePath(t *testing.T) {
-	t.Run("uses subdomain active user token instead of github.com token", func(t *testing.T) {
-		cfg, _ := config.NewIsolatedTestConfig(t, "")
-		_, err := cfg.Authentication().Login("github.com", "gh-user", "TOK_GITHUB", "", false)
-		require.NoError(t, err)
-		_, err = cfg.Authentication().Login("garage.github.com", "garage-user", "TOK_GARAGE", "", false)
-		require.NoError(t, err)
-		cfg.Set("garage.github.com", "api_host", "gateway.internal")
+type roundTripFunc func(*http.Request) (*http.Response, error)
 
-		r := New(func() (gh.Config, error) { return cfg, nil })
-		res, err := r.Resolve(context.Background(), Target{Host: "gateway.internal"})
-		require.NoError(t, err)
-		assert.Equal(t, "garage.github.com", res.Host)
-		assert.Equal(t, "garage-user", res.Account)
-		assert.Equal(t, SourceActive, res.Source)
-		assert.Equal(t, "TOK_GARAGE", res.Credential.Token)
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestResolverActiveTokenWithRefreshNoDoubleAPIHostHop(t *testing.T) {
+	cfg, _ := config.NewIsolatedTestConfig(t, "")
+	_, err := cfg.Authentication().Login("a.example", "alice", "TOK_A_ALICE", "", false)
+	require.NoError(t, err)
+	_, err = cfg.Authentication().Login("a.example", "bob", "TOK_A_BOB", "", false)
+	require.NoError(t, err)
+	require.NoError(t, cfg.Authentication().SwitchUser("a.example", "alice"))
+	cfg.Set("a.example", "api_host", "b.example")
+	cfg.Set("b.example", "api_host", "c.example")
+
+	r := New(func() (gh.Config, error) { return cfg, nil })
+	r.SetSelection(Selection{Account: "bob", Source: SourceFlag})
+
+	var gotAuth string
+	base := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		gotAuth = req.Header.Get("Authorization")
+		return &http.Response{StatusCode: http.StatusNoContent, Body: io.NopCloser(strings.NewReader(""))}, nil
 	})
+	client := &http.Client{Transport: api.AddAuthTokenHeaderWithRefresh(base, r)}
 
-	t.Run("missing subdomain credential never falls back to github.com plaintext token", func(t *testing.T) {
-		cfg, _ := config.NewIsolatedTestConfig(t, "")
-		_, err := cfg.Authentication().Login("github.com", "gh-user", "TOK_GITHUB", "", false)
-		require.NoError(t, err)
-		cfg.Set("garage.github.com", "api_host", "gateway.internal")
+	// Chained api_host c.example -> b.example -> a.example must NOT hop twice
+	// (matching trunk's single api_host hop).
+	reqC, err := http.NewRequest(http.MethodGet, "https://c.example/user", nil)
+	require.NoError(t, err)
+	_, err = client.Do(reqC)
+	require.NoError(t, err)
+	assert.Empty(t, gotAuth, "chained api_host must not hop twice to a.example")
 
-		r := New(func() (gh.Config, error) { return cfg, nil })
-		res, err := r.Resolve(context.Background(), Target{Host: "gateway.internal"})
-		require.NoError(t, err)
-		assert.Equal(t, "garage.github.com", res.Host)
-		assert.Empty(t, res.Credential.Token)
-	})
-
-	t.Run("legacy host-level subdomain oauth_token resolves by exact key", func(t *testing.T) {
-		cfg, _ := config.NewIsolatedTestConfig(t, "")
-		_, err := cfg.Authentication().Login("github.com", "gh-user", "TOK_GITHUB", "", false)
-		require.NoError(t, err)
-		cfg.Set("garage.github.com", "api_host", "gateway.internal")
-		cfg.Set("garage.github.com", "oauth_token", "TOK_GARAGE_LEGACY")
-
-		r := New(func() (gh.Config, error) { return cfg, nil })
-		res, err := r.Resolve(context.Background(), Target{Host: "gateway.internal"})
-		require.NoError(t, err)
-		assert.Equal(t, "garage.github.com", res.Host)
-		assert.Equal(t, "TOK_GARAGE_LEGACY", res.Credential.Token)
-	})
+	// Direct single hop b.example -> a.example resolves selected account bob cleanly.
+	reqB, err := http.NewRequest(http.MethodGet, "https://b.example/user", nil)
+	require.NoError(t, err)
+	_, err = client.Do(reqB)
+	require.NoError(t, err)
+	assert.Equal(t, "token TOK_A_BOB", gotAuth)
 }

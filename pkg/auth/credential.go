@@ -5,7 +5,14 @@
 // refresh remains internal to gh; this package deliberately exposes the credential shape alone.
 package auth
 
-import "time"
+import (
+	"errors"
+	"time"
+)
+
+// ErrMustAbort marks a token lookup failure that must abort the operation that needed the
+// token, rather than letting it continue with whatever token, if any, was returned.
+var ErrMustAbort = errors.New("credential lookup must abort")
 
 // RefreshStatus describes the outcome of attempting to refresh an authentication token.
 type RefreshStatus string

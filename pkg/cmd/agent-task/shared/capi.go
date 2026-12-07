@@ -40,11 +40,8 @@ func CapiClientFunc(f *cmdutil.Factory) func() (capi.CapiClient, error) {
 		}
 
 		// The CAPI client authenticates by setting the token header itself, which bypasses the base HTTP client's
-		// auto-refresh. Prefer AccountResolver when present so invocation overrides and bindings apply to CAPI too.
-		if f.AccountResolver != nil {
-			return capi.NewCAPIClientWithResolver(httpClient, f.AccountResolver, host, capiBaseURL), nil
-		}
-		return capi.NewCAPIClient(httpClient, authCfg, host, capiBaseURL), nil
+		// auto-refresh. Pass AccountResolver so invocation overrides, bindings, and auto-refresh apply to CAPI too.
+		return capi.NewCAPIClient(httpClient, f.AccountResolver, host, capiBaseURL), nil
 	}
 }
 

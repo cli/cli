@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -279,10 +280,20 @@ func TestNewHTTPClientRejectsConfigAndRefreshingConfig(t *testing.T) {
 	require.EqualError(t, err, "provide either Config or RefreshingConfig, not both")
 }
 
-type funcTokenResolver func(ctx context.Context, host string) (auth.Credential, error)
+type funcRefreshingConfig struct {
+	tokenFn   func(host string) (auth.Credential, auth.RefreshStatus, error)
+	apiHostFn func(host string) (string, bool)
+}
 
-func (f funcTokenResolver) ResolveToken(ctx context.Context, host string) (auth.Credential, error) {
-	return f(ctx, host)
+func (f funcRefreshingConfig) ActiveTokenWithRefresh(host string) (auth.Credential, auth.RefreshStatus, error) {
+	return f.tokenFn(host)
+}
+
+func (f funcRefreshingConfig) HostForAPIHost(host string) (string, bool) {
+	if f.apiHostFn == nil {
+		return "", false
+	}
+	return f.apiHostFn(host)
 }
 
 type closeRecordingBody struct {
@@ -295,24 +306,38 @@ func (b *closeRecordingBody) Close() error {
 	return nil
 }
 
-func TestNewHTTPClientTokenResolver(t *testing.T) {
-	t.Run("rejects combining TokenResolver with Config or RefreshingConfig", func(t *testing.T) {
-		resolver := funcTokenResolver(func(context.Context, string) (auth.Credential, error) {
-			return auth.Credential{}, nil
-		})
-		_, err := NewHTTPClient(HTTPClientOptions{
-			TokenResolver:    resolver,
-			RefreshingConfig: tinyConfig{},
-		})
-		require.EqualError(t, err, "provide at most one of Config, RefreshingConfig, or TokenResolver")
-
-		_, err = NewHTTPClient(HTTPClientOptions{
-			TokenResolver: resolver,
-			Config:        legacyConfig{},
-		})
-		require.EqualError(t, err, "provide at most one of Config, RefreshingConfig, or TokenResolver")
+func TestCredentialHost(t *testing.T) {
+	t.Run("returns request host without checking tokens when no api_host mapping exists", func(t *testing.T) {
+		checked := false
+		got := CredentialHost("github.com",
+			func(string) (string, bool) { return "", false },
+			func(string) bool {
+				checked = true
+				return false
+			},
+		)
+		assert.Equal(t, "github.com", got)
+		assert.False(t, checked)
 	})
 
+	t.Run("keeps request host when api_host has its own token", func(t *testing.T) {
+		got := CredentialHost("gateway.internal",
+			func(h string) (string, bool) { return "tenant.ghe.com", h == "gateway.internal" },
+			func(h string) bool { return h == "gateway.internal" },
+		)
+		assert.Equal(t, "gateway.internal", got)
+	})
+
+	t.Run("maps to owning host when api_host has no token of its own", func(t *testing.T) {
+		got := CredentialHost("gateway.internal",
+			func(h string) (string, bool) { return "tenant.ghe.com", h == "gateway.internal" },
+			func(string) bool { return false },
+		)
+		assert.Equal(t, "tenant.ghe.com", got)
+	})
+}
+
+func TestAddAuthTokenHeaderWithRefreshBehavior(t *testing.T) {
 	t.Run("attaches resolved token without mutating caller request or detaching trailers", func(t *testing.T) {
 		var gotAuth string
 		var gotTrailer http.Header
@@ -323,10 +348,12 @@ func TestNewHTTPClientTokenResolver(t *testing.T) {
 		}}
 
 		client := &http.Client{
-			Transport: AddAuthTokenHeaderWithResolver(base, funcTokenResolver(func(_ context.Context, host string) (auth.Credential, error) {
-				assert.Equal(t, "github.com", host)
-				return auth.Credential{Token: "RESOLVED-TOKEN"}, nil
-			})),
+			Transport: AddAuthTokenHeaderWithRefresh(base, funcRefreshingConfig{
+				tokenFn: func(host string) (auth.Credential, auth.RefreshStatus, error) {
+					assert.Equal(t, "github.com", host)
+					return auth.Credential{Token: "RESOLVED-TOKEN"}, auth.RefreshStatusUnnecessary, nil
+				},
+			}),
 		}
 
 		req, err := http.NewRequest("POST", "https://api.github.com/upload", strings.NewReader("payload"))
@@ -343,7 +370,7 @@ func TestNewHTTPClientTokenResolver(t *testing.T) {
 		assert.Equal(t, "abc123", gotTrailer.Get("X-Checksum"), "streaming trailer map must remain shared")
 	})
 
-	t.Run("propagates resolver error, closes request body, and skips transport", func(t *testing.T) {
+	t.Run("aborts request, closes body, and skips transport on ErrMustAbort", func(t *testing.T) {
 		called := false
 		base := &funcTripper{roundTrip: func(req *http.Request) (*http.Response, error) {
 			called = true
@@ -351,9 +378,11 @@ func TestNewHTTPClientTokenResolver(t *testing.T) {
 		}}
 
 		client := &http.Client{
-			Transport: AddAuthTokenHeaderWithResolver(base, funcTokenResolver(func(_ context.Context, _ string) (auth.Credential, error) {
-				return auth.Credential{}, fmt.Errorf("account not logged in")
-			})),
+			Transport: AddAuthTokenHeaderWithRefresh(base, funcRefreshingConfig{
+				tokenFn: func(_ string) (auth.Credential, auth.RefreshStatus, error) {
+					return auth.Credential{}, auth.RefreshStatusInapplicable, fmt.Errorf("account not logged in: %w", auth.ErrMustAbort)
+				},
+			}),
 		}
 
 		body := &closeRecordingBody{Reader: strings.NewReader("body")}
@@ -361,12 +390,66 @@ func TestNewHTTPClientTokenResolver(t *testing.T) {
 		require.NoError(t, err)
 
 		_, err = client.Do(req)
-		require.ErrorContains(t, err, "account not logged in")
-		assert.False(t, called, "request must not reach underlying transport on resolver error")
-		assert.True(t, body.closed, "request body must be closed on resolver error")
+		require.ErrorIs(t, err, auth.ErrMustAbort)
+		assert.False(t, called, "request must not reach underlying transport on ErrMustAbort")
+		assert.True(t, body.closed, "request body must be closed on ErrMustAbort")
 	})
 
-	t.Run("multi-hop redirect to external host never re-attaches credentials or invokes resolver", func(t *testing.T) {
+	t.Run("continues best effort on non-abort refresh error with usable token", func(t *testing.T) {
+		var gotAuth string
+		base := &funcTripper{roundTrip: func(req *http.Request) (*http.Response, error) {
+			gotAuth = req.Header.Get(authorization)
+			return &http.Response{StatusCode: http.StatusNoContent, Body: io.NopCloser(strings.NewReader(""))}, nil
+		}}
+
+		client := &http.Client{
+			Transport: AddAuthTokenHeaderWithRefresh(base, funcRefreshingConfig{
+				tokenFn: func(_ string) (auth.Credential, auth.RefreshStatus, error) {
+					return auth.Credential{Token: "STALE-USABLE-TOKEN"}, auth.RefreshStatusFailed, errors.New("temporary 500")
+				},
+			}),
+		}
+
+		req, err := http.NewRequest("GET", "https://api.github.com/items", nil)
+		require.NoError(t, err)
+
+		res, err := client.Do(req)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusNoContent, res.StatusCode)
+		assert.Equal(t, "token STALE-USABLE-TOKEN", gotAuth)
+	})
+
+	t.Run("api_host fallback aborts on ErrMustAbort without double-calling gateway token lookup", func(t *testing.T) {
+		var lookups []string
+		base := &funcTripper{roundTrip: func(req *http.Request) (*http.Response, error) {
+			t.Fatal("transport should not be called on ErrMustAbort")
+			return nil, nil
+		}}
+
+		client := &http.Client{
+			Transport: AddAuthTokenHeaderWithRefresh(base, funcRefreshingConfig{
+				apiHostFn: func(h string) (string, bool) {
+					return "tenant.ghe.com", h == "gateway.internal"
+				},
+				tokenFn: func(host string) (auth.Credential, auth.RefreshStatus, error) {
+					lookups = append(lookups, host)
+					if host == "tenant.ghe.com" {
+						return auth.Credential{}, auth.RefreshStatusInapplicable, fmt.Errorf("missing account: %w", auth.ErrMustAbort)
+					}
+					return auth.Credential{}, auth.RefreshStatusInapplicable, nil
+				},
+			}),
+		}
+
+		req, err := http.NewRequest("GET", "https://gateway.internal/user", nil)
+		require.NoError(t, err)
+
+		_, err = client.Do(req)
+		require.ErrorIs(t, err, auth.ErrMustAbort)
+		assert.Equal(t, []string{"gateway.internal", "tenant.ghe.com"}, lookups)
+	})
+
+	t.Run("multi-hop redirect to external host never re-attaches credentials or invokes config", func(t *testing.T) {
 		var hop1Auth, hop2Auth, hop3Auth string
 		var resolvedHosts []string
 
@@ -404,13 +487,15 @@ func TestNewHTTPClientTokenResolver(t *testing.T) {
 		}
 
 		client := &http.Client{
-			Transport: AddAuthTokenHeaderWithResolver(baseTransport, funcTokenResolver(func(_ context.Context, host string) (auth.Credential, error) {
-				resolvedHosts = append(resolvedHosts, host)
-				if host != "github.com" {
-					return auth.Credential{}, fmt.Errorf("unexpected host %s", host)
-				}
-				return auth.Credential{Token: "GH-TOKEN"}, nil
-			})),
+			Transport: AddAuthTokenHeaderWithRefresh(baseTransport, funcRefreshingConfig{
+				tokenFn: func(host string) (auth.Credential, auth.RefreshStatus, error) {
+					resolvedHosts = append(resolvedHosts, host)
+					if host != "github.com" {
+						return auth.Credential{}, auth.RefreshStatusInapplicable, fmt.Errorf("unexpected host %s: %w", host, auth.ErrMustAbort)
+					}
+					return auth.Credential{Token: "GH-TOKEN"}, auth.RefreshStatusUnnecessary, nil
+				},
+			}),
 		}
 
 		req, err := http.NewRequest("GET", "http://api.github.com/download", nil)
@@ -433,10 +518,12 @@ func TestNewHTTPClientTokenResolver(t *testing.T) {
 			return &http.Response{StatusCode: http.StatusNoContent, Body: io.NopCloser(strings.NewReader(""))}, nil
 		}}
 
-		tr := AddAuthTokenHeaderWithResolver(base, funcTokenResolver(func(_ context.Context, _ string) (auth.Credential, error) {
-			resolverCalled = true
-			return auth.Credential{Token: "SECRET"}, nil
-		}))
+		tr := AddAuthTokenHeaderWithRefresh(base, funcRefreshingConfig{
+			tokenFn: func(_ string) (auth.Credential, auth.RefreshStatus, error) {
+				resolverCalled = true
+				return auth.Credential{Token: "SECRET"}, auth.RefreshStatusUnnecessary, nil
+			},
+		})
 
 		req, err := http.NewRequest("GET", "https://api.github.com/items", nil)
 		require.NoError(t, err)

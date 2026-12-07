@@ -7,7 +7,6 @@ import (
 	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/cli/cli/v2/internal/config"
 	"github.com/cli/cli/v2/internal/gh"
-	ghmock "github.com/cli/cli/v2/internal/gh/mock"
 	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/cli/cli/v2/pkg/httpmock"
 	"github.com/stretchr/testify/assert"
@@ -71,17 +70,16 @@ func TestCapiClientFuncResolvesURL(t *testing.T) {
 		httpmock.StringResponse(`{"data":{"viewer":{"copilotEndpoints":{"api":"https://test-copilot-api.example.com"}}}}`),
 	)
 
+	cfg := config.NewMockConfig()
+	authCfg := cfg.Authentication().(*config.AuthConfig)
+	authCfg.SetDefaultHost("github.com", "hosts")
+	authCfg.SetActiveToken("gho_TOKEN", "oauth_token")
+	cfg.AuthenticationFunc = func() gh.AuthConfig { return authCfg }
+	cfgFunc := func() (gh.Config, error) { return cfg, nil }
+
 	f := &cmdutil.Factory{
-		Config: func() (gh.Config, error) {
-			return &ghmock.ConfigMock{
-				AuthenticationFunc: func() gh.AuthConfig {
-					c := &config.AuthConfig{}
-					c.SetDefaultHost("github.com", "hosts")
-					c.SetActiveToken("gho_TOKEN", "oauth_token")
-					return c
-				},
-			}, nil
-		},
+		Config:          cfgFunc,
+		AccountResolver: authresolve.New(cfgFunc),
 		HttpClient: func() (*http.Client, error) {
 			return &http.Client{Transport: reg}, nil
 		},

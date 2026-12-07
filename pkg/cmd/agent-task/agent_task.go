@@ -87,16 +87,11 @@ func requireOAuthToken(ctx context.Context, f *cmdutil.Factory) error {
 		return errors.New("agent tasks are not supported on this host")
 	}
 
-	var cred gh.Credential
-	if f.AccountResolver != nil {
-		res, err := f.AccountResolver.ResolveReadOnly(ctx, authresolve.Target{Host: host})
-		if err != nil {
-			return err
-		}
-		cred = res.Credential
-	} else {
-		cred = authCfg.ActiveToken(host)
+	res, err := f.AccountResolver.Resolve(ctx, authresolve.Target{Host: host})
+	if err != nil {
+		return err
 	}
+	cred := res.Credential
 
 	// Tokens from sources "oauth_token", "keyring", and "refreshable_oauth_token" are
 	// likely minted through our device flow. The refreshable source covers an expiring
