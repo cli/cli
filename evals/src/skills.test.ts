@@ -4,7 +4,9 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const root = new URL("../../", import.meta.url);
+const shippedDir = new URL("skills/gh/", root);
 const shippedPath = new URL("skills/gh/SKILL.md", root);
+const shippedReferencesDir = new URL("skills/gh/references/", root);
 const adHocRoot = new URL("evals/skills/", root);
 
 test("ad hoc eval skills are staged under their own name", async () => {
@@ -25,12 +27,31 @@ test("ad hoc eval skills are staged under their own name", async () => {
   }
 });
 
+test("the shipped gh skill index links cleanly to every reference file", async () => {
+  const index = await readFile(shippedPath, "utf8");
+  assert.match(index, /^---\nname: gh\ndescription: .+\n---\n/, "skills/gh/SKILL.md must declare valid frontmatter");
+  const linked = new Set(
+    Array.from(index.matchAll(/\(references\/([a-z0-9-]+\.md)\)/g), match => match[1]!),
+  );
+  const onDisk = new Set(
+    (await readdir(shippedReferencesDir, { withFileTypes: true }))
+      .filter(entry => entry.isFile() && entry.name.endsWith(".md"))
+      .map(entry => entry.name),
+  );
+  assert.ok(onDisk.size > 0, "skills/gh/references/ must contain reference files");
+  assert.deepEqual([...linked].sort(), [...onDisk].sort(),
+    "skills/gh/SKILL.md links and skills/gh/references/*.md files must match");
+});
+
 test("the shipped gh skill documents every dedicated event route the events suite relies on", async () => {
-  const skill = await readFile(shippedPath, "utf8");
+  const index = await readFile(shippedPath, "utf8");
+  assert.match(index, /\(references\/events\.md\)/, "skills/gh/SKILL.md must link to references/events.md");
+  const eventsRefPath = new URL("references/events.md", shippedDir);
+  const skill = await readFile(eventsRefPath, "utf8");
   for (const command of [
     "gh event listen --resource", "--event com.github.pull_request.review.submitted.v1 --timeout", "--event com.github.pull_request.review.submitted.v1,com.github.pull_request.state.changed.v1 --follow",
   ]) {
-    assert.ok(skill.includes(command), `Missing command guidance in ${fileURLToPath(shippedPath)}: ${command}`);
+    assert.ok(skill.includes(command), `Missing command guidance in ${fileURLToPath(eventsRefPath)}: ${command}`);
   }
   assert.doesNotMatch(skill, /\/event-subscriptions/, "the skill must not teach the superseded gh api subscription recipe");
   assert.doesNotMatch(skill, /--after-review\b/, "the skill must not teach the removed review cursor");
