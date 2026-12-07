@@ -6,16 +6,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"slices"
 	"strings"
 	"sync"
 
+	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/internal/gh"
 	"github.com/cli/cli/v2/internal/keyring"
+	pkgauth "github.com/cli/cli/v2/pkg/auth"
 	ghauth "github.com/cli/go-gh/v2/pkg/auth"
-	ghconfig "github.com/cli/go-gh/v2/pkg/config"
 )
 
 // Source describes how an account or credential was chosen for a host.
@@ -28,10 +28,10 @@ const (
 	SourceFlag Source = "flag"
 	// SourceEnvAccount indicates an explicit GH_ACCOUNT environment override.
 	SourceEnvAccount Source = "env_account"
-	// SourceRepository indicates a persistent repository/worktree identity binding.
-	SourceRepository Source = "repository"
-	// SourceDirectory indicates a persistent directory-tree identity binding.
-	SourceDirectory Source = "directory"
+	// SourceBindingRepository indicates a persistent repository/worktree identity binding.
+	SourceBindingRepository Source = "binding_repository"
+	// SourceBindingDirectory indicates a persistent directory-tree identity binding.
+	SourceBindingDirectory Source = "binding_directory"
 	// SourceActive indicates the saved active account for the host.
 	SourceActive Source = "active"
 )
@@ -52,10 +52,14 @@ type Target struct {
 // ScopeMatch represents a persistent identity binding that applies to a host
 // in the current working context.
 type ScopeMatch struct {
-	Identity  string
-	Host      string
-	Account   string
-	Source    Source
+	Identity string
+	// Host is the host the binding applies to. An empty value matches any host.
+	Host string
+	// Account is the account as written in the binding. It is matched
+	// case-insensitively against saved logins.
+	Account string
+	Source  Source
+	// ScopePath is the repository (Git common directory) or directory path the binding applies to.
 	ScopePath string
 }
 
@@ -65,7 +69,6 @@ type ScopeProvider interface {
 }
 
 // AuthProvider is the minimal authentication storage seam required by Resolver.
-// It is satisfied by gh.AuthConfig.
 type AuthProvider interface {
 	EnvToken(hostname string) (gh.Credential, bool)
 	ActiveToken(hostname string) gh.Credential
@@ -74,27 +77,44 @@ type AuthProvider interface {
 	UsersForHost(hostname string) []string
 	TokenForUser(hostname, username string) (gh.Credential, error)
 	TokenForUserWithRefresh(hostname, username string) (gh.Credential, gh.RefreshStatus, error)
-	TokenFromKeyring(hostname string) (string, error)
 	HostForAPIHost(apiHost string) (string, bool)
 	Hosts() []string
 }
 
-// exactHostTokenProvider is optionally implemented by storage-backed providers
-// (such as *config.AuthConfig) to read a host-level oauth_token by exact key
-// without go-gh normalizing subdomain hostnames back to github.com.
-type exactHostTokenProvider interface {
-	HostOAuthToken(hostname string) (string, bool)
-}
-
 // Resolution describes the winning account, credential, and provenance for a host.
+// Unlike ScopeMatch, which describes a binding as configured, it describes the
+// outcome of resolution for any source.
 type Resolution struct {
-	Host          string
-	Account       string
-	Source        Source
+	// Host is the canonical host the credential belongs to, after api_host mapping.
+	Host string
+	// Account is the matched saved login, which may differ in case from the
+	// account written in a binding.
+	Account string
+	Source  Source
+	// Identity and ScopePath are set only when Source is a binding source.
 	Identity      string
 	ScopePath     string
 	Credential    gh.Credential
 	RefreshStatus gh.RefreshStatus
+}
+
+// abortError marks an error as matching pkgauth.ErrMustAbort without altering
+// its user-facing Error text.
+type abortError struct {
+	err error
+}
+
+func (e *abortError) Error() string { return e.err.Error() }
+func (e *abortError) Unwrap() error { return e.err }
+func (e *abortError) Is(target error) bool {
+	return target == pkgauth.ErrMustAbort
+}
+
+func mustAbort(err error) error {
+	if err == nil || errors.Is(err, pkgauth.ErrMustAbort) {
+		return err
+	}
+	return &abortError{err: err}
 }
 
 // AccountNotFoundError is returned when an explicit --account or GH_ACCOUNT
@@ -106,7 +126,11 @@ type AccountNotFoundError struct {
 }
 
 func (e *AccountNotFoundError) Error() string {
-	return fmt.Sprintf("account %q is not logged in on %s; run `gh auth login --hostname %s`", e.Account, e.Host, e.Host)
+	return fmt.Sprintf("account %[1]q is not logged in on %[2]s; run `gh auth login --hostname %[2]s`", e.Account, e.Host)
+}
+
+func (e *AccountNotFoundError) Is(target error) bool {
+	return target == pkgauth.ErrMustAbort
 }
 
 // BoundAccountMissingError is returned when a persistent identity binding
@@ -123,15 +147,19 @@ type BoundAccountMissingError struct {
 func (e *BoundAccountMissingError) Error() string {
 	scopeLabel := "scope"
 	switch e.Source {
-	case SourceRepository:
+	case SourceBindingRepository:
 		scopeLabel = "repository"
-	case SourceDirectory:
+	case SourceBindingDirectory:
 		scopeLabel = "directory"
 	}
 	return fmt.Sprintf(
-		"identity %q binds this %s to %s account %q, which is not logged in; run `gh auth login --hostname %s` or `gh auth use --unset`",
-		e.Identity, scopeLabel, e.Host, e.Account, e.Host,
+		"identity %[1]q binds this %[2]s to %[3]s account %[4]q, which is not logged in; run `gh auth login --hostname %[3]s` or `gh auth use --unset`",
+		e.Identity, scopeLabel, e.Host, e.Account,
 	)
+}
+
+func (e *BoundAccountMissingError) Is(target error) bool {
+	return target == pkgauth.ErrMustAbort
 }
 
 // ExpiredTokenError is returned when a selected or bound account's refresh
@@ -143,9 +171,13 @@ type ExpiredTokenError struct {
 
 func (e *ExpiredTokenError) Error() string {
 	if e.Account != "" {
-		return fmt.Sprintf("the token for %s account %s has expired; please run `gh auth login --hostname %s` to re-authenticate", e.Host, e.Account, e.Host)
+		return fmt.Sprintf("the token for %[1]s account %[2]s has expired; please run `gh auth login --hostname %[1]s` to re-authenticate", e.Host, e.Account)
 	}
-	return fmt.Sprintf("the token for %s has expired; please run `gh auth login --hostname %s` to re-authenticate", e.Host, e.Host)
+	return fmt.Sprintf("the token for %[1]s has expired; please run `gh auth login --hostname %[1]s` to re-authenticate", e.Host)
+}
+
+func (e *ExpiredTokenError) Is(target error) bool {
+	return target == pkgauth.ErrMustAbort
 }
 
 // Resolver resolves per-host credentials according to multi-account precedence:
@@ -183,9 +215,6 @@ func NewWithAuth(authFunc func() (AuthProvider, error)) *Resolver {
 
 // SetSelection sets or clears the invocation-local account override.
 func (r *Resolver) SetSelection(sel Selection) {
-	if r == nil {
-		return
-	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.selection = sel
@@ -193,9 +222,6 @@ func (r *Resolver) SetSelection(sel Selection) {
 
 // Selection returns the current invocation-local account override.
 func (r *Resolver) Selection() Selection {
-	if r == nil {
-		return Selection{}
-	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.selection
@@ -203,9 +229,6 @@ func (r *Resolver) Selection() Selection {
 
 // SetScopeProvider attaches a persistent scope provider (repository/directory bindings).
 func (r *Resolver) SetScopeProvider(provider ScopeProvider) {
-	if r == nil {
-		return
-	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.scopeProvider = provider
@@ -213,9 +236,6 @@ func (r *Resolver) SetScopeProvider(provider ScopeProvider) {
 
 // ScopeProvider returns the attached persistent scope provider, if any.
 func (r *Resolver) ScopeProvider() ScopeProvider {
-	if r == nil {
-		return nil
-	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.scopeProvider
@@ -223,9 +243,6 @@ func (r *Resolver) ScopeProvider() ScopeProvider {
 
 // Warnings returns deduplicated warnings recorded during resolution in order.
 func (r *Resolver) Warnings() []string {
-	if r == nil {
-		return nil
-	}
 	r.warningsMu.Lock()
 	defer r.warningsMu.Unlock()
 	return slices.Clone(r.warnings)
@@ -239,37 +256,52 @@ func (r *Resolver) addWarning(msg string) {
 	}
 }
 
-// ResolveToken resolves a refresh-aware credential for host and satisfies api.TokenResolver.
-func (r *Resolver) ResolveToken(ctx context.Context, host string) (gh.Credential, error) {
-	res, err := r.Resolve(ctx, Target{Host: host})
-	if err != nil {
-		return gh.Credential{}, err
-	}
-	return res.Credential, nil
-}
-
-// Resolve resolves the effective account and credential for target, renewing
-// expiring OAuth tokens when needed.
-func (r *Resolver) Resolve(ctx context.Context, target Target) (Resolution, error) {
-	return r.resolve(ctx, target, true)
-}
-
-// ResolveReadOnly resolves the effective account and credential for target
-// without contacting the OAuth token refresh endpoint.
-func (r *Resolver) ResolveReadOnly(ctx context.Context, target Target) (Resolution, error) {
-	return r.resolve(ctx, target, false)
-}
-
-func (r *Resolver) resolve(ctx context.Context, target Target, refresh bool) (Resolution, error) {
-	if r == nil || r.authFunc == nil {
-		return Resolution{}, errors.New("account resolver is not configured")
-	}
+// ActiveTokenWithRefresh resolves a refresh-aware credential for host without
+// following an api_host hop itself, so callers using api.CredentialHost (such
+// as api.AddAuthTokenHeaderWithRefresh) perform at most one api_host hop.
+func (r *Resolver) ActiveTokenWithRefresh(host string) (gh.Credential, gh.RefreshStatus, error) {
 	auth, err := r.authFunc()
 	if err != nil {
-		return Resolution{}, err
+		return gh.Credential{}, gh.RefreshStatusInapplicable, mustAbort(err)
 	}
-	if auth == nil {
-		return Resolution{}, errors.New("authentication provider is nil")
+	if host != "" {
+		normalized := ghauth.NormalizeHostname(host)
+		if api.CredentialHost(normalized, auth.HostForAPIHost, func(h string) bool {
+			return auth.ActiveToken(h).Token != ""
+		}) != normalized {
+			return gh.Credential{}, gh.RefreshStatusInapplicable, nil
+		}
+	}
+	res, err := r.resolve(context.Background(), Target{Host: host}, true, true)
+	return res.Credential, res.RefreshStatus, err
+}
+
+// HostForAPIHost delegates to the underlying AuthProvider, satisfying api's
+// refreshingConfig interface.
+func (r *Resolver) HostForAPIHost(apiHost string) (string, bool) {
+	auth, err := r.authFunc()
+	if err != nil {
+		return "", false
+	}
+	return auth.HostForAPIHost(apiHost)
+}
+
+// ResolveWithRefresh resolves the effective account and credential for target,
+// renewing expiring OAuth tokens when needed.
+func (r *Resolver) ResolveWithRefresh(ctx context.Context, target Target) (Resolution, error) {
+	return r.resolve(ctx, target, true, false)
+}
+
+// Resolve resolves the effective account and credential for target
+// without contacting the OAuth token refresh endpoint.
+func (r *Resolver) Resolve(ctx context.Context, target Target) (Resolution, error) {
+	return r.resolve(ctx, target, false, false)
+}
+
+func (r *Resolver) resolve(ctx context.Context, target Target, refresh bool, skipAPIHostHop bool) (Resolution, error) {
+	auth, err := r.authFunc()
+	if err != nil {
+		return Resolution{}, mustAbort(err)
 	}
 
 	r.mu.RLock()
@@ -277,9 +309,18 @@ func (r *Resolver) resolve(ctx context.Context, target Target, refresh bool) (Re
 	scopeProvider := r.scopeProvider
 	r.mu.RUnlock()
 
-	canonicalHost, mappedViaAPIHost, prematchedScope, err := resolveCanonicalHost(ctx, auth, target.Host, sel, scopeProvider)
-	if err != nil {
-		return Resolution{}, err
+	var canonicalHost string
+	var mappedViaAPIHost bool
+	if target.Host != "" {
+		host := ghauth.NormalizeHostname(target.Host)
+		if skipAPIHostHop {
+			canonicalHost = host
+		} else {
+			canonicalHost = api.CredentialHost(host, auth.HostForAPIHost, func(h string) bool {
+				return auth.ActiveToken(h).Token != ""
+			})
+			mappedViaAPIHost = canonicalHost != host
+		}
 	}
 
 	// 1. Environment token is strictly authoritative for the resolved canonical host.
@@ -315,13 +356,22 @@ func (r *Resolver) resolve(ctx context.Context, target Target, refresh bool) (Re
 				Source:  sel.Source,
 			}
 		}
-		cred, status, err := lookupUserTokenStrict(auth, canonicalHost, matched, refresh)
-		if err != nil {
-			return Resolution{}, err
-		}
 		src := sel.Source
 		if src == "" {
 			src = SourceFlag
+		}
+		cred, status, err := lookupUserTokenStrict(auth, canonicalHost, matched, refresh)
+		if err != nil {
+			if errors.Is(err, pkgauth.ErrMustAbort) || cred.Token == "" {
+				return Resolution{}, mustAbort(err)
+			}
+			return Resolution{
+				Host:          canonicalHost,
+				Account:       matched,
+				Source:        src,
+				Credential:    cred,
+				RefreshStatus: status,
+			}, err
 		}
 		return Resolution{
 			Host:          canonicalHost,
@@ -334,18 +384,9 @@ func (r *Resolver) resolve(ctx context.Context, target Target, refresh bool) (Re
 
 	// 3. Persistent scope binding (repository/worktree > deepest directory).
 	if scopeProvider != nil {
-		var (
-			scopeMatch ScopeMatch
-			hasScope   bool
-		)
-		if prematchedScope != nil {
-			scopeMatch = *prematchedScope
-			hasScope = true
-		} else {
-			scopeMatch, hasScope, err = scopeProvider.ResolveScope(ctx, canonicalHost)
-			if err != nil {
-				return Resolution{}, err
-			}
+		scopeMatch, hasScope, err := scopeProvider.ResolveScope(ctx, canonicalHost)
+		if err != nil {
+			return Resolution{}, mustAbort(err)
 		}
 		if hasScope && scopeMatchesHost(scopeMatch.Host, canonicalHost) && (scopeMatch.Host != "" || isKnownHost(auth, canonicalHost, mappedViaAPIHost)) {
 			matched, ok := matchSavedUser(auth.UsersForHost(canonicalHost), scopeMatch.Account)
@@ -360,7 +401,18 @@ func (r *Resolver) resolve(ctx context.Context, target Target, refresh bool) (Re
 			}
 			cred, status, err := lookupUserTokenStrict(auth, canonicalHost, matched, refresh)
 			if err != nil {
-				return Resolution{}, err
+				if errors.Is(err, pkgauth.ErrMustAbort) || cred.Token == "" {
+					return Resolution{}, mustAbort(err)
+				}
+				return Resolution{
+					Host:          canonicalHost,
+					Account:       matched,
+					Source:        scopeMatch.Source,
+					Identity:      scopeMatch.Identity,
+					ScopePath:     scopeMatch.ScopePath,
+					Credential:    cred,
+					RefreshStatus: status,
+				}, err
 			}
 			return Resolution{
 				Host:          canonicalHost,
@@ -375,72 +427,15 @@ func (r *Resolver) resolve(ctx context.Context, target Target, refresh bool) (Re
 	}
 
 	// 4. Saved active account fallback.
-	// When resolved via HostForAPIHost (for example "garage.github.com"), read
-	// by the exact storage key first so go-gh's hostname normalization does not
-	// collapse a subdomain host back into "github.com".
-	if mappedViaAPIHost {
-		activeUser, _ := auth.ActiveUser(canonicalHost)
-		if activeUser != "" {
-			var (
-				cred   gh.Credential
-				status = gh.RefreshStatusInapplicable
-			)
-			if refresh {
-				cred, status, _ = auth.TokenForUserWithRefresh(canonicalHost, activeUser)
-			} else {
-				cred, _ = auth.TokenForUser(canonicalHost, activeUser)
-			}
-			if cred.Token != "" || status == gh.RefreshStatusExpired {
-				return Resolution{
-					Host:          canonicalHost,
-					Account:       activeUser,
-					Source:        SourceActive,
-					Credential:    cred,
-					RefreshStatus: status,
-				}, nil
-			}
-		}
-		// If go-gh would normalize canonicalHost to a different host (for example
-		// "garage.github.com" -> "github.com"), do not call ActiveTokenWithRefresh,
-		// which would fall back to github.com's stored plaintext token. Check only
-		// exact-key legacy storage for canonicalHost.
-		if !strings.EqualFold(ghauth.NormalizeHostname(canonicalHost), canonicalHost) {
-			if exactProvider, ok := auth.(exactHostTokenProvider); ok {
-				if tok, found := exactProvider.HostOAuthToken(canonicalHost); found {
-					return Resolution{
-						Host:          canonicalHost,
-						Account:       activeUser,
-						Source:        SourceActive,
-						Credential:    gh.Credential{Token: tok, Source: gh.TokenSourceOAuthToken},
-						RefreshStatus: gh.RefreshStatusInapplicable,
-					}, nil
-				}
-			}
-			if tok, err := auth.TokenFromKeyring(canonicalHost); err == nil && tok != "" {
-				return Resolution{
-					Host:          canonicalHost,
-					Account:       activeUser,
-					Source:        SourceActive,
-					Credential:    gh.Credential{Token: tok, Source: gh.TokenSourceKeyring},
-					RefreshStatus: gh.RefreshStatusInapplicable,
-				}, nil
-			}
-			return Resolution{
-				Host:          canonicalHost,
-				Account:       activeUser,
-				Source:        SourceActive,
-				Credential:    gh.Credential{Source: gh.TokenSourceDefault},
-				RefreshStatus: gh.RefreshStatusInapplicable,
-			}, nil
-		}
-	}
-
-	var cred gh.Credential
-	status := gh.RefreshStatusInapplicable
+	var (
+		cred   gh.Credential
+		status = gh.RefreshStatusInapplicable
+	)
 	if refresh {
-		cred, status, _ = auth.ActiveTokenWithRefresh(canonicalHost)
+		cred, status, err = auth.ActiveTokenWithRefresh(canonicalHost)
 	} else {
 		cred = auth.ActiveToken(canonicalHost)
+		err = nil
 	}
 	activeUser, _ := auth.ActiveUser(canonicalHost)
 	return Resolution{
@@ -449,71 +444,7 @@ func (r *Resolver) resolve(ctx context.Context, target Target, refresh bool) (Re
 		Source:        SourceActive,
 		Credential:    cred,
 		RefreshStatus: status,
-	}, nil
-}
-
-// resolveCanonicalHost maps an api_host gateway back to the configured host
-// that owns it. It checks HostForAPIHost first (an in-memory config lookup) so
-// ordinary requests never pay an extra keyring read when no api_host mapping
-// applies.
-func resolveCanonicalHost(ctx context.Context, auth AuthProvider, host string, sel Selection, scopeProvider ScopeProvider) (canonical string, mappedViaAPIHost bool, prematchedScope *ScopeMatch, err error) {
-	if host == "" {
-		return "", false, nil, nil
-	}
-	normalized := ghauth.NormalizeHostname(host)
-
-	mapped, ok := auth.HostForAPIHost(normalized)
-	if !ok {
-		return normalized, false, nil, nil
-	}
-
-	// A host claims normalized as its api_host. Keep normalized only if the
-	// gateway itself holds a usable non-env stored credential for the effective
-	// lookup (ignoring wildcard env tokens like GH_ENTERPRISE_TOKEN).
-	if hasActiveStoredCredential(auth, normalized) {
-		return normalized, false, nil, nil
-	}
-	if sel.Account != "" {
-		if matched, found := matchSavedUser(auth.UsersForHost(normalized), sel.Account); found {
-			if cred, tokErr := auth.TokenForUser(normalized, matched); tokErr == nil && cred.Token != "" {
-				return normalized, false, nil, nil
-			}
-		}
-	} else if scopeProvider != nil {
-		// If the mapped host already has an authoritative env token (such as GH_TOKEN),
-		// skip querying scopeProvider on the gateway so a scope-provider error cannot
-		// block env-token authentication (matching direct host behavior).
-		if _, hasMappedEnv := auth.EnvToken(mapped); !hasMappedEnv {
-			scopeMatch, matchedScope, scopeErr := scopeProvider.ResolveScope(ctx, normalized)
-			if scopeErr != nil {
-				return "", false, nil, scopeErr
-			}
-			if matchedScope && scopeMatchesHost(scopeMatch.Host, normalized) {
-				if matchedUser, found := matchSavedUser(auth.UsersForHost(normalized), scopeMatch.Account); found {
-					if cred, tokErr := auth.TokenForUser(normalized, matchedUser); tokErr == nil && cred.Token != "" {
-						return normalized, false, &scopeMatch, nil
-					}
-				}
-			}
-		}
-	}
-
-	// Preserve the exact storage key returned by HostForAPIHost (for example
-	// "garage.github.com") without re-normalizing it.
-	return mapped, true, nil, nil
-}
-
-func hasActiveStoredCredential(auth AuthProvider, host string) bool {
-	if host == "" {
-		return false
-	}
-	if user, err := auth.ActiveUser(host); err == nil && user != "" {
-		if cred, err := auth.TokenForUser(host, user); err == nil && cred.Token != "" {
-			return true
-		}
-	}
-	cred := auth.ActiveToken(host)
-	return cred.Token != "" && !isEnvTokenSource(cred.Source)
+	}, err
 }
 
 func isKnownHost(auth AuthProvider, host string, mappedViaAPIHost bool) bool {
@@ -526,12 +457,9 @@ func isKnownHost(auth AuthProvider, host string, mappedViaAPIHost bool) bool {
 	if len(auth.UsersForHost(host)) > 0 {
 		return true
 	}
-	if slices.ContainsFunc(auth.Hosts(), func(h string) bool {
+	return slices.ContainsFunc(auth.Hosts(), func(h string) bool {
 		return strings.EqualFold(h, host)
-	}) {
-		return true
-	}
-	return hasActiveStoredCredential(auth, host)
+	})
 }
 
 func isBuiltInGitHubHost(host string) bool {
@@ -550,10 +478,6 @@ func scopeMatchesHost(scopeHost, canonicalHost string) bool {
 	return strings.EqualFold(ghauth.NormalizeHostname(scopeHost), canonicalHost)
 }
 
-func isEnvTokenSource(source string) bool {
-	return strings.HasSuffix(source, "_TOKEN")
-}
-
 func matchSavedUser(users []string, candidate string) (string, bool) {
 	for _, u := range users {
 		if strings.EqualFold(u, candidate) {
@@ -564,8 +488,10 @@ func matchSavedUser(users []string, candidate string) (string, bool) {
 }
 
 // lookupUserTokenStrict resolves the credential for an explicitly selected or
-// bound account and fails closed whenever no usable credential exists or the
-// stored credential was removed, emptied, or expired on reread.
+// bound account. Deliberate fail-closed outcomes (expired refresh tokens or
+// missing usable credentials) are marked with pkgauth.ErrMustAbort, while
+// transient refresh errors are returned alongside any still-usable token so
+// callers preserve AuthConfig's best-effort contract.
 func lookupUserTokenStrict(auth AuthProvider, host, user string, refresh bool) (gh.Credential, gh.RefreshStatus, error) {
 	var (
 		cred   gh.Credential
@@ -581,62 +507,21 @@ func lookupUserTokenStrict(auth AuthProvider, host, user string, refresh bool) (
 	if status == gh.RefreshStatusExpired {
 		return gh.Credential{}, status, &ExpiredTokenError{Host: host, Account: user}
 	}
+	if errors.Is(err, gh.ErrRefreshTokenInvalid) ||
+		errors.Is(err, keyring.ErrNotFound) ||
+		errors.Is(err, os.ErrNotExist) {
+		return gh.Credential{}, status, mustAbort(err)
+	}
 	if err != nil {
-		if cred.Token == "" || isCredentialStorageError(err, status) {
-			return gh.Credential{}, status, err
+		if cred.Token == "" {
+			return gh.Credential{}, status, mustAbort(err)
 		}
-		// Confirm the stored credential is still present and usable before
-		// retaining an access token after a transient renewal failure.
-		current, readErr := auth.TokenForUser(host, user)
-		if readErr != nil || current.Token == "" {
-			return gh.Credential{}, status, err
-		}
-		cred = current
+		return cred, status, err
 	}
 	if cred.Token == "" {
-		return gh.Credential{}, status, fmt.Errorf("no usable token found for %s account %q; run `gh auth login --hostname %s`", host, user, host)
+		return gh.Credential{}, status, mustAbort(fmt.Errorf("no usable token found for %[1]s account %[2]q; run `gh auth login --hostname %[1]s`", host, user))
 	}
 	return cred, status, nil
-}
-
-func isCredentialStorageError(err error, status gh.RefreshStatus) bool {
-	if errors.Is(err, keyring.ErrNotFound) || errors.Is(err, os.ErrNotExist) || errors.Is(err, gh.ErrRefreshTokenInvalid) {
-		return true
-	}
-	if _, ok := errors.AsType[*ghconfig.KeyNotFoundError](err); ok {
-		return true
-	}
-	// RefreshStatusSkipped legitimately wraps a read-only/permission lock *fs.PathError
-	// after verifying the credential; any other path, permission, or config reload error
-	// indicates local credential storage could not be verified.
-	if status != gh.RefreshStatusSkipped {
-		if errors.Is(err, fs.ErrPermission) {
-			return true
-		}
-		if _, ok := errors.AsType[*fs.PathError](err); ok {
-			return true
-		}
-	}
-	msg := strings.ToLower(err.Error())
-	// A malformed response from the token refresh server leaves the local stored
-	// credential intact, so let lookupUserTokenStrict verify and retain it.
-	if strings.Contains(msg, "the server returned an invalid credential") {
-		return false
-	}
-	for _, sub := range []string{
-		"could not reload configuration",
-		"no refreshable credentials found",
-		"no token found",
-		"access token is empty",
-		"refresh token is empty",
-		"invalid refreshable credential",
-		"yaml:",
-	} {
-		if strings.Contains(msg, sub) {
-			return true
-		}
-	}
-	return false
 }
 
 func selectionLabel(sel Selection) string {

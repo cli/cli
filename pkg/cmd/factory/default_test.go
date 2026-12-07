@@ -631,7 +631,7 @@ func TestHttpClientFuncWithResolverUsesSelectedAccount(t *testing.T) {
 	resolver := authresolve.New(cfgFunc)
 	resolver.SetSelection(authresolve.Selection{Account: "bob", Source: authresolve.SourceFlag})
 
-	client, err := HttpClientFuncWithResolver(cfgFunc, resolver, ios, "v1.2.3", "", &telemetry.NoOpService{})()
+	client, err := HttpClientFuncWithResolver(resolver, ios, "v1.2.3", "", &telemetry.NoOpService{})()
 	require.NoError(t, err)
 
 	req, err := http.NewRequest("GET", ts.URL, nil)

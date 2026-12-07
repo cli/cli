@@ -1,14 +1,15 @@
 package capi
 
 import (
-	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
 
 	"github.com/cli/cli/v2/internal/gh"
+	"github.com/cli/cli/v2/pkg/auth"
 	"github.com/stretchr/testify/require"
 )
 
@@ -39,11 +40,11 @@ func (s *sequencedAuthConfig) ActiveTokenWithRefresh(hostname string) (gh.Creden
 
 func TestCAPITransportResolvesFreshTokenPerRequest(t *testing.T) {
 	base := &recordingRoundTripper{}
-	auth := &sequencedAuthConfig{
+	authCfg := &sequencedAuthConfig{
 		creds:  []gh.Credential{{Token: "token-1"}, {Token: "token-2"}},
 		status: gh.RefreshStatusDone,
 	}
-	ct := newCAPITransport(auth, nil, "github.com", "https://api.githubcopilot.com", base)
+	ct := newCAPITransport(authCfg, "github.com", "https://api.githubcopilot.com", base)
 
 	for range 2 {
 		req, err := http.NewRequest(http.MethodGet, "https://api.githubcopilot.com/foo", nil)
@@ -54,18 +55,18 @@ func TestCAPITransportResolvesFreshTokenPerRequest(t *testing.T) {
 
 	// The token is resolved once per request against the configured host, and each freshly resolved token is the one
 	// presented on that request. A regression to a single construction-time lookup would reuse one token and fail here.
-	require.Equal(t, []string{"github.com", "github.com"}, auth.calls)
+	require.Equal(t, []string{"github.com", "github.com"}, authCfg.calls)
 	require.Equal(t, []string{"Bearer token-1", "Bearer token-2"}, base.authHeaders)
 }
 
 func TestCAPITransportUsesLastTokenWhenRefreshErrors(t *testing.T) {
 	base := &recordingRoundTripper{}
-	auth := &sequencedAuthConfig{
+	authCfg := &sequencedAuthConfig{
 		creds:  []gh.Credential{{Token: "stale-token"}},
 		status: gh.RefreshStatusFailed,
 		err:    errors.New("network failure"),
 	}
-	ct := newCAPITransport(auth, nil, "github.com", "https://api.githubcopilot.com", base)
+	ct := newCAPITransport(authCfg, "github.com", "https://api.githubcopilot.com", base)
 
 	req, err := http.NewRequest(http.MethodGet, "https://api.githubcopilot.com/foo", nil)
 	require.NoError(t, err)
@@ -75,15 +76,6 @@ func TestCAPITransportUsesLastTokenWhenRefreshErrors(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	require.Equal(t, []string{"Bearer stale-token"}, base.authHeaders)
-}
-
-type stubTokenResolver struct {
-	cred gh.Credential
-	err  error
-}
-
-func (s stubTokenResolver) ResolveToken(_ context.Context, _ string) (gh.Credential, error) {
-	return s.cred, s.err
 }
 
 type closeRecordingBody struct {
@@ -96,22 +88,29 @@ func (b *closeRecordingBody) Close() error {
 	return nil
 }
 
-func TestCAPITransportWithResolverPropagatesErrorAndClosesBody(t *testing.T) {
+func TestCAPITransportAbortsOnErrMustAbortAndClosesBody(t *testing.T) {
 	base := &recordingRoundTripper{}
-	ct := newCAPITransport(nil, stubTokenResolver{err: errors.New("account missing")}, "github.com", "https://api.githubcopilot.com", base)
+	authCfg := &sequencedAuthConfig{
+		creds: []gh.Credential{{Token: "ignored"}},
+		err:   fmt.Errorf("account missing: %w", auth.ErrMustAbort),
+	}
+	ct := newCAPITransport(authCfg, "github.com", "https://api.githubcopilot.com", base)
 
 	body := &closeRecordingBody{Reader: strings.NewReader("payload")}
 	req, err := http.NewRequest(http.MethodPost, "https://api.githubcopilot.com/foo", body)
 	require.NoError(t, err)
 	_, err = ct.RoundTrip(req)
-	require.EqualError(t, err, "account missing")
+	require.ErrorIs(t, err, auth.ErrMustAbort)
 	require.Empty(t, base.authHeaders)
 	require.True(t, body.closed)
 }
 
 func TestCAPITransportCrossHostRedirectSkipsAuth(t *testing.T) {
 	base := &recordingRoundTripper{}
-	ct := newCAPITransport(nil, stubTokenResolver{cred: gh.Credential{Token: "secret-token"}}, "github.com", "https://api.githubcopilot.com", base)
+	authCfg := &sequencedAuthConfig{
+		creds: []gh.Credential{{Token: "secret-token"}},
+	}
+	ct := newCAPITransport(authCfg, "github.com", "https://api.githubcopilot.com", base)
 
 	initialReq, err := http.NewRequest(http.MethodGet, "https://api.githubcopilot.com/logs", nil)
 	require.NoError(t, err)
@@ -137,15 +136,15 @@ func TestCAPITransportCrossHostRedirectSkipsAuth(t *testing.T) {
 
 func TestCAPITransportNilGuardsAndEmptyToken(t *testing.T) {
 	t.Run("nil transport defaults to http.DefaultTransport", func(t *testing.T) {
-		c := NewCAPIClientWithResolver(&http.Client{}, stubTokenResolver{cred: gh.Credential{Token: "tok"}}, "github.com", "https://api.githubcopilot.com")
+		c := NewCAPIClient(&http.Client{}, &sequencedAuthConfig{creds: []gh.Credential{{Token: "tok"}}}, "github.com", "https://api.githubcopilot.com")
 		ct, ok := c.httpClient.Transport.(*capiTransport)
 		require.True(t, ok)
 		require.Equal(t, http.DefaultTransport, ct.rp)
 	})
 
-	t.Run("nil auth and resolver returns error and closes body", func(t *testing.T) {
+	t.Run("nil authCfg returns error and closes body", func(t *testing.T) {
 		base := &recordingRoundTripper{}
-		ct := newCAPITransport(nil, nil, "github.com", "https://api.githubcopilot.com", base)
+		ct := newCAPITransport(nil, "github.com", "https://api.githubcopilot.com", base)
 		body := &closeRecordingBody{Reader: strings.NewReader("payload")}
 		req, err := http.NewRequest(http.MethodPost, "https://api.githubcopilot.com/foo", body)
 		require.NoError(t, err)
@@ -155,44 +154,24 @@ func TestCAPITransportNilGuardsAndEmptyToken(t *testing.T) {
 		require.Empty(t, base.authHeaders)
 	})
 
-	t.Run("empty token fails closed on both resolver and authCfg paths before authenticating base transport", func(t *testing.T) {
-		for _, tc := range []struct {
-			name      string
-			newClient func(httpClient *http.Client) *CAPIClient
-		}{
-			{
-				name: "NewCAPIClientWithResolver",
-				newClient: func(httpClient *http.Client) *CAPIClient {
-					return NewCAPIClientWithResolver(httpClient, stubTokenResolver{cred: gh.Credential{Token: ""}}, "github.com", "https://api.githubcopilot.com")
-				},
-			},
-			{
-				name: "NewCAPIClient",
-				newClient: func(httpClient *http.Client) *CAPIClient {
-					return NewCAPIClient(httpClient, &sequencedAuthConfig{creds: []gh.Credential{{Token: ""}}}, "github.com", "https://api.githubcopilot.com")
-				},
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				// Wrap an authenticating base transport that would attach an enterprise token
-				// if CAPI delegated an unauthenticated request to it.
-				base := &recordingRoundTripper{}
-				authBase := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-					if req.Header.Get("Authorization") == "" {
-						req.Header.Set("Authorization", "token ENTERPRISE_LEAK")
-					}
-					return base.RoundTrip(req)
-				})
-				c := tc.newClient(&http.Client{Transport: authBase})
-				body := &closeRecordingBody{Reader: strings.NewReader("payload")}
-				req, err := http.NewRequest(http.MethodPost, "https://api.githubcopilot.com/foo", body)
-				require.NoError(t, err)
-				_, err = c.httpClient.Transport.RoundTrip(req)
-				require.ErrorContains(t, err, "no authentication token found for github.com")
-				require.True(t, body.closed)
-				require.Empty(t, base.authHeaders)
-			})
-		}
+	t.Run("empty token fails closed before authenticating base transport", func(t *testing.T) {
+		// Wrap an authenticating base transport that would attach an enterprise token
+		// if CAPI delegated an unauthenticated request to it.
+		base := &recordingRoundTripper{}
+		authBase := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Header.Get("Authorization") == "" {
+				req.Header.Set("Authorization", "token ENTERPRISE_LEAK")
+			}
+			return base.RoundTrip(req)
+		})
+		c := NewCAPIClient(&http.Client{Transport: authBase}, &sequencedAuthConfig{creds: []gh.Credential{{Token: ""}}}, "github.com", "https://api.githubcopilot.com")
+		body := &closeRecordingBody{Reader: strings.NewReader("payload")}
+		req, err := http.NewRequest(http.MethodPost, "https://api.githubcopilot.com/foo", body)
+		require.NoError(t, err)
+		_, err = c.httpClient.Transport.RoundTrip(req)
+		require.ErrorContains(t, err, "no authentication token found for github.com")
+		require.True(t, body.closed)
+		require.Empty(t, base.authHeaders)
 	})
 }
 

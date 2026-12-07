@@ -35,6 +35,11 @@ const (
 	ttyIndent = "  "
 )
 
+type refreshingConfig interface {
+	ActiveTokenWithRefresh(string) (gh.Credential, gh.RefreshStatus, error)
+	HostForAPIHost(string) (string, bool)
+}
+
 type ApiOptions struct {
 	AppVersion        string
 	InvokingAgent     string
@@ -42,7 +47,7 @@ type ApiOptions struct {
 	BaseRepo          func() (ghrepo.Interface, error)
 	Branch            func() (string, error)
 	Config            func() (gh.Config, error)
-	TokenResolver     api.TokenResolver
+	RefreshingConfig  refreshingConfig
 	HttpClient        func(api.HTTPClientOptions) (*http.Client, error)
 	FactoryHttpClient func() (*http.Client, error)
 	IO                *iostreams.IOStreams
@@ -76,13 +81,11 @@ func NewCmdApi(f *cmdutil.Factory, runF func(*ApiOptions) error) *cobra.Command 
 		BaseRepo:          f.BaseRepo,
 		Branch:            f.Branch,
 		Config:            f.Config,
+		RefreshingConfig:  f.AccountResolver,
 		HttpClient:        api.NewHTTPClient,
 		FactoryHttpClient: f.HttpClient,
 		IO:                f.IOStreams,
 		TelemetryDisabler: f.TelemetryDisabler,
-	}
-	if f.AccountResolver != nil {
-		opts.TokenResolver = f.AccountResolver
 	}
 
 	cmd := &cobra.Command{
@@ -419,11 +422,7 @@ func apiRun(opts *ApiOptions) error {
 		LogColorize:       opts.IO.ColorEnabled(),
 		LogVerboseHTTP:    opts.Verbose,
 		TelemetryDisabler: opts.TelemetryDisabler,
-	}
-	if opts.TokenResolver != nil {
-		httpOpts.TokenResolver = opts.TokenResolver
-	} else {
-		httpOpts.RefreshingConfig = cfg.Authentication()
+		RefreshingConfig:  opts.RefreshingConfig,
 	}
 	httpClient, err := opts.HttpClient(httpOpts)
 	if err != nil {

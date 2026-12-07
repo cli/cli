@@ -442,8 +442,10 @@ func TestNewCmdApiTelemetry(t *testing.T) {
 	recorder.Record(ghtelemetry.Event{Type: "command"})
 
 	ios, _, _, _ := iostreams.Test()
+	cfgFunc := func() (gh.Config, error) { return config.NewMockConfig(), nil }
 	f := &cmdutil.Factory{
-		Config:            func() (gh.Config, error) { return config.NewMockConfig(), nil },
+		Config:            cfgFunc,
+		AccountResolver:   authresolve.New(cfgFunc),
 		IOStreams:         ios,
 		TelemetryDisabler: recorder,
 	}
@@ -1601,7 +1603,7 @@ func Test_apiRun_invokingAgent(t *testing.T) {
 	assert.Contains(t, receivedUA, "Agent/copilot-cli")
 }
 
-func Test_apiRun_tokenResolver(t *testing.T) {
+func Test_apiRun_refreshingConfig(t *testing.T) {
 	ios, _, _, _ := iostreams.Test()
 	cfg := config.NewMockConfig()
 	cfgFunc := func() (gh.Config, error) { return cfg, nil }
@@ -1619,9 +1621,9 @@ func Test_apiRun_tokenResolver(t *testing.T) {
 	cmd.SetArgs([]string{"user"})
 	_, err := cmd.ExecuteC()
 	require.NoError(t, err)
-	require.Equal(t, resolver, capturedOpts.TokenResolver)
+	require.Equal(t, resolver, capturedOpts.RefreshingConfig)
 
-	// Verify apiRun forwards TokenResolver and omits RefreshingConfig.
+	// Verify apiRun forwards RefreshingConfig directly.
 	var gotHTTPOpts rootapi.HTTPClientOptions
 	capturedOpts.HttpClient = func(opts rootapi.HTTPClientOptions) (*http.Client, error) {
 		gotHTTPOpts = opts
@@ -1631,19 +1633,7 @@ func Test_apiRun_tokenResolver(t *testing.T) {
 		return &http.Client{Transport: tr}, nil
 	}
 	require.NoError(t, apiRun(capturedOpts))
-	assert.Equal(t, resolver, gotHTTPOpts.TokenResolver)
-	assert.Nil(t, gotHTTPOpts.RefreshingConfig)
-
-	// Verify nil AccountResolver leaves opts.TokenResolver untyped nil.
-	var nilCaptured *ApiOptions
-	nilCmd := NewCmdApi(&cmdutil.Factory{IOStreams: ios, Config: cfgFunc}, func(opts *ApiOptions) error {
-		nilCaptured = opts
-		return nil
-	})
-	nilCmd.SetArgs([]string{"user"})
-	_, err = nilCmd.ExecuteC()
-	require.NoError(t, err)
-	assert.Nil(t, nilCaptured.TokenResolver)
+	assert.Equal(t, resolver, gotHTTPOpts.RefreshingConfig)
 }
 
 func Test_openUserFile(t *testing.T) {

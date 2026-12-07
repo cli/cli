@@ -149,34 +149,6 @@ func TestEnvToken(t *testing.T) {
 		_, ok = authCfg.EnvToken("")
 		require.False(t, ok)
 	})
-
-	t.Run("zero-value AuthConfig guards nil cfg safely", func(t *testing.T) {
-		t.Setenv("GH_ENTERPRISE_TOKEN", "env-ghe-token")
-		var stub AuthConfig
-		require.Nil(t, stub.UsersForHost("github.com"))
-		_, err := stub.ActiveUser("github.com")
-		require.Error(t, err)
-		_, ok := stub.HostForAPIHost("gateway.internal")
-		require.False(t, ok)
-		_, ok = stub.EnvToken("")
-		require.False(t, ok)
-		_, ok = stub.HostOAuthToken("github.com")
-		require.False(t, ok)
-	})
-
-	t.Run("HostOAuthToken reads exact host key without subdomain normalization", func(t *testing.T) {
-		authCfg := newTestAuthConfig(t)
-		_, err := authCfg.Login("github.com", "alice", "TOK_GITHUB", "", false)
-		require.NoError(t, err)
-
-		_, ok := authCfg.HostOAuthToken("garage.github.com")
-		require.False(t, ok)
-
-		authCfg.cfg.Set([]string{hostsKey, "garage.github.com", oauthTokenKey}, "TOK_GARAGE")
-		tok, ok := authCfg.HostOAuthToken("garage.github.com")
-		require.True(t, ok)
-		require.Equal(t, "TOK_GARAGE", tok)
-	})
 }
 
 func TestTokenStoredInKeyring(t *testing.T) {

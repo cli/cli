@@ -8,8 +8,8 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/internal/gh"
+	"github.com/cli/cli/v2/pkg/auth"
 )
 
 //go:generate moq -rm -out client_mock.go . CapiClient
@@ -46,18 +46,7 @@ type authConfig interface {
 // The provided HTTP client will be mutated for use with CAPI, so it should not
 // be reused elsewhere.
 func NewCAPIClient(httpClient *http.Client, authCfg authConfig, host string, capiBaseURL string) *CAPIClient {
-	httpClient.Transport = newCAPITransport(authCfg, nil, host, capiBaseURL, httpClient.Transport)
-	return &CAPIClient{
-		httpClient:  httpClient,
-		host:        host,
-		capiBaseURL: capiBaseURL,
-	}
-}
-
-// NewCAPIClientWithResolver creates a new CAPI client that resolves tokens via
-// an error-aware TokenResolver on every request.
-func NewCAPIClientWithResolver(httpClient *http.Client, resolver api.TokenResolver, host string, capiBaseURL string) *CAPIClient {
-	httpClient.Transport = newCAPITransport(nil, resolver, host, capiBaseURL, httpClient.Transport)
+	httpClient.Transport = newCAPITransport(authCfg, host, capiBaseURL, httpClient.Transport)
 	return &CAPIClient{
 		httpClient:  httpClient,
 		host:        host,
@@ -69,12 +58,11 @@ func NewCAPIClientWithResolver(httpClient *http.Client, resolver api.TokenResolv
 type capiTransport struct {
 	rp       http.RoundTripper
 	authCfg  authConfig
-	resolver api.TokenResolver
 	host     string
 	capiHost string
 }
 
-func newCAPITransport(authCfg authConfig, resolver api.TokenResolver, host string, capiBaseURL string, rp http.RoundTripper) *capiTransport {
+func newCAPITransport(authCfg authConfig, host string, capiBaseURL string, rp http.RoundTripper) *capiTransport {
 	if rp == nil {
 		rp = http.DefaultTransport
 	}
@@ -85,7 +73,6 @@ func newCAPITransport(authCfg authConfig, resolver api.TokenResolver, host strin
 	return &capiTransport{
 		rp:       rp,
 		authCfg:  authCfg,
-		resolver: resolver,
 		host:     host,
 		capiHost: capiHost,
 	}
@@ -100,34 +87,28 @@ func (ct *capiTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// Do not overwrite an explicit Authorization header and never attach
 	// credentials after any cross-host redirect hop.
 	if cloned.Header.Get("Authorization") == "" && !isCrossHostRedirect(req) {
-		var token string
-		switch {
-		case ct.resolver != nil:
-			cred, err := ct.resolver.ResolveToken(req.Context(), ct.host)
-			if err != nil {
-				if req.Body != nil {
-					_ = req.Body.Close()
-				}
-				return nil, err
-			}
-			token = cred.Token
-		case ct.authCfg != nil:
-			// Refresh is best effort: a failed refresh still yields the last stored token and the API decides its validity.
-			cred, _, _ := ct.authCfg.ActiveTokenWithRefresh(ct.host)
-			token = cred.Token
-		default:
+		if ct.authCfg == nil {
 			if req.Body != nil {
 				_ = req.Body.Close()
 			}
 			return nil, errors.New("CAPI authentication source is not configured")
 		}
-		if token == "" {
+		// Refresh is best effort: a failed refresh still yields the last stored token
+		// and the API decides its validity, unless the token source signals ErrMustAbort.
+		cred, _, err := ct.authCfg.ActiveTokenWithRefresh(ct.host)
+		if errors.Is(err, auth.ErrMustAbort) {
+			if req.Body != nil {
+				_ = req.Body.Close()
+			}
+			return nil, err
+		}
+		if cred.Token == "" {
 			if req.Body != nil {
 				_ = req.Body.Close()
 			}
 			return nil, fmt.Errorf("no authentication token found for %s", ct.host)
 		}
-		cloned.Header.Set("Authorization", "Bearer "+token)
+		cloned.Header.Set("Authorization", "Bearer "+cred.Token)
 	}
 
 	// Since this RoundTrip is reused for both Copilot API and
