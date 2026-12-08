@@ -9,6 +9,7 @@ import (
 	"testing"
 	"testing/iotest"
 
+	"github.com/MakeNowJust/heredoc"
 	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/internal/browser"
 	"github.com/cli/cli/v2/internal/ghrepo"
@@ -203,6 +204,20 @@ func Test_diffRun(t *testing.T) {
 			wantStdout: fmt.Sprintf(testDiff, "", "", "", ""),
 			httpStubs: func(reg *httpmock.Registry) {
 				stubDiffRequest(reg, "application/vnd.github.v3.diff", fmt.Sprintf(testDiff, "", "", "", ""))
+			},
+		},
+		{
+			name: "name only with non-matching exclude across four files",
+			opts: DiffOptions{
+				SelectorArg: "123",
+				UseColor:    false,
+				NameOnly:    true,
+				Exclude:     []string{"*.nonexistent"},
+			},
+			wantFields: []string{"number"},
+			wantStdout: "one.txt\ntwo.txt\nthree.txt\nfour.txt\n",
+			httpStubs: func(reg *httpmock.Registry) {
+				stubDiffRequest(reg, "application/vnd.github.v3.diff", joinDiffSections(testMultiFileDiffSections()...))
 			},
 		},
 		{
@@ -525,12 +540,55 @@ func stubDiffRequest(reg *httpmock.Registry, accept, diff string) {
 		})
 }
 
+func testMultiFileDiffSections() []string {
+	return []string{
+		heredoc.Doc(`
+			diff --git a/one.txt b/one.txt
+			--- /dev/null
+			+++ b/one.txt
+			@@ -0,0 +1 @@
+			+one
+		`),
+		heredoc.Doc(`
+			diff --git a/two.txt b/two.txt
+			--- /dev/null
+			+++ b/two.txt
+			@@ -0,0 +1 @@
+			+two
+		`),
+		heredoc.Doc(`
+			diff --git a/three.txt b/three.txt
+			--- /dev/null
+			+++ b/three.txt
+			@@ -0,0 +1 @@
+			+three
+		`),
+		heredoc.Doc(`
+			diff --git a/four.txt b/four.txt
+			--- /dev/null
+			+++ b/four.txt
+			@@ -0,0 +1 @@
+			+four
+		`),
+	}
+}
+
+func joinDiffSections(sections ...string) string {
+	joined := make([]string, len(sections))
+	for i, section := range sections {
+		joined[i] = strings.TrimSuffix(section, "\n")
+	}
+	return strings.Join(joined, "\n") + "\n"
+}
+
 func Test_filterDiff(t *testing.T) {
 	rawDiff := fmt.Sprintf(testDiff, "", "", "", "")
+	multiFileDiff := testMultiFileDiffSections()
 
 	tests := []struct {
 		name     string
 		patterns []string
+		diff     string
 		want     string
 	}{
 		{
@@ -584,10 +642,38 @@ index 73974448..b7fc0154 100644
 			patterns: []string{"*.go"},
 			want:     rawDiff,
 		},
+		{
+			name:     "exclude first file from four-file diff",
+			patterns: []string{"one.txt"},
+			diff:     joinDiffSections(multiFileDiff...),
+			want:     joinDiffSections(multiFileDiff[1:]...),
+		},
+		{
+			name:     "exclude middle file from four-file diff",
+			patterns: []string{"three.txt"},
+			diff:     joinDiffSections(multiFileDiff...),
+			want:     joinDiffSections(multiFileDiff[:2]...) + joinDiffSections(multiFileDiff[3:]...),
+		},
+		{
+			name:     "exclude last file from four-file diff",
+			patterns: []string{"four.txt"},
+			diff:     joinDiffSections(multiFileDiff...),
+			want:     joinDiffSections(multiFileDiff[:3]...),
+		},
+		{
+			name:     "non-matching exclusion preserves four-file diff",
+			patterns: []string{"*.nonexistent"},
+			diff:     joinDiffSections(multiFileDiff...),
+			want:     joinDiffSections(multiFileDiff...),
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			reader, err := filterDiff(strings.NewReader(rawDiff), tt.patterns)
+			diff := tt.diff
+			if diff == "" {
+				diff = rawDiff
+			}
+			reader, err := filterDiff(strings.NewReader(diff), tt.patterns)
 			require.NoError(t, err)
 			got, err := io.ReadAll(reader)
 			require.NoError(t, err)
