@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"os"
 	"os/exec"
 	"path"
 	"regexp"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/cli/cli/v2/internal/env"
 	"github.com/cli/cli/v2/internal/ghinstance"
 	"github.com/cli/safeexec"
 )
@@ -50,6 +52,17 @@ type errWithExitCode interface {
 	ExitCode() int
 }
 
+// Authentication holds invocation-local environment variables and optional
+// account override information for authenticated Git subprocesses.
+type Authentication struct {
+	// Env contains KEY=VALUE environment entries to merge into the subprocess.
+	Env []string
+	// Account is the explicitly selected GitHub account login, when set.
+	// Only when Account is non-empty does AuthenticatedCommand clear configured
+	// credential.username overrides so Git delegates username selection to `gh`.
+	Account string
+}
+
 type Client struct {
 	GhPath  string
 	RepoDir string
@@ -57,6 +70,10 @@ type Client struct {
 	Stderr  io.Writer
 	Stdin   io.Reader
 	Stdout  io.Writer
+
+	// AuthEnv optionally supplies invocation-local authentication overrides
+	// for authenticated Git subprocesses. Plain Command calls do not invoke AuthEnv.
+	AuthEnv func() (Authentication, error)
 
 	mu sync.Mutex
 }
@@ -69,6 +86,7 @@ func (c *Client) Copy() *Client {
 		Stderr:  c.Stderr,
 		Stdin:   c.Stdin,
 		Stdout:  c.Stdout,
+		AuthEnv: c.AuthEnv,
 	}
 }
 
@@ -134,25 +152,53 @@ func CredentialPatternFromHost(host string) CredentialPattern {
 // AuthenticatedCommand is a wrapper around Command that included configuration to use gh
 // as the credential helper for git.
 func (c *Client) AuthenticatedCommand(ctx context.Context, credentialPattern CredentialPattern, args ...string) (*Command, error) {
+	if credentialPattern == disallowedCredentialPattern {
+		return nil, fmt.Errorf("empty credential pattern is not allowed unless provided explicitly")
+	}
+
 	if c.GhPath == "" {
 		// Assumes that gh is in PATH.
 		c.GhPath = "gh"
 	}
 	credHelper := fmt.Sprintf("!%q auth git-credential", c.GhPath)
 
+	var auth Authentication
+	if c.AuthEnv != nil {
+		var err error
+		auth, err = c.AuthEnv()
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	var preArgs []string
-	if credentialPattern == disallowedCredentialPattern {
-		return nil, fmt.Errorf("empty credential pattern is not allowed unless provided explicitly")
-	} else if credentialPattern == AllMatchingCredentialsPattern {
+	if credentialPattern == AllMatchingCredentialsPattern {
 		preArgs = []string{"-c", "credential.helper="}
 		preArgs = append(preArgs, "-c", fmt.Sprintf("credential.helper=%s", credHelper))
+		if auth.Account != "" {
+			preArgs = append(preArgs, "-c", "credential.username=")
+		}
 	} else {
 		preArgs = []string{"-c", fmt.Sprintf("credential.%s.helper=", credentialPattern.pattern)}
 		preArgs = append(preArgs, "-c", fmt.Sprintf("credential.%s.helper=%s", credentialPattern.pattern, credHelper))
+		if auth.Account != "" {
+			preArgs = append(preArgs, "-c", fmt.Sprintf("credential.%s.username=", credentialPattern.pattern))
+		}
 	}
 
 	args = append(preArgs, args...)
-	return c.Command(ctx, args...)
+	cmd, err := c.Command(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
+	if len(auth.Env) > 0 {
+		baseEnv := cmd.Env
+		if baseEnv == nil {
+			baseEnv = os.Environ()
+		}
+		cmd.Env = env.Merge(baseEnv, auth.Env)
+	}
+	return cmd, nil
 }
 
 func (c *Client) Remotes(ctx context.Context) (RemoteSet, error) {

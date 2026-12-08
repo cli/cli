@@ -2,41 +2,38 @@ package login
 
 import (
 	"bufio"
+	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
 
+	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/cli/cli/v2/internal/gh"
+	pkgauth "github.com/cli/cli/v2/pkg/auth"
 	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/cli/cli/v2/pkg/iostreams"
+	ghauth "github.com/cli/go-gh/v2/pkg/auth"
 	"github.com/spf13/cobra"
 )
 
 const tokenUser = "x-access-token"
 
-type config interface {
-	ActiveTokenWithRefresh(string) (gh.Credential, gh.RefreshStatus, error)
-	ActiveUser(string) (string, error)
-}
-
 type CredentialOptions struct {
-	IO     *iostreams.IOStreams
-	Config func() (config, error)
+	IO       *iostreams.IOStreams
+	Config   func() (gh.Config, error)
+	Resolver *authresolve.Resolver
 
 	Operation string
 }
 
 func NewCmdCredential(f *cmdutil.Factory, runF func(*CredentialOptions) error) *cobra.Command {
 	opts := &CredentialOptions{
-		IO: f.IOStreams,
-		Config: func() (config, error) {
-			cfg, err := f.Config()
-			if err != nil {
-				return nil, err
-			}
-			return cfg.Authentication(), nil
-		},
+		IO:       f.IOStreams,
+		Config:   f.Config,
+		Resolver: f.AccountResolver,
 	}
 
 	cmd := &cobra.Command{
@@ -46,6 +43,7 @@ func NewCmdCredential(f *cmdutil.Factory, runF func(*CredentialOptions) error) *
 		Hidden: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts.Operation = args[0]
+			opts.Resolver.SetSelection(authresolve.SelectionFromEnv())
 
 			if runF != nil {
 				return runF(opts)
@@ -107,48 +105,102 @@ func helperRun(opts *CredentialOptions) error {
 		return err
 	}
 
-	if wants["protocol"] != "https" {
+	if wants["protocol"] != "https" || !hasAuthorityHost(wants["host"]) {
 		return cmdutil.SilentError
-	}
-
-	cfg, err := opts.Config()
-	if err != nil {
-		return err
 	}
 
 	lookupHost := wants["host"]
-	var gotUser string
-	// ActiveTokenWithRefresh refreshes an expired or near-expiry token before
-	// handing it to git; for non-refreshable tokens it is a no-op that just returns them.
-	cred, refreshStatus, _ := cfg.ActiveTokenWithRefresh(lookupHost)
-	if cred.Token == "" && strings.HasPrefix(lookupHost, "gist.") {
-		lookupHost = strings.TrimPrefix(lookupHost, "gist.")
-		cred, refreshStatus, _ = cfg.ActiveTokenWithRefresh(lookupHost)
+	ctx := context.Background()
+	var (
+		res authresolve.Resolution
+		err error
+	)
+
+	// When Git requested a specific username (for example via
+	// credential.<host>.username or user@host) with no explicit GH_ACCOUNT
+	// override, resolve that username directly so env tokens still win and
+	// we avoid touching or refreshing the unrelated active user.
+	explicitOverride := opts.Resolver.Selection().Account != ""
+	useGitRequestedUser := !explicitOverride &&
+		wants["username"] != "" &&
+		!strings.EqualFold(wants["username"], tokenUser)
+	if useGitRequestedUser {
+		userResolver := authresolve.New(opts.Config)
+		userResolver.SetSelection(authresolve.Selection{
+			Account: wants["username"],
+			Source:  authresolve.SourceFlag,
+		})
+		res, err = resolveGitHost(ctx, userResolver, opts.Config, lookupHost)
+		if err != nil {
+			if expiredErr, ok := errors.AsType[*authresolve.ExpiredTokenError](err); ok {
+				fmt.Fprintf(opts.IO.ErrOut, "the token for %s has expired; please run 'gh auth login' to re-authenticate\n", expiredErr.Host)
+				return cmdutil.SilentError
+			}
+			if notFound, ok := errors.AsType[*authresolve.AccountNotFoundError](err); ok {
+				// Legacy single-account hosts.yml entries store user + oauth_token
+				// without a users map, so UsersForHost is empty. If ActiveUser
+				// matches wants["username"], fall back to the active resolver.
+				if matchesLegacySingleAccount(opts.Config, notFound.Host, wants["username"]) {
+					res, err = resolveGitHost(ctx, opts.Resolver, opts.Config, lookupHost)
+					if err != nil {
+						if expiredErr, ok := errors.AsType[*authresolve.ExpiredTokenError](err); ok {
+							fmt.Fprintf(opts.IO.ErrOut, "the token for %s has expired; please run 'gh auth login' to re-authenticate\n", expiredErr.Host)
+							return cmdutil.SilentError
+						}
+						fmt.Fprintln(opts.IO.ErrOut, err)
+						return cmdutil.SilentError
+					}
+				} else {
+					return cmdutil.SilentError
+				}
+			} else {
+				fmt.Fprintln(opts.IO.ErrOut, err)
+				return cmdutil.SilentError
+			}
+		}
+	} else {
+		res, err = resolveGitHost(ctx, opts.Resolver, opts.Config, lookupHost)
+		if err != nil {
+			if explicitOverride {
+				// Tell git credential fill to stop immediately when an explicit
+				// account selection fails on a known host.
+				fmt.Fprint(opts.IO.Out, "quit=true\n")
+			}
+			if expiredErr, ok := errors.AsType[*authresolve.ExpiredTokenError](err); ok {
+				fmt.Fprintf(opts.IO.ErrOut, "the token for %s has expired; please run 'gh auth login' to re-authenticate\n", expiredErr.Host)
+				return cmdutil.SilentError
+			}
+			fmt.Fprintln(opts.IO.ErrOut, err)
+			return cmdutil.SilentError
+		}
 	}
 
-	// A rejected refresh token can only be recovered by re-authenticating. Notify the user on
-	// stderr, which git surfaces, and hand git no credential rather than one that is already dead.
-	if refreshStatus == gh.RefreshStatusExpired {
-		fmt.Fprintf(opts.IO.ErrOut, "the token for %s has expired; please run 'gh auth login' to re-authenticate\n", lookupHost)
+	cred := res.Credential
+	if res.RefreshStatus == gh.RefreshStatusExpired {
+		if explicitOverride {
+			fmt.Fprint(opts.IO.Out, "quit=true\n")
+		}
+		fmt.Fprintf(opts.IO.ErrOut, "the token for %s has expired; please run 'gh auth login' to re-authenticate\n", res.Host)
 		return cmdutil.SilentError
 	}
 
-	gotToken, source := cred.Token, cred.Source
-
-	if strings.HasSuffix(source, "_TOKEN") {
+	gotToken := cred.Token
+	var gotUser string
+	if res.Source == authresolve.SourceEnvToken || strings.HasSuffix(cred.Source, "_TOKEN") {
 		gotUser = tokenUser
+	} else if res.Account != "" {
+		gotUser = res.Account
 	} else {
-		gotUser, _ = cfg.ActiveUser(lookupHost)
-		if gotUser == "" {
-			gotUser = tokenUser
-		}
+		gotUser = tokenUser
 	}
+	explicitOverride = explicitOverride &&
+		(res.Source == authresolve.SourceFlag || res.Source == authresolve.SourceEnvAccount)
 
 	if gotUser == "" || gotToken == "" {
 		return cmdutil.SilentError
 	}
 
-	if wants["username"] != "" && gotUser != tokenUser && !strings.EqualFold(wants["username"], gotUser) {
+	if !explicitOverride && wants["username"] != "" && gotUser != tokenUser && !strings.EqualFold(wants["username"], gotUser) {
 		return cmdutil.SilentError
 	}
 
@@ -193,4 +245,93 @@ func helperRun(opts *CredentialOptions) error {
 	fmt.Fprintf(opts.IO.Out, "password=%s\n", gotToken)
 
 	return nil
+}
+
+// hasAuthorityHost reports whether hostPort contains a non-empty hostname
+// component after stripping any explicit :port suffix.
+func hasAuthorityHost(hostPort string) bool {
+	h := hostPort
+	if splitHost, _, err := net.SplitHostPort(hostPort); err == nil {
+		h = splitHost
+	}
+	return strings.TrimSpace(h) != ""
+}
+
+// matchesLegacySingleAccount reports whether host is configured in the legacy
+// single-account or token-only format (no users map) and allows username:
+// either ActiveUser matches username, or ActiveUser is empty or x-access-token
+// (preserving pre-multi-account fallback to x-access-token for token-only hosts).
+func matchesLegacySingleAccount(fullConfig func() (gh.Config, error), host, username string) bool {
+	if host == "" || username == "" {
+		return false
+	}
+	cfg, err := fullConfig()
+	if err != nil {
+		return false
+	}
+	auth := cfg.Authentication()
+	if len(auth.UsersForHost(host)) > 0 {
+		return false
+	}
+	activeUser, _ := auth.ActiveUser(host)
+	if activeUser == "" || strings.EqualFold(activeUser, tokenUser) {
+		return true
+	}
+	return strings.EqualFold(activeUser, username)
+}
+
+// hasDirectConfiguredHost reports whether host has any persisted configuration
+// or keyring entry (including an unreadable or malformed record), so gist.<host>
+// never falls back to its parent host when gist.<host> was configured.
+func hasDirectConfiguredHost(fullConfig func() (gh.Config, error), host string) bool {
+	if host == "" {
+		return false
+	}
+	cfg, err := fullConfig()
+	if err != nil {
+		return true
+	}
+	return cfg.Authentication().HasStoredHostConfig(host)
+}
+
+// resolveGitHost resolves credentials for a Git HTTPS host, retrying with the
+// "gist." prefix stripped only when a gist host genuinely has no direct
+// authentication configured. It disables api_host reverse mapping because
+// api_host applies only to API requests.
+func resolveGitHost(ctx context.Context, resolver *authresolve.Resolver, fullConfig func() (gh.Config, error), host string) (authresolve.Resolution, error) {
+	res, err := resolveDirectGitHost(ctx, resolver, host)
+	if !strings.HasPrefix(strings.ToLower(host), "gist.") {
+		return res, err
+	}
+	// Do not fall back to the parent host on errors (such as expired tokens,
+	// missing selected accounts on a directly configured gist host, or storage
+	// errors), when a usable or expired credential was already resolved, when
+	// stripping leaves an empty host, when host already normalizes to the
+	// stripped host (for example gist.github.com -> github.com), or when
+	// gist.<host> has a direct configured/unreadable entry of its own.
+	if err != nil {
+		return authresolve.Resolution{}, err
+	}
+	if res.Credential.Token != "" || res.RefreshStatus == gh.RefreshStatusExpired {
+		return res, nil
+	}
+	stripped := host[len("gist."):]
+	if stripped == "" || strings.EqualFold(ghauth.NormalizeHostname(host), ghauth.NormalizeHostname(stripped)) {
+		return res, nil
+	}
+	if hasDirectConfiguredHost(fullConfig, host) {
+		return res, nil
+	}
+	return resolveDirectGitHost(ctx, resolver, stripped)
+}
+
+func resolveDirectGitHost(ctx context.Context, resolver *authresolve.Resolver, host string) (authresolve.Resolution, error) {
+	res, err := resolver.ResolveWithRefresh(ctx, authresolve.Target{
+		Host:           host,
+		DisableAPIHost: true,
+	})
+	if err != nil && !errors.Is(err, pkgauth.ErrMustAbort) {
+		return res, nil
+	}
+	return res, err
 }
