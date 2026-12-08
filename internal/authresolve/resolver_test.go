@@ -748,3 +748,14 @@ func TestResolverActiveTokenWithRefreshNoDoubleAPIHostHop(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "token TOK_A_BOB", gotAuth)
 }
+
+func TestSelectionFromEnv(t *testing.T) {
+	t.Setenv(AccountEnvVar, "")
+	assert.Equal(t, Selection{}, SelectionFromEnv())
+
+	t.Setenv(AccountEnvVar, "   ")
+	assert.Equal(t, Selection{}, SelectionFromEnv())
+
+	t.Setenv(AccountEnvVar, " bob ")
+	assert.Equal(t, Selection{Account: "bob", Source: SourceEnvAccount}, SelectionFromEnv())
+}

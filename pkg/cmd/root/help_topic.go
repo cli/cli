@@ -55,6 +55,15 @@ var HelpTopics = []helpTopic{
 			authenticated with, the stored credentials will be used. Otherwise, setting %[1]sGH_TOKEN%[1]s or
 			%[1]sGH_ENTERPRISE_TOKEN%[1]s is required, depending on the targeted host.
 
+			%[1]sGH_ACCOUNT%[1]s: select a saved GitHub account login for one invocation without
+			changing the saved active account. Takes lower precedence than environment tokens
+			(%[1]sGH_TOKEN%[1]s, %[1]sGITHUB_TOKEN%[1]s, %[1]sGH_ENTERPRISE_TOKEN%[1]s,
+			%[1]sGITHUB_ENTERPRISE_TOKEN%[1]s) and the %[1]s--account%[1]s flag. The %[1]s--account%[1]s flag works
+			with supported commands and plain aliases; use %[1]sGH_ACCOUNT%[1]s for indexed aliases
+			(%[1]s$1%[1]s) and shell aliases (%[1]s!%[1]s). Extensions inherit %[1]sGH_ACCOUNT%[1]s when exported,
+			and extensions that invoke %[1]sgh%[1]s or read %[1]sGH_ACCOUNT%[1]s honor it (extensions calling
+			the GitHub API directly via %[1]sgo-gh%[1]s use the active account).
+
 			%[1]sGH_REPO%[1]s: specify the GitHub repository in the %[1]s[HOST/]OWNER/REPO%[1]s format for commands
 			that otherwise operate on a local repository.
 

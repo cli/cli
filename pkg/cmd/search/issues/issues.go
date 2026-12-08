@@ -85,7 +85,7 @@ func NewCmdIssues(f *cmdutil.Factory, runF func(*shared.IssuesOptions) error) *c
 			$ gh search issues "feature broken" --search-type hybrid
 		`),
 		RunE: func(c *cobra.Command, args []string) error {
-			if len(args) == 0 && c.Flags().NFlag() == 0 {
+			if len(args) == 0 && cmdutil.EffectiveFlagCount(c) == 0 {
 				return cmdutil.FlagErrorf("specify search keywords or flags")
 			}
 			if opts.Query.Limit < 1 || opts.Query.Limit > shared.SearchMaxResults {

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -34,10 +35,24 @@ const (
 	SourceActive Source = "active"
 )
 
+// AccountEnvVar is the environment variable selecting a saved GitHub account
+// login for a single command invocation.
+const AccountEnvVar = "GH_ACCOUNT"
+
 // Selection captures an invocation-local account override from --account or GH_ACCOUNT.
 type Selection struct {
 	Account string
 	Source  Source
+}
+
+// SelectionFromEnv returns the invocation-local account override from
+// AccountEnvVar, or a zero Selection when unset or blank.
+func SelectionFromEnv() Selection {
+	account := strings.TrimSpace(os.Getenv(AccountEnvVar))
+	if account == "" {
+		return Selection{}
+	}
+	return Selection{Account: account, Source: SourceEnvAccount}
 }
 
 // Target identifies the destination being authenticated. It is a struct so
@@ -518,7 +533,7 @@ func lookupUserTokenStrict(auth AuthProvider, host, user string, refresh bool) (
 
 func selectionLabel(sel Selection) string {
 	if sel.Source == SourceEnvAccount {
-		return "GH_ACCOUNT"
+		return AccountEnvVar
 	}
 	return "--account"
 }
