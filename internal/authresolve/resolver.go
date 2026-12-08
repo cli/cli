@@ -1,5 +1,5 @@
 // Package authresolve resolves the effective GitHub account and credential
-// for a target host without mutating persistent authentication configuration.
+// for a target host.
 package authresolve
 
 import (
@@ -135,7 +135,7 @@ func (e *AccountNotFoundError) Is(target error) bool {
 
 // BoundAccountMissingError is returned when a persistent identity binding
 // points at an account that is no longer logged in on the target host.
-// Resolution fails closed rather than falling back to the global active account.
+// Resolution fails closed.
 type BoundAccountMissingError struct {
 	Host      string
 	Account   string
@@ -338,8 +338,7 @@ func (r *Resolver) resolve(ctx context.Context, target Target, refresh bool, ski
 
 	// 2. Invocation override (--account flag or GH_ACCOUNT environment variable).
 	if sel.Account != "" {
-		// Leave unknown external hosts (such as gist.githubusercontent.com)
-		// unauthenticated rather than failing with AccountNotFoundError.
+		// Leave unknown external hosts (such as gist.githubusercontent.com) unauthenticated.
 		if !isKnownHost(auth, canonicalHost, mappedViaAPIHost) {
 			return Resolution{
 				Host:          canonicalHost,
