@@ -3,6 +3,7 @@ package cmdutil
 import (
 	"errors"
 	"fmt"
+	"os/exec"
 
 	"github.com/AlecAivazis/survey/v2/terminal"
 )
@@ -33,6 +34,12 @@ func (fe *FlagError) Unwrap() error {
 
 // SilentError is an error that triggers exit code 1 without any error messaging
 var SilentError = errors.New("SilentError")
+
+// ExternalCommandExitError propagates a non-zero exit code from a child
+// process without printing additional error messaging.
+type ExternalCommandExitError struct {
+	*exec.ExitError
+}
 
 // CancelError signals user-initiated cancellation
 var CancelError = errors.New("CancelError")
