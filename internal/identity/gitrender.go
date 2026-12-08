@@ -85,11 +85,14 @@ func renderIdentityConfig(id Identity) ([]byte, error) {
 		options = append(options, &gitconfig.Option{Key: "gitEmail", Value: id.GitEmail})
 		attribution = append(attribution, &gitconfig.Option{Key: "email", Value: id.GitEmail})
 	}
-	cfg.Sections = append(cfg.Sections, configSubsection("gh-identity", id.Host, options))
-	for _, host := range identityCredentialHosts(id.Host) {
-		cfg.Sections = append(cfg.Sections, configSubsection("credential", "https://"+host, gitconfig.Options{
-			{Key: "username", Value: id.Account},
-		}))
+	if id.SSHHost != "" {
+		fmt.Fprintf(&b, "\tsshHost = %s\n", escapeGitConfigValue(id.SSHHost))
+	}
+	fmt.Fprintf(&b, "[credential %s]\n", escapeGitConfigSubsection("https://"+id.Host))
+	fmt.Fprintf(&b, "\tusername = %s\n", escapeGitConfigValue(id.Account))
+	if gistHost, ok := GistCredentialHost(id.Host); ok {
+		fmt.Fprintf(&b, "[credential %s]\n", escapeGitConfigSubsection("https://"+gistHost))
+		fmt.Fprintf(&b, "\tusername = %s\n", escapeGitConfigValue(id.Account))
 	}
 	if len(attribution) > 0 {
 		cfg.Sections = append(cfg.Sections, &gitconfig.Section{Name: "user", Options: attribution})
@@ -155,6 +158,20 @@ func renderOwnerCredentialConfig(host, ghPath string) ([]byte, error) {
 	return encodeManagedConfig(cfg)
 }
 
+// renderSSHConfig renders credentials/ssh/config.gitconfig, which is written
+// ONLY when at least one active binding references an identity with SSHHost != ""
+// and included ONLY inside that binding's [includeIf ...] directives.
+func renderSSHConfig(isWindows bool, ghPath string) []byte {
+	sshCmd := formatGitSSHCommand(isWindows, ghPath)
+	var b strings.Builder
+	b.WriteString("# Managed by `gh auth use`. Do not edit.\n")
+	b.WriteString("[core]\n")
+	fmt.Fprintf(&b, "\tsshCommand = %s\n", escapeGitConfigValue(sshCmd))
+	b.WriteString("[ssh]\n")
+	b.WriteString("\tvariant = \"ssh\"\n")
+	return []byte(b.String())
+}
+
 // asciiCaseInsensitiveGlob turns ASCII letters in s into Git wildmatch
 // case-insensitive character classes (for example "acme" -> "[aA][cC][mM][eE]").
 func asciiCaseInsensitiveGlob(s string) string {
@@ -194,6 +211,51 @@ func ownerIncludePatterns(host, owner string) []string {
 		fmt.Sprintf("hasconfig:remote.*.url:https://%s:443/%s/**", hostGlob, ownerGlob),
 		fmt.Sprintf("hasconfig:remote.*.url:https://*@%s:443/%s/**", hostGlob, ownerGlob),
 	}
+}
+
+// ownerSSHIncludePatterns returns Git 2.36+ hasconfig:remote.*.url: includeIf
+// conditions matching SSH remotes (SCP-style with or without userinfo/leading
+// slash, ssh:// and git+ssh:// with optional userinfo and default port :22,
+// plus ssh.<host> SCP, port-less, :22, and :443 variants for github.com and
+// *.ghe.com tenancies) for an SSH-enabled owner binding (SSHHost != "").
+func ownerSSHIncludePatterns(host, owner, sshHost string) []string {
+	ownerGlob := asciiCaseInsensitiveGlob(owner)
+	hosts := []string{host}
+	if sshHost != "" && !strings.EqualFold(sshHost, host) {
+		hosts = append(hosts, sshHost)
+	}
+	sshHost443, hasSSH443Host := sshOver443Host(host)
+	if hasSSH443Host && !slices.ContainsFunc(hosts, func(h string) bool { return strings.EqualFold(h, sshHost443) }) {
+		hosts = append(hosts, sshHost443)
+	}
+	var out []string
+	for _, h := range hosts {
+		hGlob := asciiCaseInsensitiveGlob(h)
+		out = append(out,
+			fmt.Sprintf("hasconfig:remote.*.url:*@%s:%s/**", hGlob, ownerGlob),
+			fmt.Sprintf("hasconfig:remote.*.url:*@%s:/%s/**", hGlob, ownerGlob),
+			fmt.Sprintf("hasconfig:remote.*.url:%s:%s/**", hGlob, ownerGlob),
+			fmt.Sprintf("hasconfig:remote.*.url:%s:/%s/**", hGlob, ownerGlob),
+		)
+		for _, scheme := range []string{"ssh", "git+ssh"} {
+			out = append(out,
+				fmt.Sprintf("hasconfig:remote.*.url:%s://*@%s/%s/**", scheme, hGlob, ownerGlob),
+				fmt.Sprintf("hasconfig:remote.*.url:%s://%s/%s/**", scheme, hGlob, ownerGlob),
+				fmt.Sprintf("hasconfig:remote.*.url:%s://*@%s:22/%s/**", scheme, hGlob, ownerGlob),
+				fmt.Sprintf("hasconfig:remote.*.url:%s://%s:22/%s/**", scheme, hGlob, ownerGlob),
+			)
+		}
+	}
+	if hasSSH443Host {
+		ssh443Glob := asciiCaseInsensitiveGlob(sshHost443)
+		for _, scheme := range []string{"ssh", "git+ssh"} {
+			out = append(out,
+				fmt.Sprintf("hasconfig:remote.*.url:%s://*@%s:443/%s/**", scheme, ssh443Glob, ownerGlob),
+				fmt.Sprintf("hasconfig:remote.*.url:%s://%s:443/%s/**", scheme, ssh443Glob, ownerGlob),
+			)
+		}
+	}
+	return out
 }
 
 func scopeKindRank(k ScopeKind) int {
@@ -252,22 +314,42 @@ func sortBindings(bindings []Binding) []Binding {
 // metadata and scoped [includeIf ...] directives only, ordered owner ->
 // shallowest directory -> deepest directory -> repository so Git's
 // last-writer-wins rules match `gh`'s precedence. Owner bindings include
-// credentials/owners/<host>.gitconfig and the attribution-only
-// identities/attribution/<name>.gitconfig.
+// credentials/owners/<host>.gitconfig and attribution-only
+// identities/attribution/<name>.gitconfig. Scoped SSH config
+// (credentials/ssh/config.gitconfig) is included ONLY inside [includeIf ...]
+// blocks whose identity sets SSHHost != "".
 func renderAuthConfig(
 	bindings []Binding,
 	credPathFunc func(host string) string,
 	ownerCredPathFunc func(host string) string,
 	identityPathFunc func(name string) string,
 	ownerAttrPathFunc func(name string) string,
-) ([]byte, error) {
-	cfg := gitconfig.New()
-	for idx, bind := range sortBindings(bindings) {
-		cfg.Sections = append(cfg.Sections, configSubsection("gh-auth-binding", strconv.Itoa(idx), gitconfig.Options{
-			{Key: "identity", Value: bind.Identity},
-			{Key: "host", Value: bind.Host},
-			{Key: string(bind.Kind), Value: bind.Path},
-		}))
+	sshConfigPath string,
+	identityLookup func(name string) (Identity, bool),
+) []byte {
+	sorted := sortBindings(isWindows, bindings)
+	normSSHPath := ""
+	if sshConfigPath != "" {
+		normSSHPath = normalizeGitPath(isWindows, sshConfigPath)
+	}
+	var b strings.Builder
+	b.WriteString("# Managed by `gh auth use`. Do not edit.\n")
+	for idx, bind := range sorted {
+		fmt.Fprintf(&b, "[gh-auth-binding %q]\n", strconv.Itoa(idx))
+		fmt.Fprintf(&b, "\tidentity = %s\n", escapeGitConfigValue(bind.Identity))
+		fmt.Fprintf(&b, "\thost = %s\n", escapeGitConfigValue(bind.Host))
+		switch bind.Kind {
+		case ScopeOwner:
+			fmt.Fprintf(&b, "\towner = %s\n", escapeGitConfigValue(bind.Path))
+		case ScopeDirectory:
+			fmt.Fprintf(&b, "\tdirectory = %s\n", escapeGitConfigValue(bind.Path))
+		default:
+			fmt.Fprintf(&b, "\trepository = %s\n", escapeGitConfigValue(bind.Path))
+		}
+
+		id, ok := identityLookup(bind.Identity)
+		hasSSH := ok && id.SSHHost != "" && normSSHPath != ""
+
 		var (
 			credPath   string
 			secondPath string
@@ -287,13 +369,20 @@ func renderAuthConfig(
 			secondPath = normalizeGitPath(identityPathFunc(bind.Identity))
 			directives = repositoryIncludePatterns(bind.Path)
 		}
-		for _, directive := range directives {
-			// Retain each occurrence and its two paths, even when another
-			// binding uses the same include condition.
-			cfg.Sections = append(cfg.Sections, configSubsection("includeIf", directive, gitconfig.Options{
-				{Key: "path", Value: credPath},
-				{Key: "path", Value: secondPath},
-			}))
+		for _, dir := range directives {
+			fmt.Fprintf(&b, "[includeIf %s]\n", escapeGitConfigSubsection(dir))
+			fmt.Fprintf(&b, "\tpath = %s\n", escapeGitConfigValue(credPath))
+			fmt.Fprintf(&b, "\tpath = %s\n", escapeGitConfigValue(secondPath))
+			if hasSSH {
+				fmt.Fprintf(&b, "\tpath = %s\n", escapeGitConfigValue(normSSHPath))
+			}
+		}
+		if bind.Kind == ScopeOwner && hasSSH {
+			for _, dir := range ownerSSHIncludePatterns(bind.Host, bind.Path, id.SSHHost) {
+				fmt.Fprintf(&b, "[includeIf %s]\n", escapeGitConfigSubsection(dir))
+				fmt.Fprintf(&b, "\tpath = %s\n", escapeGitConfigValue(normSSHPath))
+				fmt.Fprintf(&b, "\tpath = %s\n", escapeGitConfigValue(secondPath))
+			}
 		}
 	}
 	return encodeManagedConfig(cfg)
@@ -315,6 +404,41 @@ func parseIdentityConfig(data []byte) (Identity, error) {
 				GitName: subsection.Option("gitName"), GitEmail: subsection.Option("gitEmail"),
 			})
 		}
+		name := lastValue(s.values, "name")
+		account := lastValue(s.values, "account")
+		if err := ValidateName(name); err != nil {
+			return Identity{}, err
+		}
+		if err := ValidateAccount(account); err != nil {
+			return Identity{}, err
+		}
+		var gitName, gitEmail, sshHost string
+		if raw := lastValue(s.values, "gitname"); raw != "" {
+			gitName, err = NormalizeGitName(raw)
+			if err != nil {
+				return Identity{}, err
+			}
+		}
+		if raw := lastValue(s.values, "gitemail"); raw != "" {
+			gitEmail, err = NormalizeGitEmail(raw)
+			if err != nil {
+				return Identity{}, err
+			}
+		}
+		if raw := lastValue(s.values, "sshhost"); raw != "" {
+			if err := ValidateSSHHost(raw); err != nil {
+				return Identity{}, err
+			}
+			sshHost = raw
+		}
+		return Identity{
+			Name:     name,
+			Host:     host,
+			Account:  account,
+			GitName:  gitName,
+			GitEmail: gitEmail,
+			SSHHost:  sshHost,
+		}, nil
 	}
 	return Identity{}, fmt.Errorf("missing [gh-identity] section")
 }
