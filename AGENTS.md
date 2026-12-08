@@ -102,3 +102,4 @@ For PR review, use [code-review](.github/skills/code-review/SKILL.md).
 For sandboxed reproductions with `ghmock`, use [ghmock](.github/skills/ghmock/SKILL.md).
 For authorized maintainer debt maintenance, use [tech-debt-burndown](.github/skills/tech-debt-burndown/SKILL.md).
 For terminal demonstration evidence, use [vhs-demo](.github/skills/vhs-demo/SKILL.md).
+When addressing or creating review feedback on agent work, use [repo-hillclimb](.github/skills/repo-hillclimb/SKILL.md).
