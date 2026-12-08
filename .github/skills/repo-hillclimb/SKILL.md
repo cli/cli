@@ -354,8 +354,9 @@ Who answers review comments:
 **If running in dry-run mode:**
 
 1. Do **not** push the branch and do **not** run `gh pr create`.
-2. Capture the exact `git diff`, branch name, commit message, PR title, label
-   (`repo-hillclimb`), and complete rendered PR body.
+2. Capture the committed patch (`git -C "$WORKTREE_DIR/repo" diff origin/trunk..HEAD`),
+   branch name, commit message, PR title, label (`repo-hillclimb`), and
+   complete rendered PR body before cleanup deletes the branch.
 3. Clean up the temporary worktree, temporary directory, and temporary local
    branch:
    ```bash
