@@ -27,6 +27,14 @@ The executable starts at [main](../cmd/gh/main.go), delegates to
 [`ghcmd.Main`](../internal/ghcmd/cmd.go), and builds the command tree through
 `root.NewCmdRoot`.
 
+Command constructors and run functions can read client-side rollout flags from
+the immutable `Factory.FeatureFlags` snapshot via `f.FeatureFlags.Enabled("...")`
+without performing I/O. Startup populates the snapshot before `root.NewCmdRoot`,
+and its zero value disables every flag so direct command constructors, ordinary
+unit tests, and documentation generation remain offline. See
+[Client-side feature flags](api-and-hosts.md#client-side-feature-flags) for
+evaluation, caching, and background refresh behavior.
+
 Defer repository/Git discovery (`BaseRepo`, `Remotes`, `Branch`) until `RunE` or
 the run function, not construction. In particular, **bind
 `opts.BaseRepo = f.BaseRepo` inside `RunE`**.

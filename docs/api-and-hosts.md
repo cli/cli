@@ -46,6 +46,70 @@ The logical GitHub host still owns authentication, Git remotes, and web URLs;
 an API gateway is not a replacement repository host. Do not assume every
 command or service is already migrated or should use the gateway.
 
+## Client-side feature flags
+
+[`internal/featureflags`](../internal/featureflags/snapshot.go) provides
+per-user client-side feature flags for `gh`. It is separate from
+[`internal/featuredetection`](../internal/featuredetection/feature_detection.go),
+which probes host API capabilities.
+
+`ghcmd.Main` evaluates registered flags synchronously from local state into
+`Factory.FeatureFlags` before calling `root.NewCmdRoot`, so help text, command
+registration, flags, and completions observe consistent values with zero
+network wait and zero foreground OS keyring access. `FeatureFlags` is an
+immutable value; its zero value disables every flag, keeping direct command
+constructors, ordinary unit tests, and documentation generation offline. Tests
+can inject values with `featureflags.NewSnapshot`.
+
+Each registered `Definition` chooses its remote evaluation scope
+(`ScopeActiveAccount` by default, or `ScopeAnyAccount` for machine-wide flags)
+and optional local overrides (`EnvVar` and `ConfigKey`). Evaluation precedence
+is `env > user-provided config > remote > DefaultValue`. For `ScopeActiveAccount`,
+`ConfigKey` overrides resolve in exact host, canonical host, then global config
+order; `ScopeAnyAccount` checks global config only. Only config entries with
+`gh.ConfigUserProvided` override remote values so registered config defaults do
+not shadow rollouts.
+
+Remote flag refreshes call `POST /twirp/clientappsfe.identity.v1.ViewerAPI/GetFeatureFlags`
+on `https://cafe.github.com` for `github.com` and `https://cafe.<tenant>.ghe.com`
+for GitHub Enterprise Cloud with data residency (`*.ghe.com`). For development
+and local testing, `GH_FEATURE_FLAG_SERVER_URL` overrides the base URL (HTTPS is
+required for non-loopback hosts; plain HTTP is permitted only on loopback hosts
+and bypasses proxies) and isolates cache writes in `override-v1.json`. Refresh
+sends stored credentials for eligible accounts without client-side token prefix
+filtering and caches HTTP 401/403 rejections (`auth_rejected`) for one hour.
+CI environments (`CI`, `GITHUB_ACTIONS`, `BUILD_NUMBER`, `RUN_ID`), active-account
+lookups under `GH_TOKEN`/`GITHUB_TOKEN`, and GitHub Enterprise Server hosts are
+skipped.
+
+Cached values live in a dedicated JSON file under `go-gh`'s cache directory
+(`feature-flags/v1.json`, or `override-v1.json` when overridden) rather than
+`go-gh`'s HTTP cache so Twirp `POST` responses, offline stale-while-revalidate
+reads without foreground keyring access, negative caching, and failure backoff
+are handled in one place. See the package doc in
+[`internal/featureflags/snapshot.go`](../internal/featureflags/snapshot.go)
+for the full rationale.
+
+Cached entries are fresh for one hour. On a miss, expiry, or newly registered
+flag, startup serves disabled defaults or stale valid values immediately and
+spawns the hidden detached `refresh-feature-flags` worker (see
+[`internal/ghcmd/feature_flags.go`](../internal/ghcmd/feature_flags.go)). The
+worker is intercepted at the top of `ghcmd.Main` (only when the internal
+attempt marker is set, so user aliases or extensions named
+`refresh-feature-flags` still reach normal command dispatch) before telemetry,
+update checks, and command-tree construction. It strips raw auth token
+environment variables, absolutizes relative config and cache directory paths
+before changing to `os.TempDir()`, leaves `Stdin`/`Stdout`/`Stderr` `nil`
+(connected directly to the OS null device to prevent Unix `SIGPIPE` after a
+short-lived parent exits), uses an isolated HTTP/1.1 client that ignores
+`http_unix_socket` and disables redirects, and reads stored credentials
+read-only without rotating refresh tokens. Concurrent workers deduplicate with
+non-blocking `flock.TryLock`, replace cache files via `atomicfile.Write`, skip
+spawning when the cache directory is not writable, and record attempt-owned
+failures in a 1-minute cooldown file. Feature-flag errors never fail a `gh`
+command or alter stdout; diagnostics appear on stderr only when `GH_DEBUG` is
+enabled.
+
 ## Feature detection and cleanup
 
 Reuse [`featuredetection.Detector`](../internal/featuredetection/feature_detection.go)
