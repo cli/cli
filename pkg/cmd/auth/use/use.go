@@ -32,6 +32,7 @@ type UseOptions struct {
 	RepoRemoteHosts  func(context.Context, *git.Client, string) ([]string, error)
 	DetectSSHRemotes func(context.Context, *git.Client, string, string) ([]idstore.SSHRemote, error)
 	InspectHelpers   func(context.Context, *idstore.Store, *git.Client, idstore.InspectOptions) (idstore.HelperReport, error)
+	InspectSSH       func(context.Context, *idstore.Store, *git.Client, idstore.InspectSSHOptions) (idstore.SSHConfigReport, error)
 	Exporter         cmdutil.Exporter
 	Context          context.Context
 
@@ -97,6 +98,7 @@ func NewCmdUse(f *cmdutil.Factory, runF func(*UseOptions) error) *cobra.Command 
 			return idstore.DetectSSHRemotes(ctx, gc, dir, host, ghssh.NewTranslator())
 		},
 		InspectHelpers: idstore.InspectCredentialHelpers,
+		InspectSSH:     idstore.InspectSSHConfig,
 	}
 
 	cmd := &cobra.Command{
@@ -111,10 +113,10 @@ func NewCmdUse(f *cmdutil.Factory, runF func(*UseOptions) error) *cobra.Command 
 			When a logged-in account name is given and no matching identity exists yet,
 			%[1]sgh%[1]s creates an identity with that name automatically before binding it.
 
-			Core HTTPS bindings apply to HTTPS remotes only. Repositories with SSH
-			remotes for the target host are refused without modifying configuration.
-			Owner bindings (%[1]s--owner%[1]s) require Git 2.36 or newer and take lower
-			precedence than repository and directory bindings.
+			Repositories with SSH remotes for the target host require an identity with
+			%[1]s--ssh-host <alias>%[1]s configured (otherwise binding is refused without modifying
+			configuration). Owner bindings (%[1]s--owner%[1]s) require Git 2.36 or newer and take
+			lower precedence than repository and directory bindings.
 
 			If an existing non-%[1]sgh%[1]s Git credential helper (such as macOS Keychain or
 			Git Credential Manager) is active for the host, %[1]sgh%[1]s warns and asks for
