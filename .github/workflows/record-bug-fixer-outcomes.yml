@@ -1,0 +1,117 @@
+name: Record bug-fixer outcomes
+
+on:
+  issues:
+    types: [closed]
+  pull_request:
+    types: [closed]
+
+permissions: {}
+
+jobs:
+  issue-closed:
+    if: >-
+      github.event_name == 'issues' &&
+      (contains(github.event.issue.labels.*.name, 'auto-bugfix-assessing') ||
+       contains(github.event.issue.labels.*.name, 'auto-bugfix-fixing') ||
+       contains(github.event.issue.labels.*.name, 'auto-bugfix-in-review'))
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      ISSUE_NUMBER: ${{ github.event.issue.number }}
+    steps:
+      - name: Record the issue's closing outcome
+        shell: bash
+        run: |
+          eligible=$(gh issue view "$ISSUE_NUMBER" --json state,labels --jq '
+            .state == "CLOSED" and
+            any(.labels[]; .name | test("^auto-bugfix-(assessing|fixing|in-review)$")) and
+            (any(.labels[]; .name | test("^auto-bugfix-(merged|closed-unmerged|closed-externally|failed|ineligible|maintainer-skipped)$")) | not)')
+          [ "$eligible" = true ] || exit 0
+
+          # GraphQL variables must reach the API without shell expansion.
+          # shellcheck disable=SC2016
+          closer=$(gh api graphql \
+            -F owner="${GH_REPO%/*}" -F repo="${GH_REPO#*/}" -F n="$ISSUE_NUMBER" \
+            -f query='
+              query($owner: String!, $repo: String!, $n: Int!) {
+                repository(owner: $owner, name: $repo) {
+                  issue(number: $n) {
+                    timelineItems(itemTypes: CLOSED_EVENT, last: 1) {
+                      nodes {
+                        ... on ClosedEvent {
+                          closer {
+                            ... on PullRequest {
+                              merged
+                              number
+                              repository { nameWithOwner }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }' \
+            --jq '.data.repository.issue.timelineItems.nodes[0].closer
+              | select(.merged == true)
+              | "\(.repository.nameWithOwner)/issues/\(.number)/labels"')
+          state=auto-bugfix-closed-externally
+          if [ -n "$closer" ]; then
+            origin=$(gh api --paginate "repos/$closer" --jq '.[] | select(.name == "auto-bugfix-origin") | .name')
+            if [ -n "$origin" ]; then
+              state=auto-bugfix-merged
+            fi
+          fi
+          gh issue edit "$ISSUE_NUMBER" \
+            --remove-label auto-bugfix-assessing,auto-bugfix-fixing,auto-bugfix-in-review \
+            --add-label "$state"
+
+  pr-closed-unmerged:
+    if: >-
+      github.event_name == 'pull_request' &&
+      !github.event.pull_request.merged &&
+      contains(github.event.pull_request.labels.*.name, 'auto-bugfix-origin')
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+    steps:
+      - name: Record linked issues' unmerged outcome
+        shell: bash
+        run: |
+          # GraphQL variables must reach the API without shell expansion.
+          # shellcheck disable=SC2016
+          issues=$(gh api graphql --paginate \
+            -F owner="${GH_REPO%/*}" -F repo="${GH_REPO#*/}" -F n="$PR_NUMBER" \
+            -f query='
+              query($owner: String!, $repo: String!, $n: Int!, $endCursor: String) {
+                repository(owner: $owner, name: $repo) {
+                  pullRequest(number: $n) {
+                    closingIssuesReferences(first: 100, after: $endCursor) {
+                      nodes { number repository { nameWithOwner } }
+                      pageInfo { hasNextPage endCursor }
+                    }
+                  }
+                }
+              }' \
+            --jq '.data.repository.pullRequest.closingIssuesReferences.nodes[]
+              | select(.repository.nameWithOwner == env.GH_REPO) | .number')
+          for n in $issues; do
+            eligible=$(gh issue view "$n" --json state,labels --jq '
+              .state == "OPEN" and
+              any(.labels[]; .name | test("^auto-bugfix-(assessing|fixing|in-review)$")) and
+              (any(.labels[]; .name | test("^auto-bugfix-(merged|closed-unmerged|closed-externally|failed|ineligible|maintainer-skipped)$")) | not)')
+            [ "$eligible" = true ] || continue
+            gh issue edit "$n" \
+              --remove-label auto-bugfix-assessing,auto-bugfix-fixing,auto-bugfix-in-review \
+              --add-label auto-bugfix-closed-unmerged
+          done
