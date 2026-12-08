@@ -724,6 +724,12 @@ func (r *Resolver) resolve(ctx context.Context, target Target, refresh bool, ski
 	}, err
 }
 
+// IsKnownHost reports whether host is a built-in GitHub host (github.com,
+// github.localhost, or a *.ghe.com tenancy host) or is configured in auth.
+func IsKnownHost(auth AuthProvider, host string) bool {
+	return isKnownHost(auth, host, false)
+}
+
 func isKnownHost(auth AuthProvider, host string, mappedViaAPIHost bool) bool {
 	if host == "" {
 		return false
