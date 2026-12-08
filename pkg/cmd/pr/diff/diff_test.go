@@ -288,6 +288,20 @@ index f2b4805c..3d7bd0f9 100644
 			},
 		},
 		{
+			name: "name only with exclude and four files",
+			opts: DiffOptions{
+				SelectorArg: "123",
+				UseColor:    false,
+				NameOnly:    true,
+				Exclude:     []string{"*.md"},
+			},
+			wantFields: []string{"number"},
+			wantStdout: "one.txt\ntwo.txt\nthree.txt\nfour.txt\n",
+			httpStubs: func(reg *httpmock.Registry) {
+				stubDiffRequest(reg, "application/vnd.github.v3.diff", fourFileDiff)
+			},
+		},
+		{
 			name: "web mode",
 			opts: DiffOptions{
 				SelectorArg: "123",
@@ -418,6 +432,32 @@ const testDiff = `%[2]sdiff --git a/.github/workflows/releases.yml b/.github/wor
  	git -C site pull
 `
 
+const fourFileDiff = `diff --git a/one.txt b/one.txt
+new file mode 100644
+--- /dev/null
++++ b/one.txt
+@@ -0,0 +1 @@
++one
+diff --git a/two.txt b/two.txt
+new file mode 100644
+--- /dev/null
++++ b/two.txt
+@@ -0,0 +1 @@
++two
+diff --git a/three.txt b/three.txt
+new file mode 100644
+--- /dev/null
++++ b/three.txt
+@@ -0,0 +1 @@
++three
+diff --git a/four.txt b/four.txt
+new file mode 100644
+--- /dev/null
++++ b/four.txt
+@@ -0,0 +1 @@
++four
+`
+
 func Test_colorDiffLines(t *testing.T) {
 	inputs := []struct {
 		input, output string
@@ -530,6 +570,7 @@ func Test_filterDiff(t *testing.T) {
 
 	tests := []struct {
 		name     string
+		diff     string
 		patterns []string
 		want     string
 	}{
@@ -584,10 +625,92 @@ index 73974448..b7fc0154 100644
 			patterns: []string{"*.go"},
 			want:     rawDiff,
 		},
+		{
+			name:     "exclude first of four files",
+			diff:     fourFileDiff,
+			patterns: []string{"one.txt"},
+			want: `diff --git a/two.txt b/two.txt
+new file mode 100644
+--- /dev/null
++++ b/two.txt
+@@ -0,0 +1 @@
++two
+diff --git a/three.txt b/three.txt
+new file mode 100644
+--- /dev/null
++++ b/three.txt
+@@ -0,0 +1 @@
++three
+diff --git a/four.txt b/four.txt
+new file mode 100644
+--- /dev/null
++++ b/four.txt
+@@ -0,0 +1 @@
++four
+`,
+		},
+		{
+			name:     "exclude middle of four files",
+			diff:     fourFileDiff,
+			patterns: []string{"two.txt"},
+			want: `diff --git a/one.txt b/one.txt
+new file mode 100644
+--- /dev/null
++++ b/one.txt
+@@ -0,0 +1 @@
++one
+diff --git a/three.txt b/three.txt
+new file mode 100644
+--- /dev/null
++++ b/three.txt
+@@ -0,0 +1 @@
++three
+diff --git a/four.txt b/four.txt
+new file mode 100644
+--- /dev/null
++++ b/four.txt
+@@ -0,0 +1 @@
++four
+`,
+		},
+		{
+			name:     "exclude last of four files",
+			diff:     fourFileDiff,
+			patterns: []string{"four.txt"},
+			want: `diff --git a/one.txt b/one.txt
+new file mode 100644
+--- /dev/null
++++ b/one.txt
+@@ -0,0 +1 @@
++one
+diff --git a/two.txt b/two.txt
+new file mode 100644
+--- /dev/null
++++ b/two.txt
+@@ -0,0 +1 @@
++two
+diff --git a/three.txt b/three.txt
+new file mode 100644
+--- /dev/null
++++ b/three.txt
+@@ -0,0 +1 @@
++three
+`,
+		},
+		{
+			name:     "no matches in four files",
+			diff:     fourFileDiff,
+			patterns: []string{"*.md"},
+			want:     fourFileDiff,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			reader, err := filterDiff(strings.NewReader(rawDiff), tt.patterns)
+			input := tt.diff
+			if input == "" {
+				input = rawDiff
+			}
+			reader, err := filterDiff(strings.NewReader(input), tt.patterns)
 			require.NoError(t, err)
 			got, err := io.ReadAll(reader)
 			require.NoError(t, err)
