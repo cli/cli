@@ -29,4 +29,15 @@ func Test_run(t *testing.T) {
 	if !strings.Contains(string(markdownPage), `## gh issue create`) {
 		t.Fatal("markdown page corrupted")
 	}
+
+	for _, name := range []string{"gh_help.md", "gh_help_environment.md"} {
+		page, err := os.ReadFile(dir + "/" + name)
+		if err != nil {
+			t.Fatalf("error reading `%s`: %v", name, err)
+		}
+		md := string(page)
+		if strings.Contains(md, "### Options inherited from parent commands") || strings.Contains(md, "<code>--account &lt;string&gt;</code>") {
+			t.Fatalf("expected %s to omit inherited --account option:\n%s", name, md)
+		}
+	}
 }

@@ -14,6 +14,7 @@ import (
 
 	"github.com/MakeNowJust/heredoc"
 	"github.com/cli/cli/v2/api"
+	"github.com/cli/cli/v2/internal/env"
 	"github.com/cli/cli/v2/internal/gh"
 	"github.com/cli/cli/v2/internal/gh/ghtelemetry"
 	"github.com/cli/cli/v2/internal/prompter"
@@ -55,7 +56,10 @@ type SearchOptions struct {
 	Config         func() (gh.Config, error)
 	Prompter       prompter.Prompter
 	ExecutablePath string // path to the current gh binary for install subprocess
+	AccountEnv     func() []string
 	Exporter       cmdutil.Exporter
+
+	execCommand func(name string, arg ...string) *exec.Cmd
 
 	// User inputs
 	Query string
@@ -73,6 +77,8 @@ func NewCmdSearch(f *cmdutil.Factory, telemetry ghtelemetry.EventRecorder, runF 
 		Config:         f.Config,
 		Prompter:       f.Prompter,
 		ExecutablePath: f.ExecutablePath,
+		AccountEnv:     func() []string { return cmdutil.AccountEnv(f) },
+		execCommand:    exec.Command,
 	}
 
 	cmd := &cobra.Command{
@@ -570,10 +576,13 @@ func promptInstall(opts *SearchOptions, skills []skillResult) error {
 			cs.Blue("::"), displayName, s.Repo)
 
 		//nolint:gosec // executable is the current gh binary
-		cmd := exec.Command(opts.ExecutablePath, installCommandArgs(s, host.ID, scope)...)
+		cmd := opts.execCommand(opts.ExecutablePath, installCommandArgs(s, host.ID, scope)...)
 		cmd.Stdin = os.Stdin
 		cmd.Stdout = opts.IO.Out
 		cmd.Stderr = opts.IO.ErrOut
+		if extraEnv := opts.AccountEnv(); len(extraEnv) > 0 {
+			cmd.Env = env.Merge(os.Environ(), extraEnv)
+		}
 		if err := cmd.Run(); err != nil {
 			fmt.Fprintf(opts.IO.ErrOut, "%s Failed to install %s from %s: %s\n",
 				cs.Red("!"), displayName, s.Repo, err)
