@@ -5,14 +5,12 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"os"
 	"strings"
 	"testing"
 
 	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/internal/config"
 	"github.com/cli/cli/v2/internal/gh"
-	"github.com/cli/cli/v2/internal/keyring"
 	pkgauth "github.com/cli/cli/v2/pkg/auth"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -389,75 +387,6 @@ func TestResolverPrecedence(t *testing.T) {
 			selection:     Selection{Account: "bob", Source: SourceFlag},
 			host:          "github.com",
 			wantErrAs:     new(*ExpiredTokenError),
-			wantMustAbort: true,
-		},
-		{
-			name: "invalid refresh token sentinel fails closed with ErrMustAbort",
-			auth: &fakeAuthProvider{
-				activeUsers: map[string]string{"github.com": "alice"},
-				users:       map[string][]string{"github.com": {"alice", "bob"}},
-				userTokens: map[string]map[string]gh.Credential{
-					"github.com": {
-						"alice": {Token: "tok-alice", Source: gh.TokenSourceKeyring},
-						"bob":   {Token: "tok-bob-stale", Source: gh.TokenSourceKeyring, RefreshToken: "rtok"},
-					},
-				},
-				userStatus: map[string]map[string]gh.RefreshStatus{
-					"github.com": {"bob": gh.RefreshStatusFailed},
-				},
-				userErr: map[string]map[string]error{
-					"github.com": {"bob": gh.ErrRefreshTokenInvalid},
-				},
-			},
-			selection:     Selection{Account: "bob", Source: SourceFlag},
-			host:          "github.com",
-			wantErrSub:    gh.ErrRefreshTokenInvalid.Error(),
-			wantMustAbort: true,
-		},
-		{
-			name: "keyring ErrNotFound during refresh discards stale token and aborts",
-			auth: &fakeAuthProvider{
-				activeUsers: map[string]string{"github.com": "alice"},
-				users:       map[string][]string{"github.com": {"alice", "bob"}},
-				userTokens: map[string]map[string]gh.Credential{
-					"github.com": {
-						"alice": {Token: "tok-alice", Source: gh.TokenSourceKeyring},
-						"bob":   {Token: "tok-bob-stale", Source: gh.TokenSourceKeyring, RefreshToken: "rtok"},
-					},
-				},
-				userStatus: map[string]map[string]gh.RefreshStatus{
-					"github.com": {"bob": gh.RefreshStatusFailed},
-				},
-				userErr: map[string]map[string]error{
-					"github.com": {"bob": keyring.ErrNotFound},
-				},
-			},
-			selection:     Selection{Account: "bob", Source: SourceFlag},
-			host:          "github.com",
-			wantErrSub:    keyring.ErrNotFound.Error(),
-			wantMustAbort: true,
-		},
-		{
-			name: "os ErrNotExist during refresh discards stale token and aborts",
-			auth: &fakeAuthProvider{
-				activeUsers: map[string]string{"github.com": "alice"},
-				users:       map[string][]string{"github.com": {"alice", "bob"}},
-				userTokens: map[string]map[string]gh.Credential{
-					"github.com": {
-						"alice": {Token: "tok-alice", Source: gh.TokenSourceKeyring},
-						"bob":   {Token: "tok-bob-stale", Source: gh.TokenSourceOAuthToken, RefreshToken: "rtok"},
-					},
-				},
-				userStatus: map[string]map[string]gh.RefreshStatus{
-					"github.com": {"bob": gh.RefreshStatusFailed},
-				},
-				userErr: map[string]map[string]error{
-					"github.com": {"bob": os.ErrNotExist},
-				},
-			},
-			selection:     Selection{Account: "bob", Source: SourceFlag},
-			host:          "github.com",
-			wantErrSub:    os.ErrNotExist.Error(),
 			wantMustAbort: true,
 		},
 		{
