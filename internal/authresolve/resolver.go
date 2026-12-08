@@ -6,14 +6,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"slices"
 	"strings"
 	"sync"
 
 	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/internal/gh"
-	"github.com/cli/cli/v2/internal/keyring"
 	pkgauth "github.com/cli/cli/v2/pkg/auth"
 	ghauth "github.com/cli/go-gh/v2/pkg/auth"
 )
@@ -505,11 +503,6 @@ func lookupUserTokenStrict(auth AuthProvider, host, user string, refresh bool) (
 	}
 	if status == gh.RefreshStatusExpired {
 		return gh.Credential{}, status, &ExpiredTokenError{Host: host, Account: user}
-	}
-	if errors.Is(err, gh.ErrRefreshTokenInvalid) ||
-		errors.Is(err, keyring.ErrNotFound) ||
-		errors.Is(err, os.ErrNotExist) {
-		return gh.Credential{}, status, mustAbort(err)
 	}
 	if err != nil {
 		if cred.Token == "" {
