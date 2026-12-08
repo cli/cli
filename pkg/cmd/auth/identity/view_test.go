@@ -42,9 +42,9 @@ func TestNewCmdView(t *testing.T) {
 		},
 		{
 			name:       "json fields",
-			input:      "work --json name,host,account,gitName,gitEmail,loggedIn,configPath,bindings",
+			input:      "work --json name,host,account,gitName,gitEmail,sshHost,loggedIn,configPath,bindings",
 			wantName:   "work",
-			wantFields: []string{"name", "host", "account", "gitName", "gitEmail", "loggedIn", "configPath", "bindings"},
+			wantFields: []string{"name", "host", "account", "gitName", "gitEmail", "sshHost", "loggedIn", "configPath", "bindings"},
 		},
 		{
 			name:           "jq without json fails",
@@ -118,6 +118,19 @@ func TestViewRun(t *testing.T) {
 					store.IdentityPath("work"),
 				)
 				assert.Equal(t, want, stdout)
+			},
+		},
+		{
+			name:    "human view displays SSH host when configured",
+			cliArgs: "work",
+			accounts: []testAccount{
+				{host: "github.com", user: "bob", active: true},
+			},
+			identities: []idstore.Identity{
+				{Name: "work", Host: "github.com", Account: "bob", SSHHost: "github-work"},
+			},
+			assertOutcome: func(t *testing.T, stdout string, _ *idstore.Store, _, _ string) {
+				assert.Contains(t, stdout, "SSH host:  github-work\n")
 			},
 		},
 		{

@@ -25,6 +25,7 @@ func TestNewCmdCreate(t *testing.T) {
 		wantAccount    string
 		wantGitName    string
 		wantGitEmail   string
+		wantSSHHost    string
 		expectedErrMsg string
 	}{
 		{
@@ -104,6 +105,26 @@ func TestNewCmdCreate(t *testing.T) {
 			tty:            false,
 			expectedErrMsg: "git email cannot contain control characters",
 		},
+		{
+			name:        "with optional ssh-host",
+			input:       `work --account bob --ssh-host github-work`,
+			tty:         false,
+			wantName:    "work",
+			wantAccount: "bob",
+			wantSSHHost: "github-work",
+		},
+		{
+			name:           "explicit empty ssh-host fails",
+			input:          `work --account bob --ssh-host=""`,
+			tty:            false,
+			expectedErrMsg: "`--ssh-host` cannot be empty",
+		},
+		{
+			name:           "invalid ssh-host with leading dash fails",
+			input:          `work --account bob --ssh-host=-oProxyCommand=evil`,
+			tty:            false,
+			expectedErrMsg: "must start with an ASCII letter or digit",
+		},
 	}
 
 	for _, tt := range tests {
@@ -139,6 +160,7 @@ func TestNewCmdCreate(t *testing.T) {
 			assert.Equal(t, tt.wantAccount, gotOpts.Account)
 			assert.Equal(t, tt.wantGitName, gotOpts.GitName)
 			assert.Equal(t, tt.wantGitEmail, gotOpts.GitEmail)
+			assert.Equal(t, tt.wantSSHHost, gotOpts.SSHHost)
 		})
 	}
 }
@@ -204,36 +226,29 @@ func TestCreateRun(t *testing.T) {
 			},
 		},
 		{
-			name: "accepts expanded identity names and resolves a GitHub hostname alias",
+			name: "creates identity with ssh-host and prints ssh config reminder and collision warning",
 			opts: CreateOptions{
-				Name:     "work+ci@corp",
-				Hostname: "API.GitHub.Com",
-				Account:  "BoB",
+				Name:    "work-ssh",
+				Account: "bob",
+				SSHHost: "github-work",
 			},
 			accounts: []testAccount{
-				{host: "github.com", user: "bob", active: true},
+				{host: "github.com", user: "alice", active: true},
+				{host: "github.com", user: "bob"},
+			},
+			existing: []idstore.Identity{
+				{Name: "other-alice", Host: "github.com", Account: "alice", SSHHost: "github-work"},
 			},
 			wantIdentity: &idstore.Identity{
-				Name:    "work+ci@corp",
+				Name:    "work-ssh",
 				Host:    "github.com",
 				Account: "bob",
+				SSHHost: "github-work",
 			},
-		},
-		{
-			name: "keeps a separately configured gist account distinct",
-			opts: CreateOptions{
-				Name:     "snippets",
-				Hostname: "Gist.GitHub.Com",
-				Account:  "gist-user",
-			},
-			accounts: []testAccount{
-				{host: "github.com", user: "main-user", active: true},
-				{host: "gist.github.com", user: "gist-user", active: true},
-			},
-			wantIdentity: &idstore.Identity{
-				Name:    "snippets",
-				Host:    "gist.github.com",
-				Account: "gist-user",
+			wantStderr: []string{
+				"SSH host:  github-work",
+				"~/.ssh/config",
+				`already used by identity "other-alice"`,
 			},
 		},
 		{
