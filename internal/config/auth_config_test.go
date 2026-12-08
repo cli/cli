@@ -1167,3 +1167,48 @@ func TestAPIHostForHost(t *testing.T) {
 		})
 	}
 }
+
+func TestHostOAuthToken(t *testing.T) {
+	t.Run("returns token stored directly under hosts.<hostname>", func(t *testing.T) {
+		cfg, _ := NewIsolatedTestConfig(t, `hosts:
+  github.com:
+    user: alice
+    oauth_token: gho_host_token
+`)
+		token, ok := cfg.Authentication().HostOAuthToken("github.com")
+		require.True(t, ok)
+		require.Equal(t, "gho_host_token", token)
+	})
+
+	t.Run("does not fall back to top-level oauth_token, env vars, or keyring", func(t *testing.T) {
+		cfg, _ := NewIsolatedTestConfig(t, `oauth_token: gho_top_level_token
+hosts:
+  github.com:
+    user: alice
+`)
+		t.Setenv("GH_TOKEN", "ghp_env_token")
+		t.Setenv("GITHUB_TOKEN", "ghp_env_token_2")
+		require.NoError(t, keyring.Set(keyringServiceName("github.com"), "", "gho_keyring_token"))
+		require.NoError(t, keyring.Set(keyringServiceName("github.com"), "alice", "gho_user_keyring_token"))
+
+		token, ok := cfg.Authentication().HostOAuthToken("github.com")
+		require.False(t, ok)
+		require.Empty(t, token)
+	})
+
+	t.Run("returns false for empty hostname, unknown host, or blank token", func(t *testing.T) {
+		cfg, _ := NewIsolatedTestConfig(t, `hosts:
+  github.com:
+    user: alice
+    oauth_token: "   "
+`)
+		authCfg := cfg.Authentication()
+
+		_, ok := authCfg.HostOAuthToken("")
+		require.False(t, ok)
+		_, ok = authCfg.HostOAuthToken("acme.ghe.com")
+		require.False(t, ok)
+		_, ok = authCfg.HostOAuthToken("github.com")
+		require.False(t, ok)
+	})
+}

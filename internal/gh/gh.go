@@ -258,6 +258,11 @@ type AuthConfig interface {
 	// surprising cases is just too high to risk compared to the utility of having the function being smart.
 	TokenFromKeyringForUser(hostname, username string) (token string, err error)
 
+	// HostOAuthToken returns the insecure oauth_token stored directly under
+	// hosts.<hostname> in config, without consulting environment variables,
+	// encrypted storage, or top-level oauth_token.
+	HostOAuthToken(hostname string) (token string, found bool)
+
 	// ActiveUser will retrieve the username for the active user at the given hostname.
 	//
 	// This will not be accurate if the oauth token is set from an environment variable.

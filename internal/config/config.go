@@ -442,6 +442,24 @@ func (c *AuthConfig) TokenFromKeyringForUser(hostname, username string) (string,
 	return keyring.Get(keyringServiceName(hostname), username)
 }
 
+// HostOAuthToken returns the insecure oauth_token stored directly under
+// hosts.<hostname> in config, without consulting environment variables,
+// encrypted storage, or top-level oauth_token.
+func (c *AuthConfig) HostOAuthToken(hostname string) (string, bool) {
+	if hostname == "" || c.cfg == nil {
+		return "", false
+	}
+	token, err := c.cfg.Get([]string{hostsKey, hostname, oauthTokenKey})
+	if err != nil {
+		return "", false
+	}
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return "", false
+	}
+	return token, true
+}
+
 // ActiveUser will retrieve the username for the active user at the given hostname.
 // This will not be accurate if the oauth token is set from an environment variable.
 func (c *AuthConfig) ActiveUser(hostname string) (string, error) {
