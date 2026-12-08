@@ -270,6 +270,10 @@ type AuthConfig interface {
 	// Hosts retrieves a list of known hosts.
 	Hosts() []string
 
+	// HasStoredHostConfig reports whether hostname has any persisted configuration
+	// or keyring entry directly under hostname.
+	HasStoredHostConfig(hostname string) bool
+
 	// APIHostForHost returns the api_host configured for host, reporting false
 	// when the host has no api_host set. See config.AuthConfig.APIHostForHost.
 	APIHostForHost(host string) (apiHost string, found bool)

@@ -333,6 +333,12 @@ func newGitClient(f *cmdutil.Factory) *git.Client {
 		Stderr: io.ErrOut,
 		Stdin:  io.In,
 		Stdout: io.Out,
+		AuthEnv: func() (git.Authentication, error) {
+			return git.Authentication{
+				Env:     cmdutil.AccountEnv(f),
+				Account: f.AccountResolver.Selection().Account,
+			}, nil
+		},
 	}
 	return client
 }

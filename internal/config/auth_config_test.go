@@ -149,6 +149,21 @@ func TestEnvToken(t *testing.T) {
 		_, ok = authCfg.EnvToken("")
 		require.False(t, ok)
 	})
+
+	t.Run("HasStoredHostConfig checks persisted config and keyring without GH_HOST", func(t *testing.T) {
+		authCfg := newTestAuthConfig(t)
+		t.Setenv("GH_HOST", "ambient.example")
+		require.False(t, authCfg.HasStoredHostConfig(""))
+		require.False(t, authCfg.HasStoredHostConfig("ambient.example"))
+
+		require.NoError(t, keyring.Set("gh:keyring-only.example", "", "TOK"))
+		require.True(t, authCfg.HasStoredHostConfig("keyring-only.example"))
+
+		_, err := authCfg.Login("saved.example", "alice", "TOK", "", false)
+		require.NoError(t, err)
+		require.True(t, authCfg.HasStoredHostConfig("saved.example"))
+		require.True(t, authCfg.HasStoredHostConfig("SAVED.EXAMPLE"))
+	})
 }
 
 func TestTokenStoredInKeyring(t *testing.T) {

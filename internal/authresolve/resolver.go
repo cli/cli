@@ -60,6 +60,11 @@ func SelectionFromEnv() Selection {
 // breaking existing callers.
 type Target struct {
 	Host string
+
+	// DisableAPIHost disables reverse-mapping Host through configured api_host
+	// entries. Git HTTPS credential helpers set this so api_host gateways do
+	// not receive or affect another GitHub host's Git credentials.
+	DisableAPIHost bool
 }
 
 // ScopeMatch represents a persistent identity binding that applies to a host
@@ -326,7 +331,7 @@ func (r *Resolver) resolve(ctx context.Context, target Target, refresh bool, ski
 	var mappedViaAPIHost bool
 	if target.Host != "" {
 		host := ghauth.NormalizeHostname(target.Host)
-		if skipAPIHostHop {
+		if skipAPIHostHop || target.DisableAPIHost {
 			canonicalHost = host
 		} else {
 			canonicalHost = api.CredentialHost(host, auth.HostForAPIHost, func(h string) bool {
