@@ -68,16 +68,185 @@ func NewStore(opts StoreOptions) *Store {
 	if canon, err := CanonicalizeFSPath(cfgDir); err == nil {
 		cfgDir = filepath.FromSlash(canon)
 	}
-	ghPath := opts.GhPath
-	if ghPath == "" {
-		ghPath = "gh"
-	}
 	return &Store{
 		configDir:       cfgDir,
-		ghPath:          ghPath,
+		ghPath:          normalizeGhPath(opts.GhPath),
 		gitClient:       opts.GitClient,
 		globalGitConfig: opts.GlobalGitConfig,
 	}
+}
+
+// normalizeGhPath eliminates "." and ".." segments from ghPath's parent
+// directory without dereferencing symlinks on the final binary (or directory
+// symlinks after the last ".."). Paths without "." or ".." segments are
+// returned untouched so symlinks such as /opt/homebrew/bin/gh and test stubs
+// are preserved verbatim.
+func normalizeGhPath(ghPath string) string {
+	if ghPath == "" {
+		return "gh"
+	}
+	if isWindowsPlatform {
+		return normalizeWindowsGhPath(ghPath)
+	}
+	return normalizeUnixGhPath(ghPath)
+}
+
+func normalizeUnixGhPath(ghPath string) string {
+	hasDot, hasDotDot := scanUnixDotSegments(ghPath)
+	if !hasDot && !hasDotDot {
+		return ghPath
+	}
+	// Use filepath.Split instead of filepath.Dir so lexical filepath.Clean
+	// never collapses symlink/.. before EvalSymlinks runs.
+	dir, base := filepath.Split(ghPath)
+	if dir == "" || base == "" || base == "." || base == ".." {
+		return ghPath
+	}
+
+	dirHasDot, dirHasDotDot := scanUnixDotSegments(dir)
+	if !dirHasDot && !dirHasDotDot {
+		return ghPath
+	}
+
+	// If dir has only "." segments and no "..", clean lexically without
+	// EvalSymlinks so upgrade-stable directory symlinks (such as
+	// /opt/homebrew/opt/gh/bin/./gh) stay intact.
+	if !dirHasDotDot {
+		if !filepath.IsAbs(dir) {
+			wd, err := os.Getwd()
+			if err != nil {
+				return ghPath
+			}
+			dir = joinUnixWithoutClean(wd, dir)
+		}
+		return filepath.Join(filepath.Clean(dir), base)
+	}
+
+	// dir contains "..": split at the last ".." segment and run EvalSymlinks
+	// only on the prefix through that "..", preserving any directory symlinks
+	// after the last ".." as well as any symlink on base itself.
+	prefix, suffix := splitUnixAtLastDotDot(dir)
+	if !filepath.IsAbs(prefix) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return ghPath
+		}
+		prefix = joinUnixWithoutClean(wd, prefix)
+	}
+	resolvedPrefix, err := filepath.EvalSymlinks(prefix)
+	if err != nil {
+		return ghPath
+	}
+	if !filepath.IsAbs(resolvedPrefix) {
+		absPrefix, absErr := filepath.Abs(resolvedPrefix)
+		if absErr != nil {
+			return ghPath
+		}
+		resolvedPrefix = absPrefix
+	}
+	parts := make([]string, 0, 2+len(suffix))
+	parts = append(parts, resolvedPrefix)
+	parts = append(parts, suffix...)
+	parts = append(parts, base)
+	return filepath.Join(parts...)
+}
+
+func joinUnixWithoutClean(wd, rel string) string {
+	if strings.HasSuffix(wd, "/") {
+		return wd + rel
+	}
+	return wd + "/" + rel
+}
+
+func scanUnixDotSegments(p string) (hasDot, hasDotDot bool) {
+	for seg := range strings.SplitSeq(p, "/") {
+		switch seg {
+		case ".":
+			hasDot = true
+		case "..":
+			hasDotDot = true
+		}
+	}
+	return hasDot, hasDotDot
+}
+
+func splitUnixAtLastDotDot(dir string) (prefix string, suffix []string) {
+	segs := strings.Split(dir, "/")
+	lastDotDot := -1
+	for i, seg := range segs {
+		if seg == ".." {
+			lastDotDot = i
+		}
+	}
+	if lastDotDot < 0 {
+		return dir, nil
+	}
+	prefix = strings.Join(segs[:lastDotDot+1], "/")
+	for _, seg := range segs[lastDotDot+1:] {
+		if seg != "" && seg != "." {
+			suffix = append(suffix, seg)
+		}
+	}
+	return prefix, suffix
+}
+
+// normalizeWindowsGhPath resolves "." and ".." segments lexically via
+// filepath.Abs (Win32 GetFullPathNameW), matching Windows path resolution
+// without dereferencing symlinks and leaving malformed UNC/device paths
+// untouched.
+func normalizeWindowsGhPath(ghPath string) string {
+	return normalizeWindowsGhPathWith(ghPath, filepath.VolumeName, filepath.Split, filepath.Abs, filepath.Join)
+}
+
+func normalizeWindowsGhPathWith(
+	ghPath string,
+	volumeName func(string) string,
+	split func(string) (string, string),
+	abs func(string) (string, error),
+	join func(...string) string,
+) string {
+	if !hasWindowsDotSegment(ghPath, volumeName(ghPath)) {
+		return ghPath
+	}
+	dir, base := split(ghPath)
+	if dir == "" || base == "" || base == "." || base == ".." {
+		return ghPath
+	}
+	if isMalformedWindowsUNCOrDevice(volumeName(dir), dir) {
+		return ghPath
+	}
+	absDir, err := abs(dir)
+	if err != nil {
+		return ghPath
+	}
+	return join(absDir, base)
+}
+
+func isWindowsPathSep(b byte) bool {
+	return b == '\\' || b == '/'
+}
+
+func isMalformedWindowsUNCOrDevice(vol, p string) bool {
+	if vol != "" {
+		return false
+	}
+	if len(p) >= 2 && isWindowsPathSep(p[0]) && isWindowsPathSep(p[1]) {
+		return true
+	}
+	if len(p) >= 3 && isWindowsPathSep(p[0]) && p[1] == '?' && p[2] == '?' && (len(p) == 3 || isWindowsPathSep(p[3])) {
+		return true
+	}
+	return false
+}
+
+func hasWindowsDotSegment(p, vol string) bool {
+	rest := strings.TrimPrefix(p, vol)
+	for seg := range strings.FieldsFuncSeq(rest, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == "." || seg == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 // ConfigDir returns the root directory holding gh's managed Git config files.
