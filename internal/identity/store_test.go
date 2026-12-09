@@ -264,6 +264,268 @@ func TestCanonicalizeFSPathPhysicalAndCase(t *testing.T) {
 	}
 }
 
+func TestNormalizeGhPath(t *testing.T) {
+	t.Run("defaults empty and preserves dot-free, unresolvable, and Unix literal backslash/drive paths", func(t *testing.T) {
+		assert.Equal(t, "gh", normalizeGhPath(""))
+		assert.Equal(t, "/opt/homebrew/bin/gh", normalizeGhPath("/opt/homebrew/bin/gh"))
+		assert.Equal(t, `C:\Program Files\GitHub CLI\gh.exe`, normalizeGhPath(`C:\Program Files\GitHub CLI\gh.exe`))
+		assert.Equal(t, "/tmp/foo..bar/gh", normalizeGhPath("/tmp/foo..bar/gh"))
+
+		if runtime.GOOS != "windows" {
+			missingWithDots := filepath.Join(t.TempDir(), "no-such-dir") + "/../bin/gh"
+			assert.Equal(t, missingWithDots, normalizeGhPath(missingWithDots))
+
+			// On Unix, '\' is a valid filename character and "C:" is not a drive prefix.
+			assert.Equal(t, `/tmp/a\..\b/gh`, normalizeGhPath(`/tmp/a\..\b/gh`))
+			assert.Equal(t, `/tmp/C:../gh`, normalizeGhPath(`/tmp/C:../gh`))
+			assert.Equal(t, `C:../gh`, normalizeGhPath(`C:../gh`))
+			assert.Equal(t, `C:.\gh`, normalizeGhPath(`C:.\gh`))
+		}
+	})
+
+	t.Run("Windows normalization uses lexical abs and leaves malformed UNC/device paths untouched", func(t *testing.T) {
+		winVol := func(p string) string {
+			if len(p) >= 2 && p[1] == ':' && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) {
+				return p[:2]
+			}
+			// Valid UNC \\server\share (only when neither server nor share is "..").
+			if len(p) >= 2 && isWindowsPathSep(p[0]) && isWindowsPathSep(p[1]) {
+				rest := p[2:]
+				sepIdx := func(s string) int {
+					for i := 0; i < len(s); i++ {
+						if isWindowsPathSep(s[i]) {
+							return i
+						}
+					}
+					return -1
+				}
+				i1 := sepIdx(rest)
+				if i1 <= 0 {
+					return ""
+				}
+				host := rest[:i1]
+				if host == "." || host == "?" || host == ".." {
+					return ""
+				}
+				afterHost := rest[i1+1:]
+				i2 := sepIdx(afterHost)
+				share := afterHost
+				if i2 >= 0 {
+					share = afterHost[:i2]
+				}
+				if share == "" || share == ".." {
+					return ""
+				}
+				return p[:2+i1+1+len(share)]
+			}
+			return ""
+		}
+		winSplit := func(p string) (string, string) {
+			vol := winVol(p)
+			for i := len(p) - 1; i >= len(vol); i-- {
+				if isWindowsPathSep(p[i]) {
+					return p[:i+1], p[i+1:]
+				}
+			}
+			return vol, p[len(vol):]
+		}
+		winJoin := func(elems ...string) string {
+			out := ""
+			for _, e := range elems {
+				if out == "" {
+					out = e
+				} else if isWindowsPathSep(out[len(out)-1]) {
+					out += e
+				} else {
+					out += `\` + e
+				}
+			}
+			return out
+		}
+
+		// Malformed UNC and device paths must never reach abs or get mutated.
+		for _, malformed := range []string{
+			`\\..\gh.exe`,
+			`//../gh.exe`,
+			`\/..\gh.exe`,
+			`/\..\gh.exe`,
+			`\\.\..\gh.exe`,
+			`\??\..\gh.exe`,
+		} {
+			absCalled := false
+			got := normalizeWindowsGhPathWith(malformed, winVol, winSplit, func(string) (string, error) {
+				absCalled = true
+				return `C:\wrong`, nil
+			}, winJoin)
+			assert.Equal(t, malformed, got, "malformed path %q must remain unchanged", malformed)
+			assert.False(t, absCalled, "abs must not be called for malformed path %q", malformed)
+		}
+
+		// Dot-free Windows path skips abs completely.
+		absCalled := false
+		assert.Equal(t, `C:\Program Files\GitHub CLI\gh.exe`,
+			normalizeWindowsGhPathWith(`C:\Program Files\GitHub CLI\gh.exe`, winVol, winSplit, func(string) (string, error) {
+				absCalled = true
+				return "", nil
+			}, winJoin))
+		assert.False(t, absCalled)
+
+		// Valid Windows path with ".." resolves lexically via abs without dereferencing symlinks.
+		var gotAbsInput string
+		gotLexical := normalizeWindowsGhPathWith(`C:\work\link\..\gh.exe`, winVol, winSplit, func(d string) (string, error) {
+			gotAbsInput = d
+			return `C:\work`, nil
+		}, winJoin)
+		assert.Equal(t, `C:\work\link\..\`, gotAbsInput)
+		assert.Equal(t, `C:\work\gh.exe`, gotLexical)
+
+		// Valid UNC path with ".." resolves via abs.
+		gotUNC := normalizeWindowsGhPathWith(`\\server\share\a\..\bin\gh.exe`, winVol, winSplit, func(d string) (string, error) {
+			return `\\server\share\bin`, nil
+		}, winJoin)
+		assert.Equal(t, `\\server\share\bin\gh.exe`, gotUNC)
+
+		// Valid drive-relative path with ".." delegates to abs.
+		gotDriveRel := normalizeWindowsGhPathWith(`C:..\bin\gh.exe`, winVol, winSplit, func(d string) (string, error) {
+			assert.Equal(t, `C:..\bin\`, d)
+			return `C:\tools\bin`, nil
+		}, winJoin)
+		assert.Equal(t, `C:\tools\bin\gh.exe`, gotDriveRel)
+	})
+
+	t.Run("removes dot-dot segments from rendered credentials config so deleting origin repo keeps helper valid", func(t *testing.T) {
+		git.IsolateConfig(t)
+		tmp := t.TempDir()
+		var resolvedTmp string
+		var err error
+		if isWindowsPlatform {
+			resolvedTmp, err = filepath.Abs(tmp)
+		} else {
+			resolvedTmp, err = filepath.EvalSymlinks(tmp)
+		}
+		require.NoError(t, err)
+
+		repoA := filepath.Join(tmp, "repos", "repo-a")
+		binDir := filepath.Join(tmp, "gh-multi-account", "bin")
+		require.NoError(t, os.MkdirAll(repoA, 0o755))
+		require.NoError(t, os.MkdirAll(binDir, 0o755))
+		ghBin := filepath.Join(binDir, "gh")
+		require.NoError(t, os.WriteFile(ghBin, []byte("#!/bin/sh\n"), 0o755))
+
+		sep := string(filepath.Separator)
+		relDotDotGh := repoA + sep + ".." + sep + ".." + sep + "gh-multi-account" + sep + "bin" + sep + "gh"
+
+		cfgDir := filepath.Join(tmp, "gh-config")
+		globalGitCfg := filepath.Join(tmp, "global.gitconfig")
+		t.Setenv("GIT_CONFIG_GLOBAL", globalGitCfg)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+		store := NewStore(StoreOptions{
+			ConfigDir:       cfgDir,
+			GhPath:          relDotDotGh,
+			GitClient:       &git.Client{GhPath: relDotDotGh},
+			GlobalGitConfig: globalGitCfg,
+		})
+		store.globalIncludeUpdater = func(context.Context, string, bool) error { return nil }
+
+		wantGh := filepath.Join(resolvedTmp, "gh-multi-account", "bin", "gh")
+		assert.Equal(t, wantGh, store.ghPath)
+
+		_, err = store.CreateIdentityAndBind(context.Background(),
+			Identity{Name: "work", Host: "github.com", Account: "alice-work"},
+			Binding{Identity: "work", Host: "github.com", Kind: ScopeDirectory, Path: repoA},
+		)
+		require.NoError(t, err)
+
+		credBytes, err := os.ReadFile(store.CredentialPath("github.com"))
+		require.NoError(t, err)
+		credText := string(credBytes)
+		assert.NotContains(t, credText, "..")
+		assert.Contains(t, credText, filepath.ToSlash(wantGh))
+
+		// Deleting repo-a must leave the normalized helper path valid on disk.
+		require.NoError(t, os.RemoveAll(repoA))
+		_, err = os.Stat(store.ghPath)
+		require.NoError(t, err)
+	})
+
+	t.Run("preserves symlink semantics before dot-dot, after dot-dot, on dot-only paths, and on the gh binary itself", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink test requires Unix symlink privileges")
+		}
+		tmp := t.TempDir()
+		resolvedTmp, err := filepath.EvalSymlinks(tmp)
+		require.NoError(t, err)
+
+		// 1. Symlink before "..": /work/link/../bin/gh where link -> /opt/tools/sub/dir
+		//    must resolve to /opt/tools/sub/bin/gh, NOT /work/bin/gh.
+		targetDir := filepath.Join(tmp, "opt", "tools", "sub", "dir")
+		realBinDir := filepath.Join(tmp, "opt", "tools", "sub", "bin")
+		decoyBinDir := filepath.Join(tmp, "work", "bin")
+		require.NoError(t, os.MkdirAll(targetDir, 0o755))
+		require.NoError(t, os.MkdirAll(realBinDir, 0o755))
+		require.NoError(t, os.MkdirAll(decoyBinDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(realBinDir, "gh"), []byte("real"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(decoyBinDir, "gh"), []byte("decoy"), 0o755))
+
+		workLink := filepath.Join(tmp, "work", "link")
+		require.NoError(t, os.Symlink(targetDir, workLink))
+
+		viaSymlinkDotDot := workLink + "/../bin/gh"
+		gotViaSymlink := normalizeGhPath(viaSymlinkDotDot)
+		assert.Equal(t, filepath.Join(resolvedTmp, "opt", "tools", "sub", "bin", "gh"), gotViaSymlink)
+		assert.NotContains(t, gotViaSymlink, filepath.Join("work", "bin"))
+
+		// 2. Symlink on the gh binary itself with no ".." stays completely untouched.
+		homebrewBinDir := filepath.Join(tmp, "homebrew", "bin")
+		cellarBinDir := filepath.Join(tmp, "Cellar", "gh", "2.0", "bin")
+		require.NoError(t, os.MkdirAll(homebrewBinDir, 0o755))
+		require.NoError(t, os.MkdirAll(cellarBinDir, 0o755))
+		cellarGh := filepath.Join(cellarBinDir, "gh")
+		require.NoError(t, os.WriteFile(cellarGh, []byte("cellar"), 0o755))
+		homebrewGh := filepath.Join(homebrewBinDir, "gh")
+		require.NoError(t, os.Symlink(cellarGh, homebrewGh))
+
+		assert.Equal(t, homebrewGh, normalizeGhPath(homebrewGh))
+
+		// 3. Upgrade-stable directory symlink: homebrew/opt/gh -> Cellar/gh/2.0.
+		homebrewOptDir := filepath.Join(tmp, "homebrew", "opt")
+		require.NoError(t, os.MkdirAll(homebrewOptDir, 0o755))
+		optGhLink := filepath.Join(homebrewOptDir, "gh")
+		require.NoError(t, os.Symlink(filepath.Join(tmp, "Cellar", "gh", "2.0"), optGhLink))
+
+		// 3a. Directory symlink preserved on "."-only path (no EvalSymlinks).
+		dotOnlyOptGh := optGhLink + "/bin/./gh"
+		gotDotOnly := normalizeGhPath(dotOnlyOptGh)
+		assert.Equal(t, filepath.Join(optGhLink, "bin", "gh"), gotDotOnly)
+		assert.NotContains(t, gotDotOnly, "Cellar")
+		assert.NotContains(t, gotDotOnly, "/./")
+
+		// 3b. Directory symlink AFTER ".." preserved (EvalSymlinks runs only through last "..").
+		repoA := filepath.Join(tmp, "repos", "repo-a")
+		require.NoError(t, os.MkdirAll(repoA, 0o755))
+		viaDotDotToOptGh := repoA + "/../../homebrew/opt/gh/bin/gh"
+		gotOptGh := normalizeGhPath(viaDotDotToOptGh)
+		assert.Equal(t, filepath.Join(resolvedTmp, "homebrew", "opt", "gh", "bin", "gh"), gotOptGh)
+		assert.NotContains(t, gotOptGh, "Cellar")
+		assert.NotContains(t, gotOptGh, "..")
+
+		// 4. Symlink on the gh binary reached via ".." keeps .../homebrew/bin/gh (not Cellar).
+		viaDotDotToSymlinkBin := repoA + "/../../homebrew/bin/gh"
+		gotSymlinkBin := normalizeGhPath(viaDotDotToSymlinkBin)
+		assert.Equal(t, filepath.Join(resolvedTmp, "homebrew", "bin", "gh"), gotSymlinkBin)
+		assert.NotContains(t, gotSymlinkBin, "Cellar")
+		assert.NotContains(t, gotSymlinkBin, "..")
+
+		// 5. Relative path with ".." resolves physically through last ".." while keeping
+		//    directory and binary symlinks after it.
+		t.Chdir(repoA)
+		gotRelative := normalizeGhPath("../../homebrew/opt/gh/bin/./gh")
+		assert.Equal(t, filepath.Join(resolvedTmp, "homebrew", "opt", "gh", "bin", "gh"), gotRelative)
+		assert.NotContains(t, gotRelative, "Cellar")
+		assert.NotContains(t, gotRelative, "..")
+	})
+}
+
 func TestStoreIdentityAndBindingLifecycle(t *testing.T) {
 	ctx := context.Background()
 	store, tmp, globalGitCfg := newIsolatedTestStore(t)
