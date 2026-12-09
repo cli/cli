@@ -494,6 +494,8 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 		exchangeStarted := time.Now()
 		renewed, err := c.refresher.Refresh(current.RefreshToken, hostname)
 		attempt.exchange = time.Since(exchangeStarted)
+		// Round(0) strips the monotonic reading, so this difference follows the wall clock.
+		attempt.exchangeWall = time.Now().Round(0).Sub(exchangeStarted.Round(0))
 		if err != nil {
 			result = current
 			// A refresh token the server rejects can never succeed on retry, so classify it distinctly from a
@@ -561,7 +563,10 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 			c.warnRefreshFailed(hostname, username, err)
 			return err
 		}
-		if err := c.persistRefreshedCredential(hostname, username, newCredential, secure); err != nil {
+		persistStarted := time.Now()
+		err = c.persistRefreshedCredential(hostname, username, newCredential, secure)
+		attempt.persist = time.Since(persistStarted)
+		if err != nil {
 			attempt.outcome = refreshOutcomePersistFailed
 			attempt.storageError = refreshStorageErrorKind(err)
 			// This is a dead-end because the old credential is no longer usable (due to refresh) and the new one is

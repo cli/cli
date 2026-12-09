@@ -85,6 +85,10 @@ type refreshAttempt struct {
 	storageError string
 	lockWait     time.Duration
 	exchange     time.Duration
+	// exchangeWall is the wall-clock duration of the exchange. Unlike exchange, which is measured on the monotonic
+	// clock, it keeps running while the system sleeps, so a large difference between the two shows a sleep.
+	exchangeWall time.Duration
+	persist      time.Duration
 	recheck      time.Duration
 }
 
@@ -148,9 +152,11 @@ func (c *AuthConfig) recordRefreshAttempt(hostname string, attempt refreshAttemp
 			"xdg_state_home_set":  envSet("XDG_STATE_HOME"),
 		},
 		Measures: ghtelemetry.Measures{
-			"lock_wait_ms": attempt.lockWait.Milliseconds(),
-			"exchange_ms":  attempt.exchange.Milliseconds(),
-			"recheck_ms":   attempt.recheck.Milliseconds(),
+			"lock_wait_ms":     attempt.lockWait.Milliseconds(),
+			"exchange_ms":      attempt.exchange.Milliseconds(),
+			"exchange_wall_ms": attempt.exchangeWall.Milliseconds(),
+			"persist_ms":       attempt.persist.Milliseconds(),
+			"recheck_ms":       attempt.recheck.Milliseconds(),
 		},
 	})
 }
