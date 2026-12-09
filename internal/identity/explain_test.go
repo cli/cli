@@ -1259,4 +1259,112 @@ func TestExplainOwnerBindingAndAmbiguity(t *testing.T) {
 		assert.Equal(t, "true", report.Git.UseHTTPPath.Value)
 		assert.True(t, report.Git.UseHTTPPath.IsGH)
 	})
+
+	t.Run("warns when multiple owner bindings contribute conflicting or partial Git attribution", func(t *testing.T) {
+		attrStore, attrRoot, _ := newIsolatedTestStore(t)
+		_, err := attrStore.CreateIdentity(ctx, Identity{Name: "acme-attr", Host: "github.com", Account: "bob", GitName: "Bob Acme", GitEmail: "bob@acme.example"})
+		require.NoError(t, err)
+		_, err = attrStore.CreateIdentity(ctx, Identity{Name: "beta-attr", Host: "github.com", Account: "carol", GitName: "Carol Beta", GitEmail: "carol@beta.example"})
+		require.NoError(t, err)
+		_, err = attrStore.CreateIdentity(ctx, Identity{Name: "name-only", Host: "github.com", Account: "bob", GitName: "Partial Name"})
+		require.NoError(t, err)
+		_, err = attrStore.CreateIdentity(ctx, Identity{Name: "email-only", Host: "github.com", Account: "carol", GitEmail: "partial@example.com"})
+		require.NoError(t, err)
+		_, err = attrStore.CreateIdentity(ctx, Identity{Name: "corp-attr", Host: "ghe.corp", Account: "carol", GitName: "Carol Corp", GitEmail: "carol@corp.example"})
+		require.NoError(t, err)
+		_, err = attrStore.CreateIdentity(ctx, Identity{Name: "repo-explicit", Host: "github.com", Account: "bob", GitName: "Explicit Repo", GitEmail: "repo@example.com"})
+		require.NoError(t, err)
+
+		require.NoError(t, attrStore.SetBinding(ctx, Binding{Identity: "acme-attr", Host: "github.com", Kind: ScopeOwner, Path: "acme"}))
+		require.NoError(t, attrStore.SetBinding(ctx, Binding{Identity: "beta-attr", Host: "github.com", Kind: ScopeOwner, Path: "beta"}))
+		require.NoError(t, attrStore.SetBinding(ctx, Binding{Identity: "name-only", Host: "github.com", Kind: ScopeOwner, Path: "org-a"}))
+		require.NoError(t, attrStore.SetBinding(ctx, Binding{Identity: "email-only", Host: "github.com", Kind: ScopeOwner, Path: "org-b"}))
+		require.NoError(t, attrStore.SetBinding(ctx, Binding{Identity: "corp-attr", Host: "ghe.corp", Kind: ScopeOwner, Path: "corp-team"}))
+
+		makeAttrOpts := func(dir, host string) ExplainOptions {
+			o := makeOpts(dir, "")
+			o.Store = attrStore
+			o.Hostname = host
+			return o
+		}
+
+		// (a) Conflicting full attribution across two matching owners on github.com:
+		// live Git picks beta-attr (alphabetical last-writer-wins) and --explain warns.
+		conflictRepo := filepath.Join(attrRoot, "conflict-attr-repo")
+		require.NoError(t, os.MkdirAll(conflictRepo, 0o755))
+		runGit(t, gitPath, conflictRepo, "init", "-q")
+		runGit(t, gitPath, conflictRepo, "remote", "add", "origin", "https://github.com/acme/app.git")
+		runGit(t, gitPath, conflictRepo, "remote", "add", "upstream", "https://github.com/beta/app.git")
+
+		liveName := strings.TrimSpace(runGit(t, gitPath, conflictRepo, "config", "--get", "user.name"))
+		liveEmail := strings.TrimSpace(runGit(t, gitPath, conflictRepo, "config", "--get", "user.email"))
+		assert.Equal(t, "Carol Beta", liveName)
+		assert.Equal(t, "carol@beta.example", liveEmail)
+
+		repConflict, err := Explain(ctx, makeAttrOpts(conflictRepo, "github.com"))
+		require.NoError(t, err)
+		joinedConflict := strings.Join(repConflict.Warnings, "\n")
+		assert.Contains(t, joinedConflict, "multiple owner bindings contribute Git commit attribution")
+		assert.Contains(t, joinedConflict, "acme (acme-attr)")
+		assert.Contains(t, joinedConflict, "beta (beta-attr)")
+		assert.Contains(t, joinedConflict, "gh auth use <identity>")
+
+		// Adding a repository binding with explicit Git attribution resolves the warning.
+		conflictScope, err := ResolveRepoScope(ctx, gc, conflictRepo)
+		require.NoError(t, err)
+		require.NoError(t, attrStore.SetBinding(ctx, Binding{Identity: "repo-explicit", Host: "github.com", Kind: ScopeRepository, Path: conflictScope.CommonDir}))
+		repResolved, err := Explain(ctx, makeAttrOpts(conflictRepo, "github.com"))
+		require.NoError(t, err)
+		assert.NotContains(t, strings.Join(repResolved.Warnings, "\n"), "multiple owner bindings contribute Git commit attribution")
+		require.NotNil(t, repResolved.Git.UserName)
+		assert.Equal(t, "Explicit Repo", repResolved.Git.UserName.Value)
+		require.NotNil(t, repResolved.Git.UserEmail)
+		assert.Equal(t, "repo@example.com", repResolved.Git.UserEmail.Value)
+
+		// (b) Partial profiles across two matching owners: live Git mixes name from org-a
+		// and email from org-b, and --explain warns naming both bindings.
+		partialRepo := filepath.Join(attrRoot, "partial-attr-repo")
+		require.NoError(t, os.MkdirAll(partialRepo, 0o755))
+		runGit(t, gitPath, partialRepo, "init", "-q")
+		runGit(t, gitPath, partialRepo, "remote", "add", "origin", "https://github.com/org-a/app.git")
+		runGit(t, gitPath, partialRepo, "remote", "add", "upstream", "https://github.com/org-b/app.git")
+
+		assert.Equal(t, "Partial Name", strings.TrimSpace(runGit(t, gitPath, partialRepo, "config", "--get", "user.name")))
+		assert.Equal(t, "partial@example.com", strings.TrimSpace(runGit(t, gitPath, partialRepo, "config", "--get", "user.email")))
+
+		repPartial, err := Explain(ctx, makeAttrOpts(partialRepo, "github.com"))
+		require.NoError(t, err)
+		joinedPartial := strings.Join(repPartial.Warnings, "\n")
+		assert.Contains(t, joinedPartial, "multiple owner bindings contribute Git commit attribution")
+		assert.Contains(t, joinedPartial, "org-a (name-only)")
+		assert.Contains(t, joinedPartial, "org-b (email-only)")
+		assert.Contains(t, joinedPartial, "gh auth use <identity>")
+
+		// (c) Cross-host attributed owner bindings in one checkout also warn with host/owner labels.
+		crossRepo := filepath.Join(attrRoot, "cross-host-attr-repo")
+		require.NoError(t, os.MkdirAll(crossRepo, 0o755))
+		runGit(t, gitPath, crossRepo, "init", "-q")
+		runGit(t, gitPath, crossRepo, "remote", "add", "origin", "https://github.com/acme/app.git")
+		runGit(t, gitPath, crossRepo, "remote", "add", "mirror", "https://ghe.corp/corp-team/app.git")
+
+		repCross, err := Explain(ctx, makeAttrOpts(crossRepo, "github.com"))
+		require.NoError(t, err)
+		joinedCross := strings.Join(repCross.Warnings, "\n")
+		assert.Contains(t, joinedCross, "multiple owner bindings contribute Git commit attribution")
+		assert.Contains(t, joinedCross, "ghe.corp/corp-team (corp-attr)")
+		assert.Contains(t, joinedCross, "github.com/acme (acme-attr)")
+		assert.Contains(t, joinedCross, "gh auth identity edit")
+
+		// (d) Explicit repo-local user.name and user.email overrides cover those fields
+		// and clear the multi-owner attribution warning (partial local name leaves email conflict active).
+		runGit(t, gitPath, crossRepo, "config", "--local", "user.name", "Local Explicit")
+		repLocalPartial, err := Explain(ctx, makeAttrOpts(crossRepo, "github.com"))
+		require.NoError(t, err)
+		assert.Contains(t, strings.Join(repLocalPartial.Warnings, "\n"), "multiple owner bindings contribute Git commit attribution")
+
+		runGit(t, gitPath, crossRepo, "config", "--local", "user.email", "local@example.com")
+		repLocalFull, err := Explain(ctx, makeAttrOpts(crossRepo, "github.com"))
+		require.NoError(t, err)
+		assert.NotContains(t, strings.Join(repLocalFull.Warnings, "\n"), "multiple owner bindings contribute Git commit attribution")
+	})
 }

@@ -2,17 +2,20 @@ package identity
 
 import (
 	"context"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/cli/cli/v2/git"
 	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/cli/cli/v2/internal/config"
 	"github.com/cli/cli/v2/internal/gh"
+	pkgauth "github.com/cli/cli/v2/pkg/auth"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -818,4 +821,131 @@ func TestScopeProviderOwnerResolutionAndPrecedence(t *testing.T) {
 	assert.Empty(t, repRel.Blocking)
 	require.Len(t, repRel.Overridable, 1)
 	assert.Equal(t, "store", repRel.Overridable[0].Value)
+}
+
+func TestForkCheckoutTwoBoundOwnersDisambiguation(t *testing.T) {
+	git.IsolateConfig(t)
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not found in PATH")
+	}
+
+	ctx := t.Context()
+	tmp := t.TempDir()
+	globalGitCfg := filepath.Join(tmp, "global.gitconfig")
+	t.Setenv("GIT_CONFIG_GLOBAL", globalGitCfg)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	for _, k := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_ACCOUNT"} {
+		t.Setenv(k, "")
+	}
+
+	cfg, _ := config.NewIsolatedTestConfig(t, "")
+	_, err = cfg.Authentication().Login("github.com", "alice", "TOK_ALICE", "https", false)
+	require.NoError(t, err)
+	_, err = cfg.Authentication().Login("github.com", "bob", "TOK_BOB", "https", false)
+	require.NoError(t, err)
+	_, err = cfg.Authentication().Login("github.com", "carol", "TOK_CAROL", "https", false)
+	require.NoError(t, err)
+	require.NoError(t, cfg.Authentication().SwitchUser("github.com", "alice"))
+
+	gc := &git.Client{GitPath: gitPath, GhPath: "/usr/local/bin/gh"}
+	store := NewStore(StoreOptions{
+		ConfigDir:       filepath.Join(tmp, "gh-config"),
+		GhPath:          "/usr/local/bin/gh",
+		GitClient:       gc,
+		GlobalGitConfig: globalGitCfg,
+	})
+	_, err = store.CreateIdentity(ctx, Identity{Name: "acme-bob", Host: "github.com", Account: "bob"})
+	require.NoError(t, err)
+	_, err = store.CreateIdentity(ctx, Identity{Name: "personal-alice", Host: "github.com", Account: "alice"})
+	require.NoError(t, err)
+	require.NoError(t, store.SetBinding(ctx, Binding{Identity: "acme-bob", Host: "github.com", Kind: ScopeOwner, Path: "acme"}))
+	require.NoError(t, store.SetBinding(ctx, Binding{Identity: "personal-alice", Host: "github.com", Kind: ScopeOwner, Path: "personal"}))
+
+	forkRepo := filepath.Join(tmp, "fork-repo")
+	require.NoError(t, os.MkdirAll(forkRepo, 0o755))
+	runGit(t, gitPath, forkRepo, "init", "-q")
+	runGit(t, gitPath, forkRepo, "remote", "add", "origin", "https://github.com/personal/app.git")
+	runGit(t, gitPath, forkRepo, "remote", "add", "upstream", "https://github.com/acme/app.git")
+
+	newResolver := func() *authresolve.Resolver {
+		r := authresolve.New(func() (gh.Config, error) { return cfg, nil })
+		r.SetScopeProvider(NewScopeProvider(store, gc, func() (string, error) { return forkRepo, nil }))
+		return r
+	}
+	r := newResolver()
+
+	// 1. Explicit-owner REST and GraphQL requests succeed as the targeted owner's account.
+	restAcme, err := http.NewRequest(http.MethodGet, "https://api.github.com/repos/acme/app", nil)
+	require.NoError(t, err)
+	cred, _, err := r.ActiveTokenWithRefreshForRequest(ctx, "github.com", restAcme)
+	require.NoError(t, err)
+	assert.Equal(t, "TOK_BOB", cred.Token)
+
+	gqlAcme, err := http.NewRequest(http.MethodPost, "https://api.github.com/graphql", strings.NewReader(`{"query":"{ repository(owner:\"acme\", name:\"app\") { id } }"}`))
+	require.NoError(t, err)
+	cred, _, err = r.ActiveTokenWithRefreshForRequest(ctx, "github.com", gqlAcme)
+	require.NoError(t, err)
+	assert.Equal(t, "TOK_BOB", cred.Token)
+
+	restPersonal, err := http.NewRequest(http.MethodGet, "https://api.github.com/repos/personal/app", nil)
+	require.NoError(t, err)
+	cred, _, err = r.ActiveTokenWithRefreshForRequest(ctx, "github.com", restPersonal)
+	require.NoError(t, err)
+	assert.Equal(t, "TOK_ALICE", cred.Token)
+
+	// 2. Ownerless REST and GraphQL requests fail closed with AmbiguousOwnerBindingError.
+	ownerlessREST, err := http.NewRequest(http.MethodGet, "https://api.github.com/user", nil)
+	require.NoError(t, err)
+	_, _, err = r.ActiveTokenWithRefreshForRequest(ctx, "github.com", ownerlessREST)
+	var ambigErr *authresolve.AmbiguousOwnerBindingError
+	require.ErrorAs(t, err, &ambigErr)
+	assert.ErrorIs(t, err, pkgauth.ErrMustAbort)
+	assert.Equal(t, []string{"acme", "personal"}, ambigErr.Owners)
+
+	ownerlessGQL, err := http.NewRequest(http.MethodPost, "https://api.github.com/graphql", strings.NewReader(`{"query":"{ viewer { login } }"}`))
+	require.NoError(t, err)
+	_, _, err = r.ActiveTokenWithRefreshForRequest(ctx, "github.com", ownerlessGQL)
+	require.ErrorAs(t, err, &ambigErr)
+	assert.ErrorIs(t, err, pkgauth.ErrMustAbort)
+
+	// 3a. SetDefaultOwner (from -R / GH_REPO) resolves ownerless ambiguity cleanly.
+	r.SetDefaultOwner("github.com", "acme")
+	cred, _, err = r.ActiveTokenWithRefreshForRequest(ctx, "github.com", ownerlessREST)
+	require.NoError(t, err)
+	assert.Equal(t, "TOK_BOB", cred.Token)
+
+	ownerlessGQL2, err := http.NewRequest(http.MethodPost, "https://api.github.com/graphql", strings.NewReader(`{"query":"{ viewer { login } }"}`))
+	require.NoError(t, err)
+	cred, _, err = r.ActiveTokenWithRefreshForRequest(ctx, "github.com", ownerlessGQL2)
+	require.NoError(t, err)
+	assert.Equal(t, "TOK_BOB", cred.Token)
+	r.SetDefaultOwner("", "")
+
+	// 3b. Explicit --account override resolves ownerless ambiguity cleanly.
+	r.SetSelection(authresolve.Selection{Account: "carol", Source: authresolve.SourceFlag})
+	cred, _, err = r.ActiveTokenWithRefreshForRequest(ctx, "github.com", ownerlessREST)
+	require.NoError(t, err)
+	assert.Equal(t, "TOK_CAROL", cred.Token)
+	r.SetSelection(authresolve.Selection{})
+
+	// 3c. Adding a repository binding resolves ownerless ambiguity cleanly.
+	forkScope, err := ResolveRepoScope(ctx, gc, forkRepo)
+	require.NoError(t, err)
+	require.NoError(t, store.SetBinding(ctx, Binding{
+		Identity: "acme-bob",
+		Host:     "github.com",
+		Kind:     ScopeRepository,
+		Path:     forkScope.CommonDir,
+	}))
+	rBound := newResolver()
+	cred, _, err = rBound.ActiveTokenWithRefreshForRequest(ctx, "github.com", ownerlessREST)
+	require.NoError(t, err)
+	assert.Equal(t, "TOK_BOB", cred.Token)
+
+	ownerlessGQL3, err := http.NewRequest(http.MethodPost, "https://api.github.com/graphql", strings.NewReader(`{"query":"{ viewer { login } }"}`))
+	require.NoError(t, err)
+	cred, _, err = rBound.ActiveTokenWithRefreshForRequest(ctx, "github.com", ownerlessGQL3)
+	require.NoError(t, err)
+	assert.Equal(t, "TOK_BOB", cred.Token)
 }

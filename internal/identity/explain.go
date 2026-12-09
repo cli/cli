@@ -489,6 +489,11 @@ func Explain(ctx context.Context, opts ExplainOptions) (ExplainReport, error) {
 	for _, w := range checkGitAttributionEnvOverrides(opts.EnvLookup, hasBinding, boundID, inheritedNameOrigin, inheritedEmailOrigin) {
 		addWarning(w)
 	}
+	if scope.InRepo && !ownerGlobalOnly {
+		if w := detectMultiOwnerAttributionWarning(ctx, opts.GitClient, snap, cwdCanon, probe, probeErr == nil, gitProv); w != "" {
+			addWarning(w)
+		}
+	}
 	report.Warnings = warnings
 	return report, nil
 }
@@ -863,6 +868,166 @@ func evalOwnerBindingLevel(
 	level.Account = account
 	level.Status = status
 	return level, warning
+}
+
+// detectMultiOwnerAttributionWarning checks whether two or more owner bindings
+// matching fetch remotes in the current repository (across the target host and
+// any cross-host remotes) contribute conflicting or partial Git commit
+// attribution that is not already overridden by a higher-precedence repository
+// or directory binding or local/worktree/command Git config.
+func detectMultiOwnerAttributionWarning(
+	ctx context.Context,
+	gitClient *git.Client,
+	snap StoreSnapshot,
+	cwdCanon string,
+	probe rawRepoRevParse,
+	probed bool,
+	gitProv ExplainGitProvenance,
+) string {
+	if !probed || !probe.inRepo {
+		return ""
+	}
+
+	coveredByLiveOverride := func(entry *ExplainGitEntry) bool {
+		return entry != nil && !entry.IsGH && isHighPrecedenceScope(entry.Scope)
+	}
+	fieldCoversName := coveredByLiveOverride(gitProv.UserName)
+	fieldCoversEmail := coveredByLiveOverride(gitProv.UserEmail)
+
+	if !probe.isBare && !probe.isModuleSubmodule {
+		candidate := probe.mainWorktreeRoot
+		for _, b := range snap.Bindings {
+			matched := (b.Kind == ScopeRepository && pathsEqual(isWindowsPlatform, b.Path, probe.commonDir)) ||
+				(b.Kind == ScopeDirectory && candidate != "" && pathIsWithin(isWindowsPlatform, candidate, b.Path))
+			if !matched {
+				continue
+			}
+			if _, failed := snap.IdentityErrs[b.Identity]; failed {
+				continue
+			}
+			id := snap.Identities[b.Identity]
+			if id.GitName != "" {
+				fieldCoversName = true
+			}
+			if id.GitEmail != "" {
+				fieldCoversEmail = true
+			}
+		}
+	}
+	if fieldCoversName && fieldCoversEmail {
+		return ""
+	}
+
+	var attributedOwners []Binding
+	for _, b := range snap.Bindings {
+		if b.Kind != ScopeOwner {
+			continue
+		}
+		if _, failed := snap.IdentityErrs[b.Identity]; failed {
+			continue
+		}
+		id := snap.Identities[b.Identity]
+		if id.GitName == "" && id.GitEmail == "" {
+			continue
+		}
+		attributedOwners = append(attributedOwners, b)
+	}
+	if len(attributedOwners) < 2 {
+		return ""
+	}
+
+	urls, err := readRepoFetchRemoteURLs(ctx, gitClient, cwdCanon)
+	if err != nil || len(urls) == 0 {
+		return ""
+	}
+
+	type attributedMatch struct {
+		binding  Binding
+		effName  string
+		effEmail string
+	}
+	var contributing []attributedMatch
+	for _, b := range sortBindings(isWindowsPlatform, attributedOwners) {
+		id := snap.Identities[b.Identity]
+		if !ownerBindingMatchesFetchURLs(b, id, urls) {
+			continue
+		}
+		effName := id.GitName
+		if fieldCoversName {
+			effName = ""
+		}
+		effEmail := id.GitEmail
+		if fieldCoversEmail {
+			effEmail = ""
+		}
+		if effName == "" && effEmail == "" {
+			continue
+		}
+		contributing = append(contributing, attributedMatch{
+			binding:  b,
+			effName:  effName,
+			effEmail: effEmail,
+		})
+	}
+	if len(contributing) < 2 {
+		return ""
+	}
+
+	first := contributing[0]
+	allEqual := true
+	for _, c := range contributing[1:] {
+		if c.effName != first.effName || c.effEmail != first.effEmail {
+			allEqual = false
+			break
+		}
+	}
+	if allEqual {
+		return ""
+	}
+
+	multiHost := false
+	for _, c := range contributing[1:] {
+		if !strings.EqualFold(c.binding.Host, first.binding.Host) {
+			multiHost = true
+			break
+		}
+	}
+	labels := make([]string, 0, len(contributing))
+	for _, c := range contributing {
+		if multiHost {
+			labels = append(labels, fmt.Sprintf("%s/%s (%s)", c.binding.Host, c.binding.Path, c.binding.Identity))
+		} else {
+			labels = append(labels, fmt.Sprintf("%s (%s)", c.binding.Path, c.binding.Identity))
+		}
+	}
+	return fmt.Sprintf(
+		"multiple owner bindings contribute Git commit attribution in this repository (%s); Git applies them in alphabetical order and may mix partial profiles; bind an identity that sets --git-name/--git-email with `gh auth use <identity>` (or update the bound identity with `gh auth identity edit`) to make commit attribution explicit",
+		strings.Join(labels, ", "),
+	)
+}
+
+// ownerBindingMatchesFetchURLs reports whether any fetch remote URL in urls
+// triggers Git's `hasconfig:remote.*.url:` include for owner binding b.
+func ownerBindingMatchesFetchURLs(b Binding, _ Identity, urls []string) bool {
+	for _, rawURL := range urls {
+		u, err := git.ParseURL(rawURL)
+		if err != nil || !strings.EqualFold(u.Scheme, "https") {
+			continue
+		}
+		if port := u.Port(); port != "" {
+			if n, convErr := strconv.Atoi(port); convErr != nil || n != 443 {
+				continue
+			}
+		}
+		if !strings.EqualFold(u.Hostname(), b.Host) {
+			continue
+		}
+		owner, ok := ExtractGitPathOwner(u.Path)
+		if ok && strings.EqualFold(owner, b.Path) {
+			return true
+		}
+	}
+	return false
 }
 
 func evalActiveAccountLevel(authCfg gh.AuthConfig, host string) ExplainPrecedenceLevel {

@@ -394,6 +394,26 @@ var HelpTopics = []helpTopic{
 			    Owner bindings use a separate %[1]scredentials/owners/<host>.gitconfig%[1]s
 			    enabling %[1]suseHttpPath = true%[1]s only inside %[1]shasconfig:%[1]s blocks; HTTP
 			    request owner inspection runs only when owner bindings exist for that host.
+			  - Owner binding caveats:
+			    - Mixed remotes on one host: when an owner binding matches any remote in a
+			      checkout, %[1]scredentials/owners/<host>.gitconfig%[1]s resets the host-scoped
+			      credential helper and enables %[1]suseHttpPath = true%[1]s (required because Git's
+			      path-scoped credential matching is case-sensitive while GitHub owners are
+			      case-insensitive). Unbound remotes on that host route through %[1]sgh%[1]s to the
+			      active account; a repo-local %[1]s.git/config%[1]s override still wins (clearing
+			      the helper list with an empty %[1]shelper =%[1]s before adding a replacement helper).
+			    - Split fetch/push URLs: Git's %[1]shasconfig:remote.*.url:%[1]s matches fetch URLs
+			      (%[1]sremote.<name>.url%[1]s) only, not %[1]sremote.<name>.pushurl%[1]s. Bind the repository
+			      directly with %[1]sgh auth use <identity>%[1]s when using split fetch/push URLs.
+			    - Forks with two bound owners: in a checkout with remotes matching two
+			      different bound identities on the same host, %[1]sgh%[1]s routes explicit-owner
+			      requests to each owner's binding, while ownerless requests fail closed
+			      until disambiguated with %[1]s-R%[1]s/%[1]sGH_REPO%[1]s (for commands that support %[1]s-R%[1]s),
+			      %[1]s--account%[1]s/%[1]sGH_ACCOUNT%[1]s, or %[1]sgh auth use <identity>%[1]s.
+			    - Multi-owner commit attribution: when multiple matching owner bindings in
+			      one checkout set %[1]s--git-name%[1]s/%[1]s--git-email%[1]s, Git applies them in
+			      alphabetical order and can mix partial profiles. Bind the repository
+			      directly with %[1]sgh auth use <identity>%[1]s to make attribution explicit.
 			  - Optional Git commit attribution (%[1]s--git-name%[1]s, %[1]s--git-email%[1]s) is opt-in per
 			    identity and applies only inside bound scopes. When unset, existing Git
 			    %[1]suser.name%[1]s and %[1]suser.email%[1]s settings are untouched. Because Git's

@@ -2118,6 +2118,175 @@ func TestGitCredentialFillQuitStopsFallback(t *testing.T) {
 		assert.NotContains(t, out, "BOB_TOK")
 		assert.NotContains(t, out, "ALICE_TOK")
 		assert.Contains(t, errOut, "credential.useHttpPath")
+
+		// Scenario E: split fetch url (unbound) and pushurl (bound owner).
+		// Git's hasconfig:remote.*.url: matches fetch URLs only, so pushurl alone
+		// does not activate the owner binding and falls back to active alice;
+		// binding the repository directly routes the push to bob.
+		splitRepo := filepath.Join(tmp, "split-pushurl-repo")
+		require.NoError(t, os.MkdirAll(splitRepo, 0o755))
+		require.NoError(t, exec.Command(gitPath, "-C", splitRepo, "init", "-q").Run())
+		require.NoError(t, exec.Command(gitPath, "-C", splitRepo, "remote", "add", "origin", "https://github.com/other/app.git").Run())
+		require.NoError(t, exec.Command(gitPath, "-C", splitRepo, "remote", "set-url", "--push", "origin", "https://github.com/acme/app.git").Run())
+
+		usePathCmd := exec.Command(gitPath, "-C", splitRepo, "config", "--get", "credential.https://github.com.useHttpPath")
+		usePathCmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+globalGitCfg)
+		assert.Error(t, usePathCmd.Run(), "hasconfig:remote.*.url: must not activate on pushurl alone")
+
+		out, errOut, err = fillInRepo(splitRepo, "url=https://github.com/acme/app.git\n\n")
+		require.NoError(t, err, errOut)
+		assert.Contains(t, out, "username=alice\n")
+		assert.Contains(t, out, "password=ALICE_TOK\n")
+
+		splitScope, err := identity.ResolveRepoScope(t.Context(), gc, splitRepo)
+		require.NoError(t, err)
+		require.NoError(t, store.SetBinding(t.Context(), identity.Binding{
+			Identity: "acme-bob",
+			Host:     "github.com",
+			Kind:     identity.ScopeRepository,
+			Path:     splitScope.CommonDir,
+		}))
+		out, errOut, err = fillInRepo(splitRepo, "url=https://github.com/acme/app.git\n\n")
+		require.NoError(t, err, errOut)
+		assert.Contains(t, out, "username=bob\n")
+		assert.Contains(t, out, "password=BOB_TOK\n")
+	})
+
+	t.Run("mixed-remote owner checkout resets host helper through gh while repo-local override still wins", func(t *testing.T) {
+		gitPath, err := exec.LookPath("git")
+		if err != nil {
+			t.Skip("git not found in PATH")
+		}
+		git.IsolateConfig(t)
+
+		tmp := t.TempDir()
+		cfgDir := filepath.Join(tmp, "gh-config")
+		globalGitCfg := filepath.Join(tmp, "global.gitconfig")
+		t.Setenv("GIT_CONFIG_GLOBAL", globalGitCfg)
+		require.NoError(t, os.MkdirAll(cfgDir, 0o700))
+
+		hostsYAML := heredoc.Doc(`
+			github.com:
+			    git_protocol: https
+			    user: alice
+			    users:
+			        alice:
+			            oauth_token: ALICE_TOK
+			        bob:
+			            oauth_token: BOB_TOK
+		`)
+		require.NoError(t, os.WriteFile(filepath.Join(cfgDir, "hosts.yml"), []byte(hostsYAML), 0o600))
+
+		testBin, err := os.Executable()
+		require.NoError(t, err)
+		wrapper := filepath.Join(tmp, "fake-gh")
+		if runtime.GOOS == "windows" {
+			wrapper += ".bat"
+			script := fmt.Sprintf("@echo off\r\n\"%s\" -test.run=^TestHelperProcess$ -- %%3\r\n", testBin)
+			require.NoError(t, os.WriteFile(wrapper, []byte(script), 0o700))
+		} else {
+			script := fmt.Sprintf("#!/bin/sh\nexec '%s' -test.run='^TestHelperProcess$' -- \"$3\"\n", testBin)
+			require.NoError(t, os.WriteFile(wrapper, []byte(script), 0o700))
+		}
+
+		// Global Git config sets a custom non-gh helper AND a host-wide username
+		// for github.com (no global gh helper). Use `git config --file` so Git
+		// properly quotes the `;` in the shell helper instead of parsing it as
+		// an INI comment.
+		customGlobal := `!f() { echo username=custom-global; echo password=CUSTOM_GLOBAL_TOK; }; f`
+		require.NoError(t, exec.Command(gitPath, "config", "--file", globalGitCfg, "credential.helper", customGlobal).Run())
+		require.NoError(t, exec.Command(gitPath, "config", "--file", globalGitCfg, "credential.https://github.com.username", "global-host-user").Run())
+
+		mixedRepo := filepath.Join(tmp, "mixed-remote")
+		require.NoError(t, os.MkdirAll(mixedRepo, 0o755))
+		require.NoError(t, exec.Command(gitPath, "-C", mixedRepo, "init", "-q").Run())
+		require.NoError(t, exec.Command(gitPath, "-C", mixedRepo, "remote", "add", "origin", "https://github.com/AcMe/app.git").Run())
+		require.NoError(t, exec.Command(gitPath, "-C", mixedRepo, "remote", "add", "upstream", "https://github.com/other/app.git").Run())
+
+		fillInRepo := func(stdin string) (string, string, error) {
+			cmd := exec.Command(gitPath, "credential", "fill")
+			cmd.Dir = mixedRepo
+			cmd.Stdin = strings.NewReader(stdin)
+			var outBuf, errBuf bytes.Buffer
+			cmd.Stdout = &outBuf
+			cmd.Stderr = &errBuf
+			env := []string{
+				"GIT_TERMINAL_PROMPT=0",
+				"GIT_CONFIG_NOSYSTEM=1",
+				"GIT_CONFIG_GLOBAL=" + globalGitCfg,
+				"GH_WANT_HELPER_PROCESS=1",
+				"GH_CONFIG_DIR=" + cfgDir,
+				"GH_ACCOUNT=",
+				"GH_HOST=",
+				"GH_TOKEN=",
+				"GITHUB_TOKEN=",
+				"GH_ENTERPRISE_TOKEN=",
+				"GITHUB_ENTERPRISE_TOKEN=",
+			}
+			for _, kv := range os.Environ() {
+				k, _, _ := strings.Cut(kv, "=")
+				switch strings.ToUpper(k) {
+				case "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+					"GH_HOST", "GH_ACCOUNT", "GH_CONFIG_DIR",
+					"GIT_TERMINAL_PROMPT", "GH_WANT_HELPER_PROCESS",
+					"GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM":
+					continue
+				}
+				env = append(env, kv)
+			}
+			cmd.Env = env
+			err := cmd.Run()
+			return outBuf.String(), errBuf.String(), err
+		}
+
+		// Baseline before owner binding: custom global helper is genuinely active for github.com.
+		out, errOut, err := fillInRepo("url=https://github.com/other/app.git\n\n")
+		require.NoError(t, err, errOut)
+		assert.Contains(t, out, "username=custom-global\n")
+		assert.Contains(t, out, "password=CUSTOM_GLOBAL_TOK\n")
+
+		gc := &git.Client{GitPath: gitPath, GhPath: wrapper}
+		store := identity.NewStore(identity.StoreOptions{
+			ConfigDir: cfgDir,
+			GhPath:    wrapper,
+			GitClient: gc,
+		})
+		_, err = store.CreateIdentity(t.Context(), identity.Identity{Name: "acme-bob", Host: "github.com", Account: "bob"})
+		require.NoError(t, err)
+		require.NoError(t, store.SetBinding(t.Context(), identity.Binding{
+			Identity: "acme-bob",
+			Host:     "github.com",
+			Kind:     identity.ScopeOwner,
+			Path:     "acme",
+		}))
+
+		// Bound owner (case-insensitive AcMe) resolves to bob via gh, clearing global custom helper & username.
+		out, errOut, err = fillInRepo("url=https://github.com/AcMe/app.git\n\n")
+		require.NoError(t, err, errOut)
+		assert.Contains(t, out, "username=bob\n")
+		assert.Contains(t, out, "password=BOB_TOK\n")
+
+		// Unbound remote on the same host routes through gh to active alice (not custom-global).
+		out, errOut, err = fillInRepo("url=https://github.com/other/app.git\n\n")
+		require.NoError(t, err, errOut)
+		assert.Contains(t, out, "username=alice\n")
+		assert.Contains(t, out, "password=ALICE_TOK\n")
+
+		// Repo-local override in .git/config for other/app still wins over managed host-scoped reset.
+		localOtherHelper := `!f() { echo username=local-other; echo password=LOCAL_OTHER_TOK; }; f`
+		require.NoError(t, exec.Command(gitPath, "-C", mixedRepo, "config", "--local", "credential.https://github.com/other/app.git.helper", "").Run())
+		require.NoError(t, exec.Command(gitPath, "-C", mixedRepo, "config", "--local", "--add", "credential.https://github.com/other/app.git.helper", localOtherHelper).Run())
+
+		out, errOut, err = fillInRepo("url=https://github.com/other/app.git\n\n")
+		require.NoError(t, err, errOut)
+		assert.Contains(t, out, "username=local-other\n")
+		assert.Contains(t, out, "password=LOCAL_OTHER_TOK\n")
+
+		// Bound owner remote still resolves to bob.
+		out, errOut, err = fillInRepo("url=https://github.com/AcMe/app.git\n\n")
+		require.NoError(t, err, errOut)
+		assert.Contains(t, out, "username=bob\n")
+		assert.Contains(t, out, "password=BOB_TOK\n")
 	})
 
 	t.Run("pathless gist.github.com and gist.<ghes> fallback skip parent owner bindings including broken owner identities", func(t *testing.T) {
