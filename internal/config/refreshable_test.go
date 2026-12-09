@@ -1,12 +1,15 @@
 package config
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -1396,6 +1399,107 @@ func TestActiveTokenWithRefresh(t *testing.T) {
 		require.Equal(t, "plain-token", credential.Token)
 		require.Empty(t, refresher.RefreshCalls())
 	})
+}
+
+// This guards the plaintext storage check on every platform CI runs on, and is worth running on any new platform or
+// environment: another gh process may be writing hosts.yml at the same moment, and that alone must not make the check
+// fail and skip a refresh. The check must also leave the file and the ongoing write untouched.
+func TestCheckCredentialStorageWritableWhileConfigIsBeingWritten(t *testing.T) {
+	t.Run("writer in the same process", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("GH_CONFIG_DIR", dir)
+
+		path := filepath.Join(dir, "hosts.yml")
+
+		// Same flags go-gh uses to write the configuration, with the write already under way.
+		writer, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
+		require.NoError(t, err)
+		defer writer.Close()
+		_, err = writer.WriteString("foo\n")
+		require.NoError(t, err)
+
+		// A concurrent check in another process, holding its own handle with the same flags
+		// checkCredentialStorageWritable uses.
+		other, err := os.OpenFile(path, os.O_WRONLY, 0)
+		require.NoError(t, err)
+		defer other.Close()
+
+		require.NoError(t, checkCredentialStorageWritable(false))
+
+		_, err = writer.WriteString("bar\n")
+		require.NoError(t, err)
+		require.NoError(t, writer.Close())
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, "foo\nbar\n", string(data))
+	})
+
+	t.Run("writer in another process", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("GH_CONFIG_DIR", dir)
+
+		path := filepath.Join(dir, "hosts.yml")
+
+		cmd := exec.Command(os.Args[0], "-test.run=^TestHelperProcessConfigWriter$")
+		cmd.Env = append(os.Environ(), "GH_WANT_HELPER_PROCESS=1", "GH_HELPER_CONFIG_PATH="+path)
+		cmd.Stderr = os.Stderr
+		stdin, err := cmd.StdinPipe()
+		require.NoError(t, err)
+		stdout, err := cmd.StdoutPipe()
+		require.NoError(t, err)
+		require.NoError(t, cmd.Start())
+		t.Cleanup(func() { _ = cmd.Process.Kill() })
+
+		// Wait until the child has written "foo\n" and still holds the file open.
+		childOut := bufio.NewReader(stdout)
+		line, err := childOut.ReadString('\n')
+		require.NoError(t, err)
+		require.Equal(t, "ready\n", line)
+
+		require.NoError(t, checkCredentialStorageWritable(false))
+
+		// Let the child write "bar\n" and exit.
+		require.NoError(t, stdin.Close())
+		_, err = io.Copy(io.Discard, childOut)
+		require.NoError(t, err)
+		require.NoError(t, cmd.Wait())
+
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, "foo\nbar\n", string(data))
+	})
+}
+
+// TestHelperProcessConfigWriter is not a real test. It is the child process of
+// TestCheckCredentialStorageWritableWhileConfigIsBeingWritten and writes the configuration the way go-gh does.
+func TestHelperProcessConfigWriter(t *testing.T) {
+	if os.Getenv("GH_WANT_HELPER_PROCESS") != "1" {
+		return
+	}
+
+	writer, err := os.OpenFile(os.Getenv("GH_HELPER_CONFIG_PATH"), os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if _, err := writer.WriteString("foo\n"); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	fmt.Println("ready")
+
+	// The parent closes stdin once it has run the check.
+	_, _ = io.Copy(io.Discard, os.Stdin)
+
+	if _, err := writer.WriteString("bar\n"); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if err := writer.Close(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	os.Exit(0)
 }
 
 func TestTokenForUserWithRefresh(t *testing.T) {
