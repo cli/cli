@@ -243,6 +243,19 @@ func TestRefreshTelemetry(t *testing.T) {
 			wantWarning:      "Refreshed the token of account test-user on github.com but could not store it",
 		},
 		{
+			name:   "storage unwritable",
+			secure: true,
+			setup: func(t *testing.T) {
+				stubKeyringSet(t, &keyring.TimeoutError{})
+			},
+			refresher:        func(*testing.T) gh.TokenRefresher { return renewingRefresher() },
+			wantOutcome:      "storage_unwritable",
+			wantLock:         "held",
+			wantStorage:      "keyring",
+			wantStorageError: "timeout",
+			wantWarning:      "Skipped refreshing the token of account test-user on github.com because gh could not store",
+		},
+		{
 			name: "exchange failed",
 			refresher: func(*testing.T) gh.TokenRefresher {
 				return &ghmock.TokenRefresherMock{
@@ -352,6 +365,14 @@ func stubKeyringDelete(t *testing.T, err error) {
 	original := keyringDelete
 	t.Cleanup(func() { keyringDelete = original })
 	keyringDelete = func(string, string) error { return err }
+}
+
+// stubKeyringSet makes keyring writes return err without storing anything.
+func stubKeyringSet(t *testing.T, err error) {
+	t.Helper()
+	original := keyringSet
+	t.Cleanup(func() { keyringSet = original })
+	keyringSet = func(string, string, string) error { return err }
 }
 
 // stubKeyringDeleteThenReadError makes keyring deletes report success and every later keyring operation fail with err,

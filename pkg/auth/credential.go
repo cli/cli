@@ -24,8 +24,9 @@ const (
 	// RefreshStatusUnnecessary indicates that the token does not need to be refreshed.
 	RefreshStatusUnnecessary RefreshStatus = "refresh-unnecessary"
 	// RefreshStatusSkipped indicates that the token needed a refresh but gh did not attempt it because the environment
-	// does not allow it, for example when a sandbox makes gh's state directory read-only. The current token is used as
-	// is, and the refresh is expected to succeed once gh runs where it can write its state.
+	// does not allow it, for example when a sandbox makes gh's state directory read-only or denies writing the stored
+	// credential. The current token is used as is, and the refresh is expected to succeed once gh runs where it can write
+	// its state and credentials.
 	RefreshStatusSkipped RefreshStatus = "refresh-skipped"
 )
 

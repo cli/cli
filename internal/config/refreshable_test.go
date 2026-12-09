@@ -1291,6 +1291,55 @@ func TestActiveTokenWithRefresh(t *testing.T) {
 		}
 	})
 
+	t.Run("skips the refresh when the credential cannot be stored", func(t *testing.T) {
+		// Spending the refresh token where the renewed credential cannot be stored would leave the stored one unusable,
+		// so gh must check that it can store the credential first and keep presenting the current access token if not.
+		tests := []struct {
+			name         string
+			secure       bool
+			storageKind  string
+			breakStorage func(t *testing.T)
+		}{
+			{
+				name:        "keyring",
+				secure:      true,
+				storageKind: "keyring",
+				breakStorage: func(t *testing.T) {
+					stubKeyringSet(t, errors.New("access denied"))
+				},
+			},
+			{
+				name:        "plaintext",
+				storageKind: "plaintext",
+				breakStorage: func(t *testing.T) {
+					require.NoError(t, os.Chmod(filepath.Join(os.Getenv("GH_CONFIG_DIR"), "hosts.yml"), 0400))
+				},
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				authCfg := newTestAuthConfig(t)
+				refresher := renewingRefresher()
+				authCfg.SetTokenRefresher(refresher)
+				loginRefreshableWithExpiry(t, authCfg, host, user, "old-access", "old-refresh", time.Now().Add(-time.Hour), tt.secure)
+				tt.breakStorage(t)
+
+				credential, status, err := authCfg.ActiveTokenWithRefresh(host)
+
+				require.Error(t, err)
+				require.Equal(t, gh.RefreshStatusSkipped, status)
+				require.Equal(t, "old-access", credential.Token)
+				require.Empty(t, refresher.RefreshCalls())
+				stored, _, err := authCfg.refreshableForUser(host, user)
+				require.NoError(t, err)
+				require.Equal(t, "old-refresh", stored.RefreshToken)
+				require.Len(t, authCfg.Warnings(), 1)
+				require.Contains(t, authCfg.Warnings()[0],
+					fmt.Sprintf("Skipped refreshing the token of account %s on %s because gh could not store credentials (%s): ", user, host, tt.storageKind))
+			})
+		}
+	})
+
 	t.Run("still refreshes when the lock is unavailable for other reasons", func(t *testing.T) {
 		// Only a lock file gh is not allowed to write signals a read-only environment. A filesystem without advisory
 		// locking, a contended lock, or an unrelated path error keeps the best-effort refresh without the lock.

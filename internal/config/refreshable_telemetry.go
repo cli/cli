@@ -42,6 +42,9 @@ const (
 	refreshOutcomePersistFailed = "persist_failed"
 	// refreshOutcomeSkipped means gh did not attempt the exchange because the lock file was inaccessible.
 	refreshOutcomeSkipped = "skipped"
+	// refreshOutcomeStorageUnwritable means gh did not attempt the exchange because a write check on the storage that
+	// holds the credential failed, so a renewed credential could most likely not be stored.
+	refreshOutcomeStorageUnwritable = "storage_unwritable"
 	// refreshOutcomeReadFailed means the stored credential could not be re-read under the lock.
 	refreshOutcomeReadFailed = "read_failed"
 	// refreshOutcomeReloadFailed means the configuration could not be reloaded from disk under the lock.
@@ -81,10 +84,12 @@ type refreshAttempt struct {
 	outcome string
 	lock    string
 	storage string
-	// storageError classifies the failure to persist the renewed credential or to remove a rejected one.
+	// storageError classifies the failure to store the current or renewed credential or to remove a rejected one.
 	storageError string
 	lockWait     time.Duration
-	exchange     time.Duration
+	// preflight is how long the credential storage write check before the exchange took.
+	preflight time.Duration
+	exchange  time.Duration
 	// exchangeWall is the wall-clock duration of the exchange. Unlike exchange, which is measured on the monotonic
 	// clock, it keeps running while the system sleeps, so a large difference between the two shows a sleep.
 	exchangeWall time.Duration
@@ -153,6 +158,7 @@ func (c *AuthConfig) recordRefreshAttempt(hostname string, attempt refreshAttemp
 		},
 		Measures: ghtelemetry.Measures{
 			"lock_wait_ms":     attempt.lockWait.Milliseconds(),
+			"preflight_ms":     attempt.preflight.Milliseconds(),
 			"exchange_ms":      attempt.exchange.Milliseconds(),
 			"exchange_wall_ms": attempt.exchangeWall.Milliseconds(),
 			"persist_ms":       attempt.persist.Milliseconds(),

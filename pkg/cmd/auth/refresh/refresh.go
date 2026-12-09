@@ -213,8 +213,9 @@ func refreshRun(opts *RefreshOptions) error {
 		//   - Refresh token rejected (expired or revoked): the dead credential is cleared and we proceed to re-auth,
 		//     which re-establishes the credential from scratch.
 		//   - Transient refresh failure or no refresher configured: the token stays as-is and GetScopes may fail.
-		//   - Refresh skipped because the state directory is not writable: the current token is returned with an
-		//     error, but it may still be valid within the refresh window, so we still try to read its scopes.
+		//   - Refresh skipped because the state directory or credential storage is not writable: the current token is
+		//     returned with an error, but it may still be valid within the refresh window, so we still try to read its
+		//     scopes.
 		var scopesPreserved bool
 		oldCredential, refreshStatus, err := authCfg.ActiveTokenWithRefresh(hostname)
 		if (err == nil || refreshStatus == gh.RefreshStatusSkipped) && oldCredential.Token != "" {
