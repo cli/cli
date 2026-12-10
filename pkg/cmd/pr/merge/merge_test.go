@@ -126,7 +126,7 @@ func Test_NewCmdMerge(t *testing.T) {
 		},
 		{
 			name:  "match-head-commit specified",
-			args:  "123 --match-head-commit 555",
+			args:  "123 --match-head-commit 285ed5ab740f53ff6b0b4b629c59a9df23b9c6db",
 			isTTY: true,
 			want: MergeOptions{
 				SelectorArg:             "123",
@@ -137,9 +137,27 @@ func Test_NewCmdMerge(t *testing.T) {
 				MergeStrategyEmpty:      true,
 				Body:                    "",
 				BodySet:                 false,
-				MatchHeadCommit:         "555",
+				MatchHeadCommit:         "285ed5ab740f53ff6b0b4b629c59a9df23b9c6db",
 				AuthorEmail:             "",
 			},
+		},
+		{
+			name:    "match-head-commit abbreviated",
+			args:    "123 --match-head-commit 285ed5ab7",
+			isTTY:   true,
+			wantErr: "invalid value for `--match-head-commit`: a full 40-character commit SHA is required, got \"285ed5ab7\"",
+		},
+		{
+			name:    "match-head-commit not hexadecimal",
+			args:    "123 --match-head-commit 285ed5ab740f53ff6b0b4b629c59a9df23b9c6dz",
+			isTTY:   true,
+			wantErr: "invalid value for `--match-head-commit`: a full 40-character commit SHA is required, got \"285ed5ab740f53ff6b0b4b629c59a9df23b9c6dz\"",
+		},
+		{
+			name:    "match-head-commit explicitly empty",
+			args:    "123 --match-head-commit=",
+			isTTY:   true,
+			wantErr: "invalid value for `--match-head-commit`: a full 40-character commit SHA is required, got \"\"",
 		},
 		{
 			name:  "author email",

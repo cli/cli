@@ -2,6 +2,7 @@ package merge
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -123,6 +124,12 @@ func NewCmdMerge(f *cmdutil.Factory, runF func(*MergeOptions) error) *cobra.Comm
 			opts.IsDeleteBranchIndicated = cmd.Flags().Changed("delete-branch")
 			opts.CanDeleteLocalBranch = !cmd.Flags().Changed("repo")
 
+			if cmd.Flags().Changed("match-head-commit") {
+				if err := validateMatchHeadCommit(opts.MatchHeadCommit); err != nil {
+					return err
+				}
+			}
+
 			bodyProvided := cmd.Flags().Changed("body")
 			bodyFileProvided := bodyFile != ""
 
@@ -181,9 +188,21 @@ func NewCmdMerge(f *cmdutil.Factory, runF func(*MergeOptions) error) *cobra.Comm
 	cmd.Flags().BoolVarP(&flagSquash, "squash", "s", false, "Squash the commits into one commit and merge it into the base branch")
 	cmd.Flags().BoolVar(&opts.AutoMergeEnable, "auto", false, "Automatically merge only after necessary requirements are met")
 	cmd.Flags().BoolVar(&opts.AutoMergeDisable, "disable-auto", false, "Disable auto-merge for this pull request")
-	cmd.Flags().StringVar(&opts.MatchHeadCommit, "match-head-commit", "", "Commit `SHA` that the pull request head must match to allow merge")
+	cmd.Flags().StringVar(&opts.MatchHeadCommit, "match-head-commit", "", "Full 40-character commit `SHA` that the pull request head must match to allow merge")
 	cmd.Flags().StringVarP(&opts.AuthorEmail, "author-email", "A", "", "Email `text` for merge commit author")
 	return cmd
+}
+
+// validateMatchHeadCommit rejects values that the API cannot accept as a GitObjectID.
+// The merge mutation takes the value as-is, so an abbreviated SHA surfaces as a raw
+// GraphQL coercion error that does not name the flag. Validating here keeps the failure
+// local, before any request is made.
+func validateMatchHeadCommit(sha string) error {
+	decoded, err := hex.DecodeString(sha)
+	if err != nil || len(decoded) != 20 {
+		return cmdutil.FlagErrorf("invalid value for `--match-head-commit`: a full 40-character commit SHA is required, got %q", sha)
+	}
+	return nil
 }
 
 // mergeContext contains state and dependencies to merge a pull request.
