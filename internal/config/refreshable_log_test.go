@@ -78,7 +78,6 @@ func TestRefreshLogRecordsFailedRefresh(t *testing.T) {
 	attempt := []string{"start", "preflight", "exchange_start", "exchange", "end"}
 	require.Equal(t, append(attempt, attempt...), refreshLogEvents(entries))
 	start := entries[0]
-	require.Equal(t, "github.com", start.Host)
 	require.Equal(t, "gh api", start.Command)
 	require.NotEmpty(t, start.Version)
 	require.Equal(t, "held", start.Lock)

@@ -41,7 +41,6 @@ type refreshLogEntry struct {
 	PID   int       `json:"pid"`
 	Event string    `json:"event"`
 
-	Host    string `json:"host,omitempty"`
 	Version string `json:"version,omitempty"`
 	Command string `json:"command,omitempty"`
 	Lock    string `json:"lock,omitempty"`
@@ -152,10 +151,9 @@ func (c *AuthConfig) inspectRefreshLog(now time.Time) (string, *int64) {
 
 // startRefreshLog logs the start of a refresh attempt for the credential expiring at expiresAt, once the refresh lock
 // was tried. When the lock is held, it also logs the last event of an earlier attempt that was cut short, if any.
-func (c *AuthConfig) startRefreshLog(hostname string, expiresAt *time.Time, lockErr error, lockWait time.Duration) {
+func (c *AuthConfig) startRefreshLog(expiresAt *time.Time, lockErr error, lockWait time.Duration) {
 	entry := refreshLogEntry{
 		Event:    refreshLogEventStart,
-		Host:     hostname,
 		Version:  build.Version,
 		Command:  c.refreshTelemetryCommand(),
 		Lock:     refreshLockState(lockErr),
@@ -171,10 +169,9 @@ func (c *AuthConfig) startRefreshLog(hostname string, expiresAt *time.Time, lock
 }
 
 // endRefreshLog logs the end of a refresh attempt with its outcome.
-func (c *AuthConfig) endRefreshLog(hostname string, attempt refreshAttempt, err error) {
+func (c *AuthConfig) endRefreshLog(attempt refreshAttempt, err error) {
 	c.appendRefreshLog(refreshLogEntry{
 		Event:   refreshLogEventEnd,
-		Host:    hostname,
 		Outcome: attempt.outcome,
 		Storage: attempt.storage,
 		Error:   refreshLogError(err),
