@@ -1,0 +1,50 @@
+name: Auto-merge Bug Fixer PRs
+
+on:
+  pull_request:
+    types: [labeled, ready_for_review, synchronize, auto_merge_disabled]
+
+permissions: {}
+
+jobs:
+  enable-auto-merge:
+    if: >-
+      !github.event.pull_request.draft &&
+      github.event.pull_request.base.ref == 'trunk' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (
+        (github.event.action == 'labeled' && github.event.label.name == 'auto-bugfix-origin') ||
+        (
+          (github.event.action == 'ready_for_review' || github.event.action == 'synchronize') &&
+          contains(github.event.pull_request.labels.*.name, 'auto-bugfix-origin')
+        )
+      )
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Enable auto-merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: gh pr merge "$PR_NUMBER" --auto --merge
+
+  record-manual-opt-out:
+    if: >-
+      github.event.action == 'auto_merge_disabled' &&
+      !github.event.pull_request.draft &&
+      github.event.pull_request.base.ref == 'trunk' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'auto-bugfix-origin')
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Remove auto-merge opt-in label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: gh pr edit "$PR_NUMBER" --remove-label "auto-bugfix-origin"
