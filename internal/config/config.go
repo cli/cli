@@ -280,6 +280,10 @@ type AuthConfig struct {
 	// sleep pauses between the re-reads that follow a rejected refresh token. It is nil in production, where
 	// credentialRotatedByPeer falls back to time.Sleep. Tests set it to a no-op so a rejection does not slow them down.
 	sleep func(time.Duration)
+	// refreshLogPath returns the path of the refresh log; see refreshLogFile. It is nil in production, where the log
+	// lives in the state directory next to the refresh lock. An empty path disables the log, and tests point it at a
+	// temporary directory so they never write to the real state directory.
+	refreshLogPath func() string
 	// telemetryCommand is the command path reported with token refresh attempts. It is stored atomically because a
 	// background goroutine, such as the update check, may refresh a token while the command is still being resolved.
 	telemetryCommand atomic.Pointer[string]

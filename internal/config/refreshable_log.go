@@ -1,0 +1,166 @@
+package config
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/cli/cli/v2/internal/build"
+	ghConfig "github.com/cli/go-gh/v2/pkg/config"
+)
+
+// refreshLogFile names the file, in the state directory next to the refresh lock, where gh logs the steps of token
+// refresh attempts as JSON lines. Successful attempts are kept too, since the last one that worked helps explain a later
+// failure. It is never sent anywhere; it is there for users to share when they report a problem. It never contains
+// tokens or account names.
+const refreshLogFile = "refresh.log"
+
+// refreshLogMaxSize is the size above which the refresh log is trimmed to its most recent half, so it cannot grow
+// without bound.
+const refreshLogMaxSize = 256 * 1024
+
+// Values of the event field of refresh log entries.
+const (
+	refreshLogEventStart         = "start"
+	refreshLogEventPreflight     = "preflight"
+	refreshLogEventExchangeStart = "exchange_start"
+	refreshLogEventExchange      = "exchange"
+	refreshLogEventPersistStart  = "persist_start"
+	refreshLogEventPersist       = "persist"
+	refreshLogEventEnd           = "end"
+)
+
+// refreshLogEntry is one line of the refresh log. Durations are in milliseconds; a nil duration was not measured.
+type refreshLogEntry struct {
+	Time  time.Time `json:"time"`
+	PID   int       `json:"pid"`
+	Event string    `json:"event"`
+
+	Host    string `json:"host,omitempty"`
+	Version string `json:"version,omitempty"`
+	Command string `json:"command,omitempty"`
+	Lock    string `json:"lock,omitempty"`
+	// ExpiresIn is how long until the access token being refreshed expires; it is negative once expired.
+	ExpiresIn *int64 `json:"expires_in_ms,omitempty"`
+	LockWait  *int64 `json:"lock_wait_ms,omitempty"`
+	// InterruptedEvent is the last event logged by an earlier attempt that never logged its end, for example because
+	// the process was killed, and InterruptedAge is how long before this attempt that event was logged.
+	InterruptedEvent string `json:"interrupted_event,omitempty"`
+	InterruptedAge   *int64 `json:"interrupted_age_ms,omitempty"`
+
+	Duration     *int64 `json:"duration_ms,omitempty"`
+	WallDuration *int64 `json:"wall_duration_ms,omitempty"`
+
+	Outcome string `json:"outcome,omitempty"`
+	Storage string `json:"storage,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+func refreshLogMillis(d time.Duration) *int64 {
+	ms := d.Milliseconds()
+	return &ms
+}
+
+func refreshLogError(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// refreshLogFilePath returns the path of the refresh log, or an empty string when the log is disabled.
+func (c *AuthConfig) refreshLogFilePath() string {
+	if c.refreshLogPath != nil {
+		return c.refreshLogPath()
+	}
+	return filepath.Join(ghConfig.StateDir(), refreshLogFile)
+}
+
+// appendRefreshLog appends entry to the refresh log, filling in its time and process ID. Failures are ignored because
+// the log only helps diagnose problems, and a state directory that cannot be written cannot hold it anyway.
+func (c *AuthConfig) appendRefreshLog(entry refreshLogEntry) {
+	path := c.refreshLogFilePath()
+	if path == "" {
+		return
+	}
+	entry.Time = time.Now().UTC()
+	entry.PID = os.Getpid()
+	data, err := json.Marshal(entry)
+	if err != nil {
+		return
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.Write(append(data, '\n'))
+}
+
+// inspectRefreshLog trims the refresh log when it has grown past refreshLogMaxSize, and returns the last event an
+// earlier attempt logged if that attempt never logged its end, along with how long before now it was logged. It must
+// only be called while holding the refresh lock, since otherwise the last event could belong to an attempt still in
+// flight in another process.
+func (c *AuthConfig) inspectRefreshLog(now time.Time) (string, *int64) {
+	path := c.refreshLogFilePath()
+	if path == "" {
+		return "", nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", nil
+	}
+	if len(data) > refreshLogMaxSize {
+		data = data[len(data)-refreshLogMaxSize/2:]
+		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			data = data[i+1:]
+		}
+		_ = os.WriteFile(path, data, 0600)
+	}
+	data = bytes.TrimRight(data, "\n")
+	if len(data) == 0 {
+		return "", nil
+	}
+	last := data[bytes.LastIndexByte(data, '\n')+1:]
+	var entry refreshLogEntry
+	if err := json.Unmarshal(last, &entry); err != nil {
+		return "unknown", nil
+	}
+	if entry.Event == refreshLogEventEnd {
+		return "", nil
+	}
+	return entry.Event, refreshLogMillis(now.Sub(entry.Time))
+}
+
+// startRefreshLog logs the start of a refresh attempt for the credential expiring at expiresAt, once the refresh lock
+// was tried. When the lock is held, it also logs the last event of an earlier attempt that was cut short, if any.
+func (c *AuthConfig) startRefreshLog(hostname string, expiresAt *time.Time, lockErr error, lockWait time.Duration) {
+	entry := refreshLogEntry{
+		Event:    refreshLogEventStart,
+		Host:     hostname,
+		Version:  build.Version,
+		Command:  c.refreshTelemetryCommand(),
+		Lock:     refreshLockState(lockErr),
+		LockWait: refreshLogMillis(lockWait),
+	}
+	if expiresAt != nil {
+		entry.ExpiresIn = refreshLogMillis(time.Until(*expiresAt))
+	}
+	if lockErr == nil {
+		entry.InterruptedEvent, entry.InterruptedAge = c.inspectRefreshLog(time.Now())
+	}
+	c.appendRefreshLog(entry)
+}
+
+// endRefreshLog logs the end of a refresh attempt with its outcome.
+func (c *AuthConfig) endRefreshLog(hostname string, attempt refreshAttempt, err error) {
+	c.appendRefreshLog(refreshLogEntry{
+		Event:   refreshLogEventEnd,
+		Host:    hostname,
+		Outcome: attempt.outcome,
+		Storage: attempt.storage,
+		Error:   refreshLogError(err),
+	})
+}

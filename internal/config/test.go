@@ -59,6 +59,9 @@ func NewMockConfigFromString(cfgString string) *ghmock.ConfigMock {
 			reloadConfig: func() error {
 				return nil
 			},
+			refreshLogPath: func() string {
+				return ""
+			},
 			defaultHostOverride: func() (string, string) {
 				return "github.com", "default"
 			},
@@ -169,6 +172,7 @@ func NewIsolatedTestConfig(t *testing.T, cfgString string) (*cfg, func(io.Writer
 		reloadConfig: func() error {
 			return nil
 		},
+		refreshLogPath: tempRefreshLogPath(t),
 	}
 
 	// The real implementation of config.Read uses a sync.Once
@@ -193,6 +197,15 @@ func NewIsolatedTestConfig(t *testing.T, cfgString string) (*cfg, func(io.Writer
 	readConfigs := StubWriteConfig(t)
 
 	return &cfg, readConfigs
+}
+
+// tempRefreshLogPath returns a refreshLogPath seam that points at a file in a temporary directory, so tests never
+// write the refresh log to the real state directory.
+func tempRefreshLogPath(t *testing.T) func() string {
+	path := filepath.Join(t.TempDir(), refreshLogFile)
+	return func() string {
+		return path
+	}
 }
 
 // StubWriteConfig stubs out the filesystem where config file are written.

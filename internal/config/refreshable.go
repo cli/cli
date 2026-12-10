@@ -447,10 +447,12 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 	defer func() { c.recordRefreshAttempt(hostname, attempt) }()
 	started := time.Now()
 
-	err := c.withFreshConfigForRefresh(func(lockErr error) error {
+	err := c.withFreshConfigForRefresh(func(lockErr error) (err error) {
 		attempt.lockWait = time.Since(started)
 		attempt.lock = refreshLockState(lockErr)
 		lockHeld := lockErr == nil
+		c.startRefreshLog(hostname, credential.ExpiresAt, lockErr, attempt.lockWait)
+		defer func() { c.endRefreshLog(hostname, attempt, err) }()
 		// Re-read under the lock: another gh process may have refreshed the credential while we waited for it.
 		current, secure, err := c.refreshableForUser(hostname, username)
 		if err != nil {
@@ -510,6 +512,11 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 		preflightStarted := time.Now()
 		err = checkCredentialStorageWritable(secure)
 		attempt.preflight = time.Since(preflightStarted)
+		c.appendRefreshLog(refreshLogEntry{
+			Event:    refreshLogEventPreflight,
+			Duration: refreshLogMillis(attempt.preflight),
+			Error:    refreshLogError(err),
+		})
 		if err != nil {
 			attempt.outcome = refreshOutcomeStorageUnwritable
 			attempt.storageError = refreshStorageErrorKind(err)
@@ -526,11 +533,18 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 				username, hostname, storageKind, err))
 			return fmt.Errorf("skipped token refresh because the credential could not be stored: %w", err)
 		}
+		c.appendRefreshLog(refreshLogEntry{Event: refreshLogEventExchangeStart})
 		exchangeStarted := time.Now()
 		renewed, err := c.refresher.Refresh(current.RefreshToken, hostname)
 		attempt.exchange = time.Since(exchangeStarted)
 		// Round(0) strips the monotonic reading, so this difference follows the wall clock.
 		attempt.exchangeWall = time.Now().Round(0).Sub(exchangeStarted.Round(0))
+		c.appendRefreshLog(refreshLogEntry{
+			Event:        refreshLogEventExchange,
+			Duration:     refreshLogMillis(attempt.exchange),
+			WallDuration: refreshLogMillis(attempt.exchangeWall),
+			Error:        refreshLogError(err),
+		})
 		if err != nil {
 			result = current
 			// A refresh token the server rejects can never succeed on retry, so classify it distinctly from a
@@ -598,9 +612,15 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 			c.warnRefreshFailed(hostname, username, err)
 			return err
 		}
+		c.appendRefreshLog(refreshLogEntry{Event: refreshLogEventPersistStart})
 		persistStarted := time.Now()
 		err = c.persistRefreshedCredential(hostname, username, newCredential, secure)
 		attempt.persist = time.Since(persistStarted)
+		c.appendRefreshLog(refreshLogEntry{
+			Event:    refreshLogEventPersist,
+			Duration: refreshLogMillis(attempt.persist),
+			Error:    refreshLogError(err),
+		})
 		if err != nil {
 			attempt.outcome = refreshOutcomePersistFailed
 			attempt.storageError = refreshStorageErrorKind(err)
@@ -628,6 +648,7 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 	if err != nil && attempt.outcome == refreshOutcomeIncomplete {
 		// withFreshConfigForRefresh only fails without running the callback when reloading the configuration fails.
 		attempt.outcome = refreshOutcomeReloadFailed
+		c.endRefreshLog(hostname, attempt, err)
 		c.warnRefreshFailed(hostname, username, err)
 	}
 	return result, status, err
