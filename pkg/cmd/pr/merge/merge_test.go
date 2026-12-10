@@ -126,7 +126,7 @@ func Test_NewCmdMerge(t *testing.T) {
 		},
 		{
 			name:  "match-head-commit specified",
-			args:  "123 --match-head-commit 555",
+			args:  "123 --match-head-commit 285ed5ab740f53ff6b0b4b629c59a9df23b9c6db",
 			isTTY: true,
 			want: MergeOptions{
 				SelectorArg:             "123",
@@ -137,7 +137,7 @@ func Test_NewCmdMerge(t *testing.T) {
 				MergeStrategyEmpty:      true,
 				Body:                    "",
 				BodySet:                 false,
-				MatchHeadCommit:         "555",
+				MatchHeadCommit:         "285ed5ab740f53ff6b0b4b629c59a9df23b9c6db",
 				AuthorEmail:             "",
 			},
 		},
@@ -180,6 +180,18 @@ func Test_NewCmdMerge(t *testing.T) {
 			args:    "123 --merge --rebase",
 			isTTY:   false,
 			wantErr: "only one of --merge, --rebase, or --squash can be enabled",
+		},
+		{
+			name:    "abbreviated match-head-commit",
+			args:    "123 --match-head-commit 285ed5ab7",
+			isTTY:   true,
+			wantErr: "--match-head-commit requires a full 40-character commit SHA",
+		},
+		{
+			name:    "non-hex match-head-commit",
+			args:    "123 --match-head-commit 285ed5ab740f53ff6b0b4b629c59a9df23b9c6dz",
+			isTTY:   true,
+			wantErr: "--match-head-commit requires a full 40-character commit SHA",
 		},
 	}
 	for _, tt := range tests {
@@ -573,6 +585,14 @@ func TestPrMerge_withMatchCommitHeadFlag(t *testing.T) {
 	if !r.MatchString(output.Stderr()) {
 		t.Fatalf("output did not match regexp /%s/\n> output\n%q\n", r, output.Stderr())
 	}
+}
+
+func TestPrMerge_abbreviatedMatchHeadCommit(t *testing.T) {
+	http := initFakeHTTP()
+	defer http.Verify(t)
+
+	_, err := runCommand(http, nil, "main", true, "pr merge 1 --merge --match-head-commit 285ed5ab7")
+	assert.EqualError(t, err, "--match-head-commit requires a full 40-character commit SHA")
 }
 
 func TestPrMerge_withAuthorFlag(t *testing.T) {
