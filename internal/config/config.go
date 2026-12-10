@@ -418,6 +418,27 @@ func (c *AuthConfig) HasEnvToken() bool {
 	return token != ""
 }
 
+// EnvToken retrieves a credential supplied via environment variables for hostname.
+// When tokenOverride is installed by tests, only sources ending in "_TOKEN" are treated
+// as environment tokens so test mocks stay isolated from ambient environment variables.
+func (c *AuthConfig) EnvToken(hostname string) (gh.Credential, bool) {
+	if hostname == "" {
+		return gh.Credential{}, false
+	}
+	if c.tokenOverride != nil {
+		token, source := c.tokenOverride(hostname)
+		if token != "" && strings.HasSuffix(source, "_TOKEN") {
+			return gh.Credential{Token: token, Source: source}, true
+		}
+		return gh.Credential{}, false
+	}
+	token, source := ghauth.TokenFromEnvOrConfig(hostname)
+	if token != "" && strings.HasSuffix(source, "_TOKEN") {
+		return gh.Credential{Token: token, Source: source}, true
+	}
+	return gh.Credential{}, false
+}
+
 // SetActiveToken will override any token resolution and return the given
 // token and source for all calls to ActiveToken. Use for testing purposes only.
 func (c *AuthConfig) SetActiveToken(token, source string) {

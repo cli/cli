@@ -12,6 +12,7 @@ import (
 	ghContext "github.com/cli/cli/v2/context"
 	"github.com/cli/cli/v2/git"
 	"github.com/cli/cli/v2/internal/authflow"
+	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/cli/cli/v2/internal/browser"
 	"github.com/cli/cli/v2/internal/debug"
 	"github.com/cli/cli/v2/internal/gh"
@@ -33,15 +34,16 @@ func New(appVersion string, invokingAgent string, cfgFunc func() (gh.Config, err
 	cfgFunc = configWithTokenRefresher(cfgFunc, tokenRefresherHttpClientFunc(ios, appVersion, invokingAgent, telemetryDisabler))
 
 	f := &cmdutil.Factory{
-		AppVersion:     appVersion,
-		InvokingAgent:  invokingAgent,
-		Config:         cfgFunc,
-		ExecutablePath: executablePath,
+		AppVersion:      appVersion,
+		InvokingAgent:   invokingAgent,
+		Config:          cfgFunc,
+		ExecutablePath:  executablePath,
+		AccountResolver: authresolve.New(cfgFunc),
 	}
 
 	f.IOStreams = ios
 	f.TelemetryDisabler = telemetryDisabler
-	f.HttpClient = HttpClientFunc(cfgFunc, ios, appVersion, invokingAgent, telemetryDisabler)
+	f.HttpClient = HttpClientFuncWithResolver(f.AccountResolver, ios, appVersion, invokingAgent, telemetryDisabler)
 	f.PlainHttpClient = plainHttpClientFunc(ios, appVersion, invokingAgent, telemetryDisabler)
 	f.OAuthAppHttpClient = oauthAppHttpClientFunc(appVersion, invokingAgent, telemetryDisabler)
 	f.ExternalHttpClient = externalHttpClientFunc(ios, appVersion)
@@ -201,21 +203,37 @@ func HttpClientFunc(cfgFunc func() (gh.Config, error), ios *iostreams.IOStreams,
 		if err != nil {
 			return nil, err
 		}
-		opts := api.HTTPClientOptions{
-			RefreshingConfig:  cfg.Authentication(),
-			Log:               ios.ErrOut,
-			LogColorize:       ios.ColorEnabled(),
-			AppVersion:        appVersion,
-			InvokingAgent:     invokingAgent,
-			TelemetryDisabler: telemetryDisabler,
-		}
-		client, err := api.NewHTTPClient(opts)
-		if err != nil {
-			return nil, err
-		}
-		client.Transport = api.ExtractHeader("X-GitHub-SSO", &ssoHeader)(client.Transport)
-		return client, nil
+		return newFactoryHTTPClient(cfg.Authentication(), ios, appVersion, invokingAgent, telemetryDisabler)
 	}
+}
+
+// HttpClientFuncWithResolver returns an HTTP client factory backed by resolver.
+func HttpClientFuncWithResolver(resolver *authresolve.Resolver, ios *iostreams.IOStreams, appVersion string, invokingAgent string, telemetryDisabler ghtelemetry.Disabler) func() (*http.Client, error) {
+	return func() (*http.Client, error) {
+		return newFactoryHTTPClient(resolver, ios, appVersion, invokingAgent, telemetryDisabler)
+	}
+}
+
+type refreshingConfig interface {
+	ActiveTokenWithRefresh(string) (gh.Credential, gh.RefreshStatus, error)
+	HostForAPIHost(string) (string, bool)
+}
+
+func newFactoryHTTPClient(authCfg refreshingConfig, ios *iostreams.IOStreams, appVersion string, invokingAgent string, telemetryDisabler ghtelemetry.Disabler) (*http.Client, error) {
+	opts := api.HTTPClientOptions{
+		RefreshingConfig:  authCfg,
+		Log:               ios.ErrOut,
+		LogColorize:       ios.ColorEnabled(),
+		AppVersion:        appVersion,
+		InvokingAgent:     invokingAgent,
+		TelemetryDisabler: telemetryDisabler,
+	}
+	client, err := api.NewHTTPClient(opts)
+	if err != nil {
+		return nil, err
+	}
+	client.Transport = api.ExtractHeader("X-GitHub-SSO", &ssoHeader)(client.Transport)
+	return client, nil
 }
 
 // tokenRefresherHttpClientFunc builds the HTTP client used to renew OAuth tokens. It mirrors plainHttpClientFunc but

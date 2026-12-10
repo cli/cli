@@ -124,6 +124,36 @@ func TestTokenStoredInEnv(t *testing.T) {
 	require.Equal(t, "GH_TOKEN", source)
 }
 
+func TestEnvToken(t *testing.T) {
+	t.Run("returns env token only for matching host and rejects empty host", func(t *testing.T) {
+		authCfg := newTestAuthConfig(t)
+		_, err := authCfg.Login("github.com", "alice", "stored-token", "", false)
+		require.NoError(t, err)
+
+		_, ok := authCfg.EnvToken("github.com")
+		require.False(t, ok)
+
+		t.Setenv("GH_TOKEN", "env-gh-token")
+		cred, ok := authCfg.EnvToken("github.com")
+		require.True(t, ok)
+		require.Equal(t, "env-gh-token", cred.Token)
+		require.Equal(t, "GH_TOKEN", cred.Source)
+
+		_, ok = authCfg.EnvToken("enterprise.internal")
+		require.False(t, ok)
+
+		t.Setenv("GH_ENTERPRISE_TOKEN", "env-ghe-token")
+		cred, ok = authCfg.EnvToken("enterprise.internal")
+		require.True(t, ok)
+		require.Equal(t, "env-ghe-token", cred.Token)
+		require.Equal(t, "GH_ENTERPRISE_TOKEN", cred.Source)
+
+		// Empty hostname must never be treated as an enterprise host.
+		_, ok = authCfg.EnvToken("")
+		require.False(t, ok)
+	})
+}
+
 func TestTokenStoredInKeyring(t *testing.T) {
 	// When the user has logged in securely
 	authCfg := newTestAuthConfig(t)

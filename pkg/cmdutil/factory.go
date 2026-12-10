@@ -5,6 +5,7 @@ import (
 
 	"github.com/cli/cli/v2/context"
 	"github.com/cli/cli/v2/git"
+	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/cli/cli/v2/internal/browser"
 	"github.com/cli/cli/v2/internal/gh"
 	"github.com/cli/cli/v2/internal/gh/ghtelemetry"
@@ -19,6 +20,7 @@ type Factory struct {
 	ExecutablePath string
 	InvokingAgent  string
 
+	AccountResolver   *authresolve.Resolver
 	Browser           browser.Browser
 	ExtensionManager  extensions.ExtensionManager
 	GitClient         *git.Client
