@@ -116,8 +116,8 @@ func (c *AuthConfig) appendRefreshLog(entry refreshLogEntry) {
 }
 
 // inspectRefreshLog returns the last event an earlier attempt logged if that attempt never logged its end, along with
-// how long before now it was logged. It must only be called while holding the refresh lock, since otherwise the last
-// event could belong to an attempt still in flight in another process.
+// how long before now it was logged. Without the refresh lock, the last event may instead belong to an attempt still
+// in flight in another process; the lock state logged with each start lets readers tell these cases apart.
 func (c *AuthConfig) inspectRefreshLog(now time.Time) (string, *int64) {
 	path := c.refreshLogFilePath()
 	if path == "" {
@@ -160,7 +160,7 @@ func readFileTail(path string, size int64) ([]byte, error) {
 }
 
 // startRefreshLog logs the start of a refresh attempt for the credential expiring at expiresAt, once the refresh lock
-// was tried. When the lock is held, it also logs the last event of an earlier attempt that was cut short, if any.
+// was tried. It also logs the last event of an earlier attempt that was cut short, if any.
 func (c *AuthConfig) startRefreshLog(expiresAt *time.Time, lockErr error, lockWait time.Duration) {
 	entry := refreshLogEntry{
 		Event:    refreshLogEventStart,
@@ -172,9 +172,7 @@ func (c *AuthConfig) startRefreshLog(expiresAt *time.Time, lockErr error, lockWa
 	if expiresAt != nil {
 		entry.ExpiresIn = refreshLogMillis(time.Until(*expiresAt))
 	}
-	if lockErr == nil {
-		entry.InterruptedEvent, entry.InterruptedAge = c.inspectRefreshLog(time.Now())
-	}
+	entry.InterruptedEvent, entry.InterruptedAge = c.inspectRefreshLog(time.Now())
 	c.appendRefreshLog(entry)
 }
 

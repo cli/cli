@@ -262,9 +262,11 @@ func TestRefreshLogReportsInterruptedAttempt(t *testing.T) {
 			wantEvent: "unknown",
 		},
 		{
-			name:    "without checking when the lock is not held",
-			log:     cutShort,
-			lockErr: flock.ErrTimeout,
+			name:      "when the lock is not held",
+			log:       cutShort,
+			lockErr:   flock.ErrTimeout,
+			wantEvent: "exchange_start",
+			wantAge:   true,
 		},
 	}
 	for _, tt := range tests {
