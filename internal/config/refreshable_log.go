@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -20,9 +21,9 @@ const refreshLogFile = "refresh.log"
 // refresh_log_path configuration.
 const refreshLogPathEnv = "GH_REFRESH_LOG_PATH"
 
-// refreshLogMaxSize is the size above which the refresh log is trimmed to its most recent half, so it cannot grow
-// without bound.
-const refreshLogMaxSize = 256 * 1024
+// refreshLogTailSize is how much of the end of the refresh log is read to find the last event, so a long log is never
+// read whole.
+const refreshLogTailSize = 16 * 1024
 
 // Values of the event field of refresh log entries.
 const (
@@ -94,7 +95,7 @@ func (c *AuthConfig) refreshLogFilePath() string {
 }
 
 // appendRefreshLog appends entry to the refresh log, filling in its time and process ID. Failures are ignored because
-// the log only helps diagnose problems, and a state directory that cannot be written cannot hold it anyway.
+// the log only helps diagnose problems and must never break a refresh.
 func (c *AuthConfig) appendRefreshLog(entry refreshLogEntry) {
 	path := c.refreshLogFilePath()
 	if path == "" {
@@ -114,25 +115,17 @@ func (c *AuthConfig) appendRefreshLog(entry refreshLogEntry) {
 	_, _ = f.Write(append(data, '\n'))
 }
 
-// inspectRefreshLog trims the refresh log when it has grown past refreshLogMaxSize, and returns the last event an
-// earlier attempt logged if that attempt never logged its end, along with how long before now it was logged. It must
-// only be called while holding the refresh lock, since otherwise the last event could belong to an attempt still in
-// flight in another process.
+// inspectRefreshLog returns the last event an earlier attempt logged if that attempt never logged its end, along with
+// how long before now it was logged. It must only be called while holding the refresh lock, since otherwise the last
+// event could belong to an attempt still in flight in another process.
 func (c *AuthConfig) inspectRefreshLog(now time.Time) (string, *int64) {
 	path := c.refreshLogFilePath()
 	if path == "" {
 		return "", nil
 	}
-	data, err := os.ReadFile(path)
+	data, err := readFileTail(path, refreshLogTailSize)
 	if err != nil {
 		return "", nil
-	}
-	if len(data) > refreshLogMaxSize {
-		data = data[len(data)-refreshLogMaxSize/2:]
-		if i := bytes.IndexByte(data, '\n'); i >= 0 {
-			data = data[i+1:]
-		}
-		_ = os.WriteFile(path, data, 0600)
 	}
 	data = bytes.TrimRight(data, "\n")
 	if len(data) == 0 {
@@ -147,6 +140,23 @@ func (c *AuthConfig) inspectRefreshLog(now time.Time) (string, *int64) {
 		return "", nil
 	}
 	return entry.Event, refreshLogMillis(now.Sub(entry.Time))
+}
+
+// readFileTail returns up to the last size bytes of the file at path.
+func readFileTail(path string, size int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := f.Seek(max(0, info.Size()-size), io.SeekStart); err != nil {
+		return nil, err
+	}
+	return io.ReadAll(io.LimitReader(f, size))
 }
 
 // startRefreshLog logs the start of a refresh attempt for the credential expiring at expiresAt, once the refresh lock

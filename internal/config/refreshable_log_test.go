@@ -213,6 +213,8 @@ func TestRefreshLogKeptAfterSuccessfulRefresh(t *testing.T) {
 
 func TestRefreshLogReportsInterruptedAttempt(t *testing.T) {
 	twoHoursAgo := time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339Nano)
+	cutShort := `{"time":"` + twoHoursAgo + `","event":"exchange_start"}` + "\n"
+	ended := `{"event":"end","outcome":"done"}` + "\n"
 
 	tests := []struct {
 		name      string
@@ -223,7 +225,13 @@ func TestRefreshLogReportsInterruptedAttempt(t *testing.T) {
 	}{
 		{
 			name:      "when an earlier attempt was cut short",
-			log:       `{"time":"` + twoHoursAgo + `","event":"exchange_start"}` + "\n",
+			log:       cutShort,
+			wantEvent: "exchange_start",
+			wantAge:   true,
+		},
+		{
+			name:      "at the end of a log longer than the part read",
+			log:       strings.Repeat(ended, 2*refreshLogTailSize/len(ended)) + cutShort,
 			wantEvent: "exchange_start",
 			wantAge:   true,
 		},
@@ -234,7 +242,7 @@ func TestRefreshLogReportsInterruptedAttempt(t *testing.T) {
 		},
 		{
 			name:    "without checking when the lock is not held",
-			log:     `{"time":"` + twoHoursAgo + `","event":"exchange_start"}` + "\n",
+			log:     cutShort,
 			lockErr: flock.ErrTimeout,
 		},
 	}
@@ -266,23 +274,4 @@ func TestRefreshLogReportsInterruptedAttempt(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestRefreshLogTrimmedWhenTooLarge(t *testing.T) {
-	authCfg := newTestAuthConfig(t)
-	loginRefreshableWithExpiry(t, authCfg, "github.com", "test-user", "old-access", "old-refresh", time.Now().Add(-time.Hour), false)
-	logPath := enableRefreshLog(t, authCfg)
-	line := `{"event":"end","outcome":"exchange_failed","error":"` + strings.Repeat("x", 100) + `"}` + "\n"
-	require.NoError(t, os.WriteFile(logPath, []byte(strings.Repeat(line, 2*refreshLogMaxSize/len(line))), 0600))
-	authCfg.SetTokenRefresher(failingRefresher())
-
-	_, _, err := authCfg.ActiveTokenWithRefresh("github.com")
-	require.Error(t, err)
-
-	info, err := os.Stat(logPath)
-	require.NoError(t, err)
-	require.Less(t, info.Size(), int64(refreshLogMaxSize))
-	// Trimming cuts at a line boundary, so every line still parses, and the newest attempt is kept.
-	entries := readRefreshLog(t, logPath)
-	require.Equal(t, []string{"start", "preflight", "exchange_start", "exchange", "end"}, refreshLogEvents(entries)[len(entries)-5:])
 }
