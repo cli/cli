@@ -682,25 +682,45 @@ func (s *Store) UnsetBinding(ctx context.Context, kind ScopeKind, scopePath, hos
 
 // DeleteIdentity removes the named identity, any bindings referencing it,
 // unused per-host credential files, and the global Git include when no bindings
-// remain. Never logs out saved accounts. If unlinking the identity file fails
+// remain, returning the identity and bindings actually deleted under the store
+// lock. Never logs out saved accounts. If unlinking the identity file fails
 // after updating bindings, all updated files (including the global Git config)
 // are rolled back.
-func (s *Store) DeleteIdentity(ctx context.Context, name string) ([]Binding, error) {
+func (s *Store) DeleteIdentity(ctx context.Context, name string) (Identity, []Binding, error) {
+	return s.deleteIdentity(ctx, name, false, Identity{}, nil)
+}
+
+// DeleteIdentityIfUnchanged deletes name only if, under the store lock, the
+// persisted identity (name, host, account) and its current bindings still match
+// expected and expectedBindings. If another process modified or replaced the
+// identity or its bindings in the meantime, it leaves the store unchanged and
+// returns an error wrapping ErrIdentityChanged.
+func (s *Store) DeleteIdentityIfUnchanged(ctx context.Context, name string, expected Identity, expectedBindings []Binding) (Identity, []Binding, error) {
+	return s.deleteIdentity(ctx, name, true, expected, expectedBindings)
+}
+
+func errIdentityChanged(name string, expected, current Identity) error {
+	return fmt.Errorf("%w: identity %q changed from %s (%s) to %s (%s); retry the command",
+		ErrIdentityChanged, name, expected.Host, expected.Account, current.Host, current.Account)
+}
+
+func (s *Store) deleteIdentity(ctx context.Context, name string, checkExpected bool, expected Identity, expectedBindings []Binding) (Identity, []Binding, error) {
 	if err := ValidateName(name); err != nil {
-		return nil, err
+		return Identity{}, nil, err
 	}
 	unlock, err := acquireLock(ctx, s.lockPath())
 	if err != nil {
-		return nil, err
+		return Identity{}, nil, err
 	}
 	defer unlock()
 
-	if _, err := s.GetIdentity(name); err != nil {
-		return nil, err
+	current, err := s.GetIdentity(name)
+	if err != nil {
+		return Identity{}, nil, err
 	}
 	bindings, err := s.ListBindings()
 	if err != nil {
-		return nil, err
+		return Identity{}, nil, err
 	}
 
 	var kept, removed []Binding
@@ -712,6 +732,16 @@ func (s *Store) DeleteIdentity(ctx context.Context, name string) ([]Binding, err
 		kept = append(kept, b)
 	}
 
+	if checkExpected {
+		if current != expected {
+			return Identity{}, nil, errIdentityChanged(name, expected, current)
+		}
+		if !bindingsMatch(removed, expectedBindings) {
+			return Identity{}, nil, fmt.Errorf("%w: bindings for identity %q changed while awaiting confirmation; retry the command",
+				ErrIdentityChanged, name)
+		}
+	}
+
 	idPath := s.IdentityPath(name)
 	var rollbackSnaps []fileSnapshot
 	var restoreGlobal func() error
@@ -719,7 +749,7 @@ func (s *Store) DeleteIdentity(ctx context.Context, name string) ([]Binding, err
 	if len(removed) > 0 {
 		snaps, globalRestore, err := s.commitBindingsWithRollbackLocked(ctx, kept, nil)
 		if err != nil {
-			return nil, err
+			return Identity{}, nil, err
 		}
 		rollbackSnaps = snaps
 		restoreGlobal = globalRestore
@@ -731,9 +761,24 @@ func (s *Store) DeleteIdentity(ctx context.Context, name string) ([]Binding, err
 			rbErr = errors.Join(rbErr, restoreGlobal())
 		}
 		rbErr = errors.Join(rbErr, restoreSnapshots(rollbackSnaps))
-		return nil, errors.Join(fmt.Errorf("removing identity %q: %w", name, err), rbErr)
+		return Identity{}, nil, errors.Join(fmt.Errorf("removing identity %q: %w", name, err), rbErr)
 	}
-	return removed, nil
+	return current, removed, nil
+}
+
+func bindingsMatch(a, b []Binding) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Identity != b[i].Identity ||
+			a[i].Host != b[i].Host ||
+			a[i].Kind != b[i].Kind ||
+			!pathsEqual(isWindowsPlatform, a[i].Path, b[i].Path) {
+			return false
+		}
+	}
+	return true
 }
 
 // commitBindingsLocked writes credentials/<host>.gitconfig and auth.gitconfig,
