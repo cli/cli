@@ -537,6 +537,30 @@ func TestNewGitClient(t *testing.T) {
 			assert.Equal(t, ios.ErrOut, c.Stderr)
 		})
 	}
+
+	t.Run("AuthEnv propagates selected account", func(t *testing.T) {
+		ios, _, _, _ := iostreams.Test()
+		cfgFunc := func() (gh.Config, error) { return config.NewMockConfig(), nil }
+		resolver := authresolve.New(cfgFunc)
+		resolver.SetSelection(authresolve.Selection{Account: "bob", Source: authresolve.SourceFlag})
+		f := &cmdutil.Factory{
+			IOStreams:       ios,
+			Config:          cfgFunc,
+			AccountResolver: resolver,
+			ExecutablePath:  "gh",
+		}
+		c := newGitClient(f)
+		require.NotNil(t, c.AuthEnv)
+
+		auth, err := c.AuthEnv()
+		require.NoError(t, err)
+		assert.Equal(t, git.Authentication{Env: []string{"GH_ACCOUNT=bob"}, Account: "bob"}, auth)
+
+		resolver.SetSelection(authresolve.Selection{})
+		auth, err = c.AuthEnv()
+		require.NoError(t, err)
+		assert.Equal(t, git.Authentication{}, auth)
+	})
 }
 
 func defaultConfig() *ghmock.ConfigMock {

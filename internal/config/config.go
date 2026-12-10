@@ -523,6 +523,38 @@ func (c *AuthConfig) HostForAPIHost(apiHost string) (string, bool) {
 	return "", false
 }
 
+// PersistedHosts returns hostnames persisted directly under hosts: in hosts.yml.
+func (c *AuthConfig) PersistedHosts() []string {
+	hosts, err := c.cfg.Keys([]string{hostsKey})
+	if err != nil {
+		return nil
+	}
+	return hosts
+}
+
+// HasStoredHostConfig reports whether hostname has any persisted configuration
+// or keyring entry directly under hostname.
+func (c *AuthConfig) HasStoredHostConfig(hostname string) bool {
+	if hostname == "" {
+		return false
+	}
+	if len(c.UsersForHost(hostname)) > 0 {
+		return true
+	}
+	if slices.ContainsFunc(c.PersistedHosts(), func(h string) bool {
+		return strings.EqualFold(h, hostname)
+	}) {
+		return true
+	}
+	if activeUser, err := c.ActiveUser(hostname); err == nil && activeUser != "" {
+		return true
+	}
+	if tok, err := c.TokenFromKeyring(hostname); err == nil && tok != "" {
+		return true
+	}
+	return false
+}
+
 // SetHosts will override any hosts resolution and return the given
 // hosts for all calls to Hosts. Use for testing purposes only.
 func (c *AuthConfig) SetHosts(hosts []string) {

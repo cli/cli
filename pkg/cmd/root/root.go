@@ -180,6 +180,17 @@ func NewCmdRoot(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder, ve
 	cmd.AddCommand(cacheCmd.NewCmdCache(&repoResolvingCmdFactory))
 	cmd.AddCommand(apiCmd.NewCmdApi(&repoResolvingCmdFactory, nil))
 
+	// Register --account on built-in commands that support GitHub
+	// authentication, before adding help topics, extensions, aliases, and stubs.
+	// When a parent command has a DisableFlagParsing descendant (for example
+	// `gh extension exec`), attach persistent --account to its non-disabled
+	// subcommands instead so DisableFlagParsing commands never inherit it.
+	for _, child := range cmd.Commands() {
+		if cmdutil.IsAuthCheckEnabled(child) {
+			registerAccountFlag(child)
+		}
+	}
+
 	// Help topics
 	var referenceCmd *cobra.Command
 	for _, ht := range HelpTopics {
@@ -253,6 +264,7 @@ func NewCmdRoot(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder, ve
 
 	cmdutil.DisableAuthCheck(cmd)
 	cmdutil.RecordTelemetryForSubcommands(cmd, telemetry)
+	installAccountSelectionHook(cmd, f)
 
 	// The reference command produces paged output that displays information on every other command.
 	// Therefore, we explicitly set the Long text and HelpFunc here after all other commands are registered.
@@ -262,4 +274,57 @@ func NewCmdRoot(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder, ve
 	referenceCmd.Long = stringifyReference(cmd)
 	referenceCmd.SetHelpFunc(longPager(f.IOStreams))
 	return cmd, nil
+}
+
+// registerAccountFlag attaches the persistent --account flag to built-in
+// auth-enabled commands while keeping DisableFlagParsing descendants out of
+// its inheritance subtree.
+func registerAccountFlag(cmd *cobra.Command) {
+	if cmd.DisableFlagParsing {
+		return
+	}
+	if hasDisableFlagParsingDescendant(cmd) {
+		for _, sub := range cmd.Commands() {
+			registerAccountFlag(sub)
+		}
+		return
+	}
+	cmd.PersistentFlags().String("account", "", "GitHub account login to use for this command")
+}
+
+func hasDisableFlagParsingDescendant(cmd *cobra.Command) bool {
+	for _, sub := range cmd.Commands() {
+		if sub.DisableFlagParsing || hasDisableFlagParsingDescendant(sub) {
+			return true
+		}
+	}
+	return false
+}
+
+// installAccountSelectionHook wraps PersistentPreRunE and PersistentPreRun on
+// cmd and every descendant that defines one so ApplyAccountSelection runs
+// before any auth check or command pre-run hook.
+func installAccountSelectionHook(cmd *cobra.Command, f *cmdutil.Factory) {
+	if cmd.PersistentPreRunE != nil {
+		prev := cmd.PersistentPreRunE
+		cmd.PersistentPreRunE = func(c *cobra.Command, args []string) error {
+			if err := cmdutil.ApplyAccountSelection(c, f); err != nil {
+				return err
+			}
+			return prev(c, args)
+		}
+	} else if cmd.PersistentPreRun != nil {
+		prev := cmd.PersistentPreRun
+		cmd.PersistentPreRun = nil
+		cmd.PersistentPreRunE = func(c *cobra.Command, args []string) error {
+			if err := cmdutil.ApplyAccountSelection(c, f); err != nil {
+				return err
+			}
+			prev(c, args)
+			return nil
+		}
+	}
+	for _, child := range cmd.Commands() {
+		installAccountSelectionHook(child, f)
+	}
 }
