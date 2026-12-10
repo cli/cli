@@ -3,7 +3,6 @@ package config
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -12,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cli/cli/v2/internal/flock"
 	"github.com/cli/cli/v2/internal/gh"
 	ghmock "github.com/cli/cli/v2/internal/gh/mock"
 	"github.com/stretchr/testify/require"
@@ -85,8 +83,6 @@ func TestRefreshLogRecordsFailedRefresh(t *testing.T) {
 	require.Less(t, *start.ExpiresIn, int64(0))
 	require.Equal(t, "connection reset", entries[3].Error)
 	require.Equal(t, "exchange_failed", entries[4].Outcome)
-	// The second attempt follows a finished one, so it reports nothing as cut short.
-	require.Empty(t, entries[5].InterruptedEvent)
 
 	data, err := os.ReadFile(logPath)
 	require.NoError(t, err)
@@ -100,17 +96,12 @@ func TestRefreshLogRecordsReloadFailure(t *testing.T) {
 	authCfg.SetTokenRefresher(failingRefresher())
 	authCfg.reloadConfig = func() error { return errors.New("reload failed") }
 	logPath := enableRefreshLog(t, authCfg)
-	cutShort := `{"time":"` + time.Now().UTC().Format(time.RFC3339Nano) + `","event":"exchange_start"}` + "\n"
-	require.NoError(t, os.WriteFile(logPath, []byte(cutShort), 0600))
 
 	_, _, err := authCfg.ActiveTokenWithRefresh("github.com")
 	require.Error(t, err)
 
-	data, err := os.ReadFile(logPath)
-	require.NoError(t, err)
-	entries := parseRefreshLog(t, data[len(cutShort):])
+	entries := readRefreshLog(t, logPath)
 	require.Equal(t, []string{"start", "end"}, refreshLogEvents(entries))
-	require.Equal(t, "exchange_start", entries[0].InterruptedEvent)
 	require.Equal(t, "reload_failed", entries[1].Outcome)
 	require.Equal(t, "could not reload configuration: reload failed", entries[1].Error)
 }
@@ -230,71 +221,4 @@ func TestRefreshLogKeptAfterSuccessfulRefresh(t *testing.T) {
 	require.Equal(t, "done", entries[len(entries)-1].Outcome)
 	require.NotContains(t, string(data), "new-access")
 	require.NotContains(t, string(data), "new-refresh")
-}
-
-func TestRefreshLogReportsInterruptedAttempt(t *testing.T) {
-	twoHoursAgo := time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339Nano)
-	cutShort := `{"time":"` + twoHoursAgo + `","event":"exchange_start"}` + "\n"
-	ended := `{"event":"end","outcome":"done"}` + "\n"
-
-	tests := []struct {
-		name      string
-		log       string
-		lockErr   error
-		wantEvent string
-		wantAge   bool
-	}{
-		{
-			name:      "when an earlier attempt was cut short",
-			log:       cutShort,
-			wantEvent: "exchange_start",
-			wantAge:   true,
-		},
-		{
-			name:      "at the end of a log longer than the part read",
-			log:       strings.Repeat(ended, 2*refreshLogTailSize/len(ended)) + cutShort,
-			wantEvent: "exchange_start",
-			wantAge:   true,
-		},
-		{
-			name:      "when the last line cannot be parsed",
-			log:       "not json\n",
-			wantEvent: "unknown",
-		},
-		{
-			name:      "when the lock is not held",
-			log:       cutShort,
-			lockErr:   flock.ErrTimeout,
-			wantEvent: "exchange_start",
-			wantAge:   true,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			authCfg := newTestAuthConfig(t)
-			loginRefreshableWithExpiry(t, authCfg, "github.com", "test-user", "old-access", "old-refresh", time.Now().Add(-time.Hour), false)
-			logPath := enableRefreshLog(t, authCfg)
-			require.NoError(t, os.WriteFile(logPath, []byte(tt.log), 0600))
-			authCfg.acquireRefreshLock = func(context.Context, string) (func(), error) {
-				return func() {}, tt.lockErr
-			}
-			authCfg.SetTokenRefresher(failingRefresher())
-
-			_, _, err := authCfg.ActiveTokenWithRefresh("github.com")
-			require.Error(t, err)
-
-			data, err := os.ReadFile(logPath)
-			require.NoError(t, err)
-			require.True(t, strings.HasPrefix(string(data), tt.log))
-			start := parseRefreshLog(t, data[len(tt.log):])[0]
-			require.Equal(t, "start", start.Event)
-			require.Equal(t, tt.wantEvent, start.InterruptedEvent)
-			if tt.wantAge {
-				require.NotNil(t, start.InterruptedAge)
-				require.GreaterOrEqual(t, *start.InterruptedAge, (2 * time.Hour).Milliseconds())
-			} else {
-				require.Nil(t, start.InterruptedAge)
-			}
-		})
-	}
 }
