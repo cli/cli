@@ -39,14 +39,16 @@ func TestNewCmdUse(t *testing.T) {
 		wantUnset      bool
 		wantView       bool
 		wantList       bool
+		wantExplain    bool
 		wantOverride   bool
 		wantJSONFields []string
 		wantErrMsg     string
+		wantNotErrMsg  []string
 	}{
 		{
 			name:       "no args and no mode flag fails",
 			input:      "",
-			wantErrMsg: "specify an identity or account name, or one of `--unset`, `--view`, or `--list`",
+			wantErrMsg: "specify an identity or account name, or one of `--unset`, `--view`, `--list`, or `--explain`",
 		},
 		{
 			name:       "too many positional args fails",
@@ -64,6 +66,16 @@ func TestNewCmdUse(t *testing.T) {
 			wantErrMsg: "`--hostname` cannot be empty",
 		},
 		{
+			name:       "explain with explicit empty hostname fails",
+			input:      `--explain --hostname=""`,
+			wantErrMsg: "`--hostname` cannot be empty",
+		},
+		{
+			name:       "explain with whitespace hostname fails",
+			input:      `--explain --hostname "   "`,
+			wantErrMsg: "`--hostname` cannot be empty",
+		},
+		{
 			name:       "explicit empty directory fails",
 			input:      "work --directory=",
 			wantErrMsg: "`--directory` cannot be empty",
@@ -76,47 +88,97 @@ func TestNewCmdUse(t *testing.T) {
 		{
 			name:       "target with --unset fails",
 			input:      "work --unset",
-			wantErrMsg: "specify only one of `<identity-or-account>`, `--unset`, `--view`, or `--list`",
+			wantErrMsg: "specify only one of `<identity-or-account>`, `--unset`, `--view`, `--list`, or `--explain`",
 		},
 		{
 			name:       "target with --view fails",
 			input:      "work --view",
-			wantErrMsg: "specify only one of `<identity-or-account>`, `--unset`, `--view`, or `--list`",
+			wantErrMsg: "specify only one of `<identity-or-account>`, `--unset`, `--view`, `--list`, or `--explain`",
+		},
+		{
+			name:       "target with --explain fails",
+			input:      "work --explain",
+			wantErrMsg: "specify only one of `<identity-or-account>`, `--unset`, `--view`, `--list`, or `--explain`",
 		},
 		{
 			name:       "--view with --list fails",
 			input:      "--view --list",
-			wantErrMsg: "specify only one of `<identity-or-account>`, `--unset`, `--view`, or `--list`",
+			wantErrMsg: "specify only one of `<identity-or-account>`, `--unset`, `--view`, `--list`, or `--explain`",
+		},
+		{
+			name:       "--explain with --unset fails",
+			input:      "--explain --unset",
+			wantErrMsg: "specify only one of `<identity-or-account>`, `--unset`, `--view`, `--list`, or `--explain`",
+		},
+		{
+			name:       "--explain with --view fails",
+			input:      "--explain --view",
+			wantErrMsg: "specify only one of `<identity-or-account>`, `--unset`, `--view`, `--list`, or `--explain`",
+		},
+		{
+			name:       "--explain with --list fails",
+			input:      "--explain --list",
+			wantErrMsg: "specify only one of `<identity-or-account>`, `--unset`, `--view`, `--list`, or `--explain`",
 		},
 		{
 			name:       "--override-git-credential-helper with --unset fails",
 			input:      "--unset --override-git-credential-helper",
-			wantErrMsg: "`--override-git-credential-helper` cannot be used with `--unset`, `--view`, or `--list`",
+			wantErrMsg: "`--override-git-credential-helper` cannot be used with `--unset`, `--view`, `--list`, or `--explain`",
 		},
 		{
 			name:       "--override-git-credential-helper with --view fails",
 			input:      "--view --override-git-credential-helper",
-			wantErrMsg: "`--override-git-credential-helper` cannot be used with `--unset`, `--view`, or `--list`",
+			wantErrMsg: "`--override-git-credential-helper` cannot be used with `--unset`, `--view`, `--list`, or `--explain`",
+		},
+		{
+			name:       "--override-git-credential-helper with --explain fails",
+			input:      "--explain --override-git-credential-helper",
+			wantErrMsg: "`--override-git-credential-helper` cannot be used with `--unset`, `--view`, `--list`, or `--explain`",
 		},
 		{
 			name:       "--directory with --view fails",
 			input:      "--view --directory /tmp/work",
-			wantErrMsg: "`--directory` cannot be used with `--view` or `--list`",
+			wantErrMsg: "`--directory` cannot be used with `--view`, `--list`, or `--explain`",
 		},
 		{
 			name:       "--directory with --list fails",
 			input:      "--list --directory /tmp/work",
-			wantErrMsg: "`--directory` cannot be used with `--view` or `--list`",
+			wantErrMsg: "`--directory` cannot be used with `--view`, `--list`, or `--explain`",
+		},
+		{
+			name:       "--directory with --explain fails",
+			input:      "--explain --directory /tmp/work",
+			wantErrMsg: "`--directory` cannot be used with `--view`, `--list`, or `--explain`",
 		},
 		{
 			name:       "--json with bind target fails",
 			input:      "work --json identity",
-			wantErrMsg: "`--json` can only be used with `--view` or `--list`",
+			wantErrMsg: "`--json` can only be used with `--view`, `--list`, or `--explain`",
+		},
+		{
+			name:       "--json with missing argument and bind target fails with mode error",
+			input:      "work --json",
+			wantErrMsg: "`--json` can only be used with `--view`, `--list`, or `--explain`",
+		},
+		{
+			name:       "--json with bogus field and bind target fails with mode error",
+			input:      "work --json bogus",
+			wantErrMsg: "`--json` can only be used with `--view`, `--list`, or `--explain`",
 		},
 		{
 			name:       "--json with --unset fails",
 			input:      "--unset --json identity",
-			wantErrMsg: "`--json` can only be used with `--view` or `--list`",
+			wantErrMsg: "`--json` can only be used with `--view`, `--list`, or `--explain`",
+		},
+		{
+			name:       "--json with missing argument and --unset fails with mode error",
+			input:      "--unset --json",
+			wantErrMsg: "`--json` can only be used with `--view`, `--list`, or `--explain`",
+		},
+		{
+			name:       "--json with bogus field and --unset fails with mode error",
+			input:      "--unset --json bogus",
+			wantErrMsg: "`--json` can only be used with `--view`, `--list`, or `--explain`",
 		},
 		{
 			name:       "--jq without --json fails",
@@ -124,9 +186,34 @@ func TestNewCmdUse(t *testing.T) {
 			wantErrMsg: "cannot use `--jq` without specifying `--json`",
 		},
 		{
-			name:       "unknown --json field fails",
-			input:      "--list --json bogus",
-			wantErrMsg: `Unknown JSON field: "bogus"`,
+			name:          "unknown --json field with --list lists only binding fields",
+			input:         "--list --json bogus",
+			wantErrMsg:    `Unknown JSON field: "bogus"`,
+			wantNotErrMsg: []string{"precedence", "effective", "warnings"},
+		},
+		{
+			name:          "unknown --json field with --explain lists only explain fields",
+			input:         "--explain --json bogus",
+			wantErrMsg:    `Unknown JSON field: "bogus"`,
+			wantNotErrMsg: []string{"loggedIn", "identity", "account"},
+		},
+		{
+			name:          "binding-only --json field rejected with --explain",
+			input:         "--explain --json loggedIn",
+			wantErrMsg:    `Unknown JSON field: "loggedIn"`,
+			wantNotErrMsg: []string{"account", "identity", "kind"},
+		},
+		{
+			name:          "explain-only --json field rejected with --view",
+			input:         "--view --json precedence",
+			wantErrMsg:    `Unknown JSON field: "precedence"`,
+			wantNotErrMsg: []string{"effective", "git", "warnings"},
+		},
+		{
+			name:          "explain-only --json field rejected with --list",
+			input:         "--list --json effective",
+			wantErrMsg:    `Unknown JSON field: "effective"`,
+			wantNotErrMsg: []string{"precedence", "git", "warnings"},
 		},
 		{
 			name:         "bind repo with target, hostname, and override flag",
@@ -161,6 +248,13 @@ func TestNewCmdUse(t *testing.T) {
 			wantList:       true,
 			wantJSONFields: []string{"identity", "account"},
 		},
+		{
+			name:           "explain with hostname and json fields",
+			input:          "--explain --hostname enterprise.internal --json host,cwd,scope,effective,precedence,git,warnings",
+			wantHost:       "enterprise.internal",
+			wantExplain:    true,
+			wantJSONFields: []string{"host", "cwd", "scope", "effective", "precedence", "git", "warnings"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -183,6 +277,9 @@ func TestNewCmdUse(t *testing.T) {
 			_, err = cmd.ExecuteC()
 			if tt.wantErrMsg != "" {
 				require.ErrorContains(t, err, tt.wantErrMsg)
+				for _, unwanted := range tt.wantNotErrMsg {
+					assert.NotContains(t, err.Error(), unwanted)
+				}
 				return
 			}
 			require.NoError(t, err)
@@ -193,6 +290,7 @@ func TestNewCmdUse(t *testing.T) {
 			assert.Equal(t, tt.wantUnset, gotOpts.Unset)
 			assert.Equal(t, tt.wantView, gotOpts.View)
 			assert.Equal(t, tt.wantList, gotOpts.List)
+			assert.Equal(t, tt.wantExplain, gotOpts.Explain)
 			assert.Equal(t, tt.wantOverride, gotOpts.OverrideGitCredentialHelper)
 			if len(tt.wantJSONFields) > 0 {
 				require.NotNil(t, gotOpts.Exporter)
@@ -214,6 +312,46 @@ func TestNewCmdUse(t *testing.T) {
 			assert.Empty(t, name, "boolean flag --%s usage must not contain backticked placeholder", f.Name)
 		})
 	})
+
+	t.Run("shell completion for --json returns only active mode fields", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			args    []string
+			want    []string
+			notWant []string
+		}{
+			{
+				name:    "explain mode",
+				args:    []string{"__complete", "--explain", "--json", ""},
+				want:    []string{"cwd", "effective", "git", "host", "precedence", "scope", "warnings"},
+				notWant: []string{"loggedIn", "identity", "account", "kind", "path"},
+			},
+			{
+				name:    "view mode",
+				args:    []string{"__complete", "--view", "--json", ""},
+				want:    []string{"account", "host", "identity", "kind", "loggedIn", "path"},
+				notWant: []string{"precedence", "effective", "warnings", "cwd", "git", "scope"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ios, _, _, _ := iostreams.Test()
+				cmd := NewCmdUse(&cmdutil.Factory{IOStreams: ios}, nil)
+				cmd.Flags().BoolP("help", "x", false, "")
+				var out bytes.Buffer
+				cmd.SetOut(&out)
+				cmd.SetErr(&bytes.Buffer{})
+				cmd.SetArgs(tc.args)
+				require.NoError(t, cmd.Execute())
+				got := out.String()
+				for _, w := range tc.want {
+					assert.Contains(t, got, w+"\n")
+				}
+				for _, nw := range tc.notWant {
+					assert.NotContains(t, got, nw+"\n")
+				}
+			})
+		}
+	})
 }
 
 type useTestEnv struct {
@@ -228,6 +366,9 @@ type useTestEnv struct {
 func newUseTestEnv(t *testing.T, globalConfigContent string) *useTestEnv {
 	t.Helper()
 	git.IsolateConfig(t)
+	for _, k := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_ACCOUNT"} {
+		t.Setenv(k, "")
+	}
 	tmp := t.TempDir()
 	cfgDir := filepath.Join(tmp, "gh-config")
 	globalGitCfg := filepath.Join(tmp, "global.gitconfig")
@@ -1113,6 +1254,172 @@ func TestUseRun(t *testing.T) {
 				return []string{"--list", "--json", "identity,loggedIn", "--jq", ".[] | select(.loggedIn) | .identity"}, env.repoDir
 			},
 			wantStdout: "work\n",
+		},
+		{
+			name: "explain shows repository binding precedence and live git provenance",
+			accounts: []testAcct{
+				{host: "github.com", user: "alice", active: true},
+				{host: "github.com", user: "bob"},
+			},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				runGitCmd(t, env.gitPath, env.repoDir, "remote", "add", "origin", "https://github.com/octo/app.git")
+				_, err := env.store.CreateIdentity(t.Context(), idstore.Identity{Name: "work", Host: "github.com", Account: "bob"})
+				require.NoError(t, err)
+				repoScope, err := idstore.ResolveRepoScope(t.Context(), env.gc, env.repoDir)
+				require.NoError(t, err)
+				require.NoError(t, env.store.SetBinding(t.Context(), idstore.Binding{
+					Identity: "work",
+					Host:     "github.com",
+					Kind:     idstore.ScopeRepository,
+					Path:     repoScope.CommonDir,
+				}))
+				return []string{"--explain"}, env.repoDir
+			},
+			assertAfter: func(t *testing.T, _ *useTestEnv, stdout, _ string) {
+				assert.Contains(t, stdout, "Host:      github.com")
+				assert.Contains(t, stdout, "Source:   repository binding")
+				assert.Contains(t, stdout, "Identity: work")
+				assert.Contains(t, stdout, "Account:  bob (logged in)")
+				assert.Contains(t, stdout, "* 3. Repository binding:")
+				assert.Contains(t, stdout, "Include:   included")
+				assert.Contains(t, stdout, "Username:  bob")
+				assert.Contains(t, stdout, "gh auth git-credential")
+				assert.Contains(t, stdout, "Conflicts: none")
+				assert.Contains(t, stdout, "SSH:       none")
+			},
+		},
+		{
+			name: "explain shows GH_ACCOUNT overriding repository binding",
+			accounts: []testAcct{
+				{host: "github.com", user: "alice", active: true},
+				{host: "github.com", user: "bob"},
+			},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				t.Setenv("GH_ACCOUNT", "alice")
+				runGitCmd(t, env.gitPath, env.repoDir, "remote", "add", "origin", "https://github.com/octo/app.git")
+				_, err := env.store.CreateIdentity(t.Context(), idstore.Identity{Name: "work", Host: "github.com", Account: "bob"})
+				require.NoError(t, err)
+				repoScope, err := idstore.ResolveRepoScope(t.Context(), env.gc, env.repoDir)
+				require.NoError(t, err)
+				require.NoError(t, env.store.SetBinding(t.Context(), idstore.Binding{
+					Identity: "work",
+					Host:     "github.com",
+					Kind:     idstore.ScopeRepository,
+					Path:     repoScope.CommonDir,
+				}))
+				return []string{"--explain"}, env.repoDir
+			},
+			assertAfter: func(t *testing.T, _ *useTestEnv, stdout, _ string) {
+				assert.Contains(t, stdout, "Source:   invocation override")
+				assert.Contains(t, stdout, "Variable: GH_ACCOUNT")
+				assert.Contains(t, stdout, "Account:  alice (logged in)")
+				assert.Contains(t, stdout, "* 2. Invocation override:")
+				assert.Contains(t, stdout, `GH_ACCOUNT "alice" overrides repository binding`)
+			},
+		},
+		{
+			name: "explain shows GH_TOKEN overriding GH_ACCOUNT and binding without printing token value",
+			accounts: []testAcct{
+				{host: "github.com", user: "alice", active: true},
+				{host: "github.com", user: "bob"},
+			},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				t.Setenv("GH_TOKEN", "ghp_NEVER_PRINT_THIS_SECRET")
+				t.Setenv("GH_ACCOUNT", "alice")
+				runGitCmd(t, env.gitPath, env.repoDir, "remote", "add", "origin", "https://github.com/octo/app.git")
+				_, err := env.store.CreateIdentity(t.Context(), idstore.Identity{Name: "work", Host: "github.com", Account: "bob"})
+				require.NoError(t, err)
+				repoScope, err := idstore.ResolveRepoScope(t.Context(), env.gc, env.repoDir)
+				require.NoError(t, err)
+				require.NoError(t, env.store.SetBinding(t.Context(), idstore.Binding{
+					Identity: "work",
+					Host:     "github.com",
+					Kind:     idstore.ScopeRepository,
+					Path:     repoScope.CommonDir,
+				}))
+				return []string{"--explain"}, env.repoDir
+			},
+			assertAfter: func(t *testing.T, _ *useTestEnv, stdout, stderr string) {
+				assert.Contains(t, stdout, "Source:   environment token")
+				assert.Contains(t, stdout, "Variable: GH_TOKEN")
+				assert.Contains(t, stdout, "* 1. Environment token:")
+				assert.NotContains(t, stdout, "ghp_NEVER_PRINT_THIS_SECRET")
+				assert.NotContains(t, stderr, "ghp_NEVER_PRINT_THIS_SECRET")
+			},
+		},
+		{
+			name: "explain flags local git conflict and SSH remote while redacting secrets",
+			accounts: []testAcct{
+				{host: "github.com", user: "bob", active: true},
+			},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				runGitCmd(t, env.gitPath, env.repoDir, "remote", "add", "origin", "https://github.com/octo/app.git")
+				_, err := env.store.CreateIdentity(t.Context(), idstore.Identity{Name: "work", Host: "github.com", Account: "bob"})
+				require.NoError(t, err)
+				repoScope, err := idstore.ResolveRepoScope(t.Context(), env.gc, env.repoDir)
+				require.NoError(t, err)
+				require.NoError(t, env.store.SetBinding(t.Context(), idstore.Binding{
+					Identity: "work",
+					Host:     "github.com",
+					Kind:     idstore.ScopeRepository,
+					Path:     repoScope.CommonDir,
+				}))
+				runGitCmd(t, env.gitPath, env.repoDir, "remote", "add", "ssh-mirror", "ssh://user:SSH_PASS_SECRET@github.com/octo/app.git")
+				runGitCmd(t, env.gitPath, env.repoDir, "config", "--local", "credential.https://github.com.username", "other-user")
+				runGitCmd(t, env.gitPath, env.repoDir, "config", "--local", "credential.https://user:KEY_PASS@github.com.helper", "!echo SECRET_HELPER_BODY")
+				return []string{"--explain"}, env.repoDir
+			},
+			assertAfter: func(t *testing.T, _ *useTestEnv, stdout, stderr string) {
+				assert.Contains(t, stdout, "Conflicts:")
+				assert.Contains(t, stdout, "other-user")
+				assert.Contains(t, stdout, "custom shell helper")
+				assert.Contains(t, stdout, "SSH:")
+				assert.Contains(t, stdout, "ssh-mirror (ssh://github.com/octo/app.git)")
+				assert.NotContains(t, stdout, "SSH_PASS_SECRET")
+				assert.NotContains(t, stdout, "KEY_PASS")
+				assert.NotContains(t, stdout, "SECRET_HELPER_BODY")
+				assert.NotContains(t, stderr, "SSH_PASS_SECRET")
+			},
+		},
+		{
+			name: "explain with --json emits structured JSON object",
+			accounts: []testAcct{
+				{host: "github.com", user: "alice", active: true},
+				{host: "github.com", user: "bob"},
+			},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				runGitCmd(t, env.gitPath, env.repoDir, "remote", "add", "origin", "https://github.com/octo/app.git")
+				_, err := env.store.CreateIdentity(t.Context(), idstore.Identity{Name: "work", Host: "github.com", Account: "bob"})
+				require.NoError(t, err)
+				repoScope, err := idstore.ResolveRepoScope(t.Context(), env.gc, env.repoDir)
+				require.NoError(t, err)
+				require.NoError(t, env.store.SetBinding(t.Context(), idstore.Binding{
+					Identity: "work",
+					Host:     "github.com",
+					Kind:     idstore.ScopeRepository,
+					Path:     repoScope.CommonDir,
+				}))
+				return []string{"--explain", "--json", "host,effective,precedence,git,warnings"}, env.repoDir
+			},
+			assertAfter: func(t *testing.T, _ *useTestEnv, stdout, _ string) {
+				var got struct {
+					Host       string                           `json:"host"`
+					Effective  idstore.ExplainEffective         `json:"effective"`
+					Precedence []idstore.ExplainPrecedenceLevel `json:"precedence"`
+					Git        idstore.ExplainGitProvenance     `json:"git"`
+					Warnings   []string                         `json:"warnings"`
+				}
+				require.NoError(t, json.Unmarshal([]byte(stdout), &got))
+				assert.Equal(t, "github.com", got.Host)
+				assert.Equal(t, idstore.ExplainLevelRepositoryBinding, got.Effective.Source)
+				assert.Equal(t, "bob", got.Effective.Account)
+				assert.Equal(t, "work", got.Effective.Identity)
+				assert.Len(t, got.Precedence, 5)
+				assert.True(t, got.Git.Available)
+				assert.True(t, got.Git.AuthConfigIncluded)
+				assert.NotNil(t, got.Warnings)
+				assert.Empty(t, got.Warnings)
+			},
 		},
 	}
 
