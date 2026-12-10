@@ -59,6 +59,9 @@ func NewMockConfigFromString(cfgString string) *ghmock.ConfigMock {
 			reloadConfig: func() error {
 				return nil
 			},
+			getenv: func(string) string {
+				return ""
+			},
 			defaultHostOverride: func() (string, string) {
 				return "github.com", "default"
 			},
@@ -168,6 +171,9 @@ func NewIsolatedTestConfig(t *testing.T, cfgString string) (*cfg, func(io.Writer
 		// replace c's contents and discard the config the test set up. A no-op keeps the in-memory config authoritative.
 		reloadConfig: func() error {
 			return nil
+		},
+		getenv: func(string) string {
+			return ""
 		},
 	}
 

@@ -38,6 +38,18 @@ var timeNow = time.Now
 // mock cannot express.
 var keyringDelete = keyring.Delete
 
+// keyringSet stores a refreshable credential, or the probe of checkCredentialStorageWritable, in the keyring. It is a
+// package-level indirection so tests can simulate a keyring that can be read but not written, which the keyring mock
+// cannot express.
+var keyringSet = keyring.Set
+
+// writeCheckKeyringService and writeCheckKeyringUser name the keyring entry checkCredentialStorageWritable writes.
+// The service is not of the "gh:<hostname>" form, so it cannot collide with a stored credential.
+const (
+	writeCheckKeyringService = "gh:_write_check"
+	writeCheckKeyringUser    = "gh"
+)
+
 // refreshLockFile names the cross-process lock, in the state directory, that serializes credential-store
 // read-modify-writes so they cannot race a token refresh. The name is refresh-centric because protecting the
 // single-use rotating refresh token from concurrent spending is why the lock exists, but any credential mutation that
@@ -95,6 +107,17 @@ func isRefreshLockInaccessible(err error) bool {
 // The reload refreshes the shared configuration in place, so any config changes not yet written to disk are discarded.
 // That is acceptable on the refresh path because mutations are persisted as they happen.
 func (c *AuthConfig) withFreshConfigForRefresh(fn func(lockErr error) error) error {
+	return c.withRefreshLock(func(lockErr error) error {
+		if err := c.reload(); err != nil {
+			return fmt.Errorf("could not reload configuration: %w", err)
+		}
+		return fn(lockErr)
+	})
+}
+
+// withRefreshLock runs fn while holding the locks described in withFreshConfigForRefresh, without reloading the
+// configuration. refreshCredentialForUser uses it so it can log the start of an attempt before reloading.
+func (c *AuthConfig) withRefreshLock(fn func(lockErr error) error) error {
 	c.refreshMu.Lock()
 	defer c.refreshMu.Unlock()
 
@@ -120,10 +143,6 @@ func (c *AuthConfig) withFreshConfigForRefresh(fn func(lockErr error) error) err
 		unlock = u
 	}
 	defer unlock()
-
-	if err := c.reload(); err != nil {
-		return fmt.Errorf("could not reload configuration: %w", err)
-	}
 
 	return fn(lockErr)
 }
@@ -336,7 +355,7 @@ func (c *AuthConfig) setRefreshableInKeyring(hostname, username string, credenti
 	if err != nil {
 		return errors.New("could not encode refreshable credentials")
 	}
-	return keyring.Set(refreshableServiceName(hostname), username, string(data))
+	return keyringSet(refreshableServiceName(hostname), username, string(data))
 }
 
 func (c *AuthConfig) setRefreshableInConfig(hostname, username string, credential gh.Credential) {
@@ -412,9 +431,9 @@ func credentialFromRefreshable(renewed gh.RefreshableCredential, source string) 
 // configured, RefreshStatusExpired when the server rejected the refresh token and no replacement was stored (in which
 // case the user's stored credential is removed so re-authentication is required), RefreshStatusFailed
 // when the exchange or persistence fails for a transient reason, RefreshStatusSkipped when the refresh lock file is
-// inaccessible (see isRefreshLockInaccessible), and RefreshStatusDone when a renewed credential was stored. The
-// re-read, token exchange, and write run as one unit under the cross-process refresh lock so concurrent gh processes
-// cannot each spend the rotating refresh token.
+// inaccessible (see isRefreshLockInaccessible) or the credential cannot be stored, and RefreshStatusDone when a renewed
+// credential was stored. The re-read, token exchange, and write run as one unit under the cross-process refresh lock so
+// concurrent gh processes cannot each spend the rotating refresh token.
 func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credential gh.Credential) (gh.Credential, gh.RefreshStatus, error) {
 	if !accessTokenNeedsRefresh(credential, timeNow()) {
 		return credential, gh.RefreshStatusUnnecessary, nil
@@ -435,10 +454,19 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 	defer func() { c.recordRefreshAttempt(hostname, attempt) }()
 	started := time.Now()
 
-	err := c.withFreshConfigForRefresh(func(lockErr error) error {
+	err := c.withRefreshLock(func(lockErr error) (err error) {
 		attempt.lockWait = time.Since(started)
 		attempt.lock = refreshLockState(lockErr)
 		lockHeld := lockErr == nil
+		c.startRefreshLog(credential.ExpiresAt, lockErr, attempt.lockWait)
+		defer func() { c.endRefreshLog(attempt, err) }()
+		// Reload only after logging the start, so a failed reload still leaves a complete attempt in the log.
+		if err = c.reload(); err != nil {
+			attempt.outcome = refreshOutcomeReloadFailed
+			err = fmt.Errorf("could not reload configuration: %w", err)
+			c.warnRefreshFailed(hostname, username, err)
+			return err
+		}
 		// Re-read under the lock: another gh process may have refreshed the credential while we waited for it.
 		current, secure, err := c.refreshableForUser(hostname, username)
 		if err != nil {
@@ -491,9 +519,46 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 			}
 			return gh.ErrRefreshTokenInvalid
 		}
+		// Check that a credential can be stored before spending the refresh token. The server rotates the refresh token
+		// on exchange, so a renewed credential that cannot be stored leaves the stored one unusable. Storage that refuses
+		// a write, such as a keyring a sandbox denies access to, would most likely refuse the renewed credential too, so
+		// keep presenting the current access token instead, for the same reasons as the inaccessible lock above.
+		preflightStarted := time.Now()
+		err = checkCredentialStorageWritable(secure)
+		attempt.preflight = time.Since(preflightStarted)
+		c.appendRefreshLog(refreshLogEntry{
+			Event:    refreshLogEventPreflight,
+			Duration: refreshLogMillis(attempt.preflight),
+			Error:    refreshLogError(err),
+		})
+		if err != nil {
+			attempt.outcome = refreshOutcomeStorageUnwritable
+			attempt.storageError = refreshStorageErrorKind(err)
+			result = current
+			status = gh.RefreshStatusSkipped
+			storageKind := "plaintext"
+			if secure {
+				storageKind = "keyring"
+			}
+			c.addWarning(fmt.Sprintf(
+				"Skipped refreshing the token of account %s on %s because gh could not store credentials (%s): %v. "+
+					"The token has expired or is about to expire. If gh is running in a sandbox, it may not be allowed "+
+					"to write to the system keyring or gh's configuration directory; run the command outside of it.",
+				username, hostname, storageKind, err))
+			return fmt.Errorf("skipped token refresh because the credential could not be stored: %w", err)
+		}
+		c.appendRefreshLog(refreshLogEntry{Event: refreshLogEventExchangeStart})
 		exchangeStarted := time.Now()
 		renewed, err := c.refresher.Refresh(current.RefreshToken, hostname)
 		attempt.exchange = time.Since(exchangeStarted)
+		// Round(0) strips the monotonic reading, so this difference follows the wall clock.
+		attempt.exchangeWall = time.Now().Round(0).Sub(exchangeStarted.Round(0))
+		c.appendRefreshLog(refreshLogEntry{
+			Event:        refreshLogEventExchange,
+			Duration:     refreshLogMillis(attempt.exchange),
+			WallDuration: refreshLogMillis(attempt.exchangeWall),
+			Error:        refreshLogError(err),
+		})
 		if err != nil {
 			result = current
 			// A refresh token the server rejects can never succeed on retry, so classify it distinctly from a
@@ -561,7 +626,16 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 			c.warnRefreshFailed(hostname, username, err)
 			return err
 		}
-		if err := c.persistRefreshedCredential(hostname, username, newCredential, secure); err != nil {
+		c.appendRefreshLog(refreshLogEntry{Event: refreshLogEventPersistStart})
+		persistStarted := time.Now()
+		err = c.persistRefreshedCredential(hostname, username, newCredential, secure)
+		attempt.persist = time.Since(persistStarted)
+		c.appendRefreshLog(refreshLogEntry{
+			Event:    refreshLogEventPersist,
+			Duration: refreshLogMillis(attempt.persist),
+			Error:    refreshLogError(err),
+		})
+		if err != nil {
 			attempt.outcome = refreshOutcomePersistFailed
 			attempt.storageError = refreshStorageErrorKind(err)
 			// This is a dead-end because the old credential is no longer usable (due to refresh) and the new one is
@@ -585,11 +659,6 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 		status = gh.RefreshStatusDone
 		return nil
 	})
-	if err != nil && attempt.outcome == refreshOutcomeIncomplete {
-		// withFreshConfigForRefresh only fails without running the callback when reloading the configuration fails.
-		attempt.outcome = refreshOutcomeReloadFailed
-		c.warnRefreshFailed(hostname, username, err)
-	}
 	return result, status, err
 }
 
@@ -706,6 +775,31 @@ func (c *AuthConfig) removeCredentialForUser(hostname, username string, secure b
 		return nil
 	}
 	return fmt.Errorf("could not confirm the credential was removed from the keyring: %w", err)
+}
+
+// checkCredentialStorageWritable reports whether gh can write to the storage that holds the user's credential, so a
+// renewed credential could be stored. It never writes the credential itself, so it can neither alter the stored
+// credential nor race another process storing one. secure tells whether the credential lives in the keyring;
+// otherwise it lives in hosts.yml. The check is best effort: it catches storage that refuses writes outright, such as
+// a read-only file system or a keyring a sandbox denies access to, but a passing check does not guarantee the renewed
+// credential can be stored.
+func checkCredentialStorageWritable(secure bool) error {
+	if secure {
+		// A single entry, shared by all hosts and accounts, is overwritten on every check and deliberately left in
+		// place. Its value is a timestamp so every write changes it. It is never read back, since a concurrent check
+		// may have overwritten it.
+		return keyringSet(writeCheckKeyringService, writeCheckKeyringUser, time.Now().UTC().Format(time.RFC3339Nano))
+	}
+	// The configuration is written in place, so being able to open hosts.yml for writing is what matters. Without
+	// O_TRUNC and with nothing written, the file is left untouched. O_APPEND is avoided because it requests narrower
+	// access than the truncating write that stores the configuration, for example on Windows.
+	f, err := os.OpenFile(filepath.Join(ghConfig.ConfigDir(), "hosts.yml"), os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	// Nothing was written, so a close error says nothing about writability.
+	_ = f.Close()
+	return nil
 }
 
 // persistRefreshedCredential writes a renewed refreshable credential back to the storage form it already lived in.

@@ -26,6 +26,9 @@ func newTestAuthConfig(t *testing.T) *AuthConfig {
 			return nil
 		},
 		sleep: func(time.Duration) {},
+		getenv: func(string) string {
+			return ""
+		},
 	}
 }
 
