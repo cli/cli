@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"runtime"
 	"slices"
@@ -33,23 +34,27 @@ const (
 	SourceBindingRepository Source = "binding_repository"
 	// SourceBindingDirectory indicates a persistent directory-tree identity binding.
 	SourceBindingDirectory Source = "binding_directory"
+	// SourceBindingOwner indicates a persistent repository-owner identity binding.
+	SourceBindingOwner Source = "binding_owner"
 	// SourceActive indicates the saved active account for the host.
 	SourceActive Source = "active"
 )
 
 // IsBinding reports whether s represents a persistent identity binding.
 func (s Source) IsBinding() bool {
-	return s == SourceBindingRepository || s == SourceBindingDirectory
+	return s == SourceBindingRepository || s == SourceBindingDirectory || s == SourceBindingOwner
 }
 
 // ScopeLabel returns the human-readable binding scope name for s
-// ("repository" or "directory"), or "scope" for non-binding sources.
+// ("repository", "directory", or "owner"), or "scope" for non-binding sources.
 func (s Source) ScopeLabel() string {
 	switch s {
 	case SourceBindingRepository:
 		return "repository"
 	case SourceBindingDirectory:
 		return "directory"
+	case SourceBindingOwner:
+		return "owner"
 	default:
 		return "scope"
 	}
@@ -87,16 +92,26 @@ func SelectionFromEnv() Selection {
 	return Selection{Account: account, Source: SourceEnvAccount}
 }
 
-// Target identifies the destination being authenticated. It is a struct so
-// future routing dimensions (such as repository owner) can be added without
-// breaking existing callers.
+// Target identifies the destination being authenticated.
 type Target struct {
 	Host string
+
+	// Owner optionally narrows persistent scope resolution to a matching owner
+	// binding (for example extracted from an HTTP request or Git credential path).
+	// Higher-precedence tiers (env token, --account/GH_ACCOUNT, repository
+	// binding, and directory binding) still take precedence over owner bindings.
+	Owner string
 
 	// DisableAPIHost disables reverse-mapping Host through configured api_host
 	// entries. Git HTTPS credential helpers set this so api_host gateways do
 	// not receive or affect another GitHub host's Git credentials.
 	DisableAPIHost bool
+
+	// DisableOwnerScope skips owner-based persistent bindings (including
+	// cwd remote-owner inference) while still allowing higher-precedence
+	// repository and directory bindings. Git HTTPS credential helpers set this
+	// when falling back from gist.<host> to its parent host.
+	DisableOwnerScope bool
 }
 
 // ScopeMatch represents a persistent identity binding that applies to a host
@@ -109,13 +124,20 @@ type ScopeMatch struct {
 	// case-insensitively against saved logins.
 	Account string
 	Source  Source
-	// ScopePath is the repository (Git common directory) or directory path the binding applies to.
+	// ScopePath is the repository (Git common directory), directory path, or
+	// normalized owner login the binding applies to.
 	ScopePath string
 }
 
-// ScopeProvider resolves persistent repository or directory bindings for a host.
+// ScopeProvider resolves persistent repository, directory, and owner bindings
+// for a host.
 type ScopeProvider interface {
 	ResolveScope(ctx context.Context, host string) (ScopeMatch, bool, error)
+	// ResolvePathScope resolves only persistent repository and directory bindings
+	// for host, skipping owner bindings and remote-owner inference completely.
+	ResolvePathScope(ctx context.Context, host string) (ScopeMatch, bool, error)
+	HasOwnerBindings(host string) bool
+	ResolveScopeForOwner(ctx context.Context, host, owner string) (ScopeMatch, bool, error)
 }
 
 // AuthProvider is the minimal authentication storage seam required by Resolver.
@@ -205,6 +227,32 @@ func (e *BoundAccountMissingError) Is(target error) bool {
 	return target == pkgauth.ErrMustAbort
 }
 
+// AmbiguousOwnerBindingError is returned when a repository's remotes (or a
+// multi-owner request) match multiple owner bindings on the same host that
+// point to different identities.
+type AmbiguousOwnerBindingError struct {
+	Host       string
+	Owners     []string
+	Identities []string
+}
+
+func (e *AmbiguousOwnerBindingError) Error() string {
+	if len(e.Identities) > 0 {
+		return fmt.Sprintf(
+			"multiple owner bindings on %s match (%s -> %s); run `gh auth use <identity>` in this repository to choose one explicitly",
+			e.Host, strings.Join(e.Owners, ", "), strings.Join(e.Identities, ", "),
+		)
+	}
+	return fmt.Sprintf(
+		"multiple owner bindings on %s match (%s); run `gh auth use <identity>` in this repository to choose one explicitly",
+		e.Host, strings.Join(e.Owners, ", "),
+	)
+}
+
+func (e *AmbiguousOwnerBindingError) Is(target error) bool {
+	return target == pkgauth.ErrMustAbort
+}
+
 // FormatUnsetCommand returns the shell-quoted `gh auth use --unset` command
 // targeting the given binding scope and host.
 func FormatUnsetCommand(src Source, scopePath, host string) string {
@@ -213,8 +261,11 @@ func FormatUnsetCommand(src Source, scopePath, host string) string {
 
 func formatUnsetCommandForOS(isWindows bool, src Source, scopePath, host string) string {
 	args := []string{"gh", "auth", "use", "--unset"}
-	if src == SourceBindingDirectory && scopePath != "" {
+	switch {
+	case src == SourceBindingDirectory && scopePath != "":
 		args = append(args, "--directory", scopePath)
+	case src == SourceBindingOwner && scopePath != "":
+		args = append(args, "--owner", scopePath)
 	}
 	if host != "" {
 		args = append(args, "--hostname", host)
@@ -267,9 +318,11 @@ func (e *ExpiredTokenError) Is(target error) bool {
 type Resolver struct {
 	authFunc func() (AuthProvider, error)
 
-	mu            sync.RWMutex
-	selection     Selection
-	scopeProvider ScopeProvider
+	mu               sync.RWMutex
+	selection        Selection
+	scopeProvider    ScopeProvider
+	defaultOwnerHost string
+	defaultOwner     string
 
 	warningsMu sync.Mutex
 	warnings   []string
@@ -305,11 +358,23 @@ func (r *Resolver) Selection() Selection {
 	return r.selection
 }
 
-// SetScopeProvider attaches a persistent scope provider (repository/directory bindings).
+// SetScopeProvider attaches a persistent scope provider (repository/directory/owner bindings).
 func (r *Resolver) SetScopeProvider(provider ScopeProvider) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.scopeProvider = provider
+}
+
+// SetDefaultOwner sets the fallback repository owner (for example from -R or
+// GH_REPO) used by ActiveTokenWithRefreshForRequest when an outgoing HTTP
+// request carries no owner (such as an ID-only GraphQL mutation) and owner
+// bindings exist for the request's host. It has no effect when no owner
+// bindings exist.
+func (r *Resolver) SetDefaultOwner(host, owner string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.defaultOwnerHost = strings.TrimSpace(host)
+	r.defaultOwner = strings.TrimSpace(owner)
 }
 
 // ScopeProvider returns the attached persistent scope provider, if any.
@@ -362,6 +427,129 @@ func (r *Resolver) HostForAPIHost(apiHost string) (string, bool) {
 		return "", false
 	}
 	return auth.HostForAPIHost(apiHost)
+}
+
+// ActiveTokenWithRefreshForRequest resolves a refresh-aware credential for host
+// using optional request-level owner extraction, satisfying api's
+// requestRefreshingConfig interface. Like ActiveTokenWithRefresh, it does not
+// follow an api_host hop itself so api.AddAuthTokenHeaderWithRefresh performs
+// at most one api_host hop.
+//
+// Zero-blast-radius fast path: req is only inspected (and req.GetBody() is only
+// called) when no env token or --account/GH_ACCOUNT override applies AND the
+// attached ScopeProvider reports HasOwnerBindings(normalized) == true.
+func (r *Resolver) ActiveTokenWithRefreshForRequest(ctx context.Context, host string, req *http.Request) (gh.Credential, gh.RefreshStatus, error) {
+	auth, err := r.authFunc()
+	if err != nil {
+		return gh.Credential{}, gh.RefreshStatusInapplicable, mustAbort(err)
+	}
+
+	normalized := ghauth.NormalizeHostname(host)
+	if normalized != "" && api.CredentialHost(normalized, auth.HostForAPIHost, func(h string) bool {
+		return auth.ActiveToken(h).Token != ""
+	}) != normalized {
+		return gh.Credential{}, gh.RefreshStatusInapplicable, nil
+	}
+
+	r.mu.RLock()
+	sel := r.selection
+	sp := r.scopeProvider
+	defOwnerHost := r.defaultOwnerHost
+	defOwner := r.defaultOwner
+	r.mu.RUnlock()
+
+	owner := ""
+	_, hasEnv := auth.EnvToken(normalized)
+	if sel.Account == "" && sp != nil && !hasEnv && sp.HasOwnerBindings(normalized) {
+		owners, err := RequestOwners(req)
+		if err != nil {
+			return gh.Credential{}, gh.RefreshStatusInapplicable, mustAbort(err)
+		}
+		switch len(owners) {
+		case 0:
+			if defOwner != "" && defaultOwnerMatchesHost(defOwnerHost, normalized, host) {
+				owner = defOwner
+			}
+		case 1:
+			owner = owners[0]
+		default:
+			owner, err = r.selectMultiOwner(ctx, sp, normalized, owners)
+			if err != nil {
+				return gh.Credential{}, gh.RefreshStatusInapplicable, err
+			}
+		}
+	}
+
+	res, err := r.resolve(ctx, Target{Host: host, Owner: owner}, true, true)
+	return res.Credential, res.RefreshStatus, err
+}
+
+func defaultOwnerMatchesHost(defHost, matchedOwnerHost, rawHost string) bool {
+	if defHost == "" {
+		return true
+	}
+	if strings.EqualFold(defHost, matchedOwnerHost) || strings.EqualFold(defHost, rawHost) {
+		return true
+	}
+	normDef := ghauth.NormalizeHostname(defHost)
+	return strings.EqualFold(normDef, matchedOwnerHost) || strings.EqualFold(normDef, ghauth.NormalizeHostname(rawHost))
+}
+
+func (r *Resolver) selectMultiOwner(
+	ctx context.Context,
+	sp ScopeProvider,
+	matchedOwnerHost string,
+	owners []string,
+) (string, error) {
+	// If a higher-precedence repository or directory binding already applies to
+	// cwd, it governs the entire request uniformly regardless of owner arguments.
+	if _, hasPath, err := sp.ResolvePathScope(ctx, matchedOwnerHost); err != nil {
+		return "", mustAbort(err)
+	} else if hasPath {
+		return "", nil
+	}
+
+	var (
+		matchedOwners     []string
+		matchedIdentities []string
+		matchedAccounts   []string
+	)
+	for _, o := range owners {
+		match, ok, scopeErr := sp.ResolveScopeForOwner(ctx, matchedOwnerHost, o)
+		if scopeErr != nil {
+			return "", mustAbort(scopeErr)
+		}
+		if !ok {
+			continue
+		}
+		if !slices.Contains(matchedOwners, match.ScopePath) {
+			matchedOwners = append(matchedOwners, match.ScopePath)
+		}
+		if !slices.Contains(matchedIdentities, match.Identity) {
+			matchedIdentities = append(matchedIdentities, match.Identity)
+		}
+		if !slices.ContainsFunc(matchedAccounts, func(a string) bool { return strings.EqualFold(a, match.Account) }) {
+			matchedAccounts = append(matchedAccounts, match.Account)
+		}
+	}
+
+	if len(matchedOwners) == 0 {
+		// None of the requested owners matched an owner binding. Pass owners[0]
+		// so higher-precedence repo/dir bindings still apply while avoiding
+		// falling back to unrelated cwd remote owners.
+		return owners[0], nil
+	}
+	if len(matchedAccounts) > 1 {
+		slices.Sort(matchedOwners)
+		slices.Sort(matchedIdentities)
+		return "", &AmbiguousOwnerBindingError{
+			Host:       matchedOwnerHost,
+			Owners:     matchedOwners,
+			Identities: matchedIdentities,
+		}
+	}
+
+	return matchedOwners[0], nil
 }
 
 // ResolveWithRefresh resolves the effective account and credential for target,
@@ -459,9 +647,21 @@ func (r *Resolver) resolve(ctx context.Context, target Target, refresh bool, ski
 		}, nil
 	}
 
-	// 3. Persistent scope binding (repository/worktree > deepest directory).
+	// 3. Persistent scope binding (repository/worktree > deepest directory > owner).
 	if scopeProvider != nil {
-		scopeMatch, hasScope, err := scopeProvider.ResolveScope(ctx, canonicalHost)
+		var (
+			scopeMatch ScopeMatch
+			hasScope   bool
+			err        error
+		)
+		switch {
+		case target.DisableOwnerScope:
+			scopeMatch, hasScope, err = scopeProvider.ResolvePathScope(ctx, canonicalHost)
+		case target.Owner != "":
+			scopeMatch, hasScope, err = scopeProvider.ResolveScopeForOwner(ctx, canonicalHost, target.Owner)
+		default:
+			scopeMatch, hasScope, err = scopeProvider.ResolveScope(ctx, canonicalHost)
+		}
 		if err != nil {
 			return Resolution{}, mustAbort(err)
 		}

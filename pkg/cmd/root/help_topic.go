@@ -362,7 +362,9 @@ var HelpTopics = []helpTopic{
 			     (and all of its linked worktrees) via %[1]sgh auth use%[1]s.
 			  4. Directory binding: the deepest persistent directory-tree binding covering
 			     the current repository or directory via %[1]sgh auth use --directory%[1]s.
-			  5. Active account: the saved active account for the host in %[1]shosts.yml%[1]s.
+			  5. Owner binding (opt-in): a persistent identity bound to a repository owner
+			     or organization via %[1]sgh auth use --owner <owner>%[1]s (requires Git 2.36+).
+			  6. Active account: the saved active account for the host in %[1]shosts.yml%[1]s.
 
 			COMMANDS
 
@@ -377,20 +379,46 @@ var HelpTopics = []helpTopic{
 			    without modifying saved accounts or repository files.
 			  - %[1]sgh auth use <identity-or-account>%[1]s: bind an existing identity, or pass a
 			    logged-in account login directly to create and bind an identity automatically.
-			    Use %[1]s--directory <path>%[1]s for a directory tree, %[1]s--view%[1]s to inspect active
+			    Use %[1]s--directory <path>%[1]s for a directory tree, %[1]s--owner <owner>%[1]s for an
+			    opt-in repository owner or organization, %[1]s--view%[1]s to inspect active
 			    bindings, %[1]s--list%[1]s to list all bindings, %[1]s--explain%[1]s to trace precedence
-			    and live Git configuration, %[1]s--unset%[1]s to remove a binding, and
-			    %[1]s--override-git-credential-helper%[1]s to acknowledge overriding non-%[1]sgh%[1]s
-			    Git credential helpers non-interactively.
+			    and live Git configuration (optionally with %[1]s--owner <owner>%[1]s), %[1]s--unset%[1]s
+			    to remove a binding, and %[1]s--override-git-credential-helper%[1]s to acknowledge
+			    overriding non-%[1]sgh%[1]s Git credential helpers non-interactively.
 
 			CORE HTTPS SCOPE AND REQUIREMENTS
 
 			  - Core HTTPS bindings apply to HTTPS remotes only. Repositories with SSH
 			    remotes for the target host are refused without modifying configuration.
-			  - Requires Git 2.26 or newer.
+			  - Repository and directory bindings require Git 2.26 or newer. Opt-in
+			    owner bindings (%[1]s--owner%[1]s) require Git 2.36 or newer for
+			    %[1]shasconfig:remote.*.url:%[1]s.
 			  - Managed Git config files are stored under %[1]sGH_CONFIG_DIR%[1]s
 			    (%[1]sauth.gitconfig%[1]s, %[1]sidentities/<name>.gitconfig%[1]s, and
 			    %[1]scredentials/<host>.gitconfig%[1]s) and included from your global Git config.
+			    Owner bindings use a separate %[1]scredentials/owners/<host>.gitconfig%[1]s
+			    enabling %[1]suseHttpPath = true%[1]s only inside %[1]shasconfig:%[1]s blocks; HTTP
+			    request owner inspection runs only when owner bindings exist for that host.
+			  - Owner binding caveats:
+			    - Mixed remotes on one host: when an owner binding matches any remote in a
+			      checkout, %[1]scredentials/owners/<host>.gitconfig%[1]s resets the host-scoped
+			      credential helper and enables %[1]suseHttpPath = true%[1]s (required because Git's
+			      path-scoped credential matching is case-sensitive while GitHub owners are
+			      case-insensitive). Unbound remotes on that host route through %[1]sgh%[1]s to the
+			      active account; a repo-local %[1]s.git/config%[1]s override still wins (clearing
+			      the helper list with an empty %[1]shelper =%[1]s before adding a replacement helper).
+			    - Split fetch/push URLs: Git's %[1]shasconfig:remote.*.url:%[1]s matches fetch URLs
+			      (%[1]sremote.<name>.url%[1]s) only, not %[1]sremote.<name>.pushurl%[1]s. Bind the repository
+			      directly with %[1]sgh auth use <identity>%[1]s when using split fetch/push URLs.
+			    - Forks with two bound owners: in a checkout with remotes matching two
+			      different bound identities on the same host, %[1]sgh%[1]s routes explicit-owner
+			      requests to each owner's binding, while ownerless requests fail closed
+			      until disambiguated with %[1]s-R%[1]s/%[1]sGH_REPO%[1]s (for commands that support %[1]s-R%[1]s),
+			      %[1]s--account%[1]s/%[1]sGH_ACCOUNT%[1]s, or %[1]sgh auth use <identity>%[1]s.
+			    - Multi-owner commit attribution: when multiple matching owner bindings in
+			      one checkout set %[1]s--git-name%[1]s/%[1]s--git-email%[1]s, Git applies them in
+			      alphabetical order and can mix partial profiles. Bind the repository
+			      directly with %[1]sgh auth use <identity>%[1]s to make attribution explicit.
 			  - Optional Git commit attribution (%[1]s--git-name%[1]s, %[1]s--git-email%[1]s) is opt-in per
 			    identity and applies only inside bound scopes. When unset, existing Git
 			    %[1]suser.name%[1]s and %[1]suser.email%[1]s settings are untouched. Because Git's
@@ -421,11 +449,16 @@ var HelpTopics = []helpTopic{
 			# Bind a directory tree non-interactively when another helper is configured
 			$ gh auth use work --directory ~/work --override-git-credential-helper
 
+			# Bind an organization/owner (opt-in, Git 2.36+)
+			$ gh auth use work --owner acme-org
+
 			# Inspect effective precedence and live Git configuration
 			$ gh auth use --explain
+			$ gh auth use --explain --owner acme-org
 
-			# Remove a repository binding
+			# Remove a repository or owner binding
 			$ gh auth use --unset
+			$ gh auth use --unset --owner acme-org
 
 			# Remove all managed identities, bindings, and global Git config includes
 			$ gh auth identity reset

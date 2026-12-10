@@ -68,6 +68,16 @@ func EnableRepoOverride(cmd *cobra.Command, f *Factory) {
 		}
 		repoOverride, _ := cmd.Flags().GetString("repo")
 		f.BaseRepo = OverrideBaseRepoFunc(f.BaseRepo, repoOverride)
+		if f.AccountResolver != nil {
+			if repoOverride == "" {
+				repoOverride = os.Getenv("GH_REPO")
+			}
+			if repoOverride != "" {
+				if repo, err := ghrepo.FromFullName(repoOverride); err == nil {
+					f.AccountResolver.SetDefaultOwner(repo.RepoHost(), repo.RepoOwner())
+				}
+			}
+		}
 		return nil
 	}
 }
