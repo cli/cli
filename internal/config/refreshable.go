@@ -107,6 +107,17 @@ func isRefreshLockInaccessible(err error) bool {
 // The reload refreshes the shared configuration in place, so any config changes not yet written to disk are discarded.
 // That is acceptable on the refresh path because mutations are persisted as they happen.
 func (c *AuthConfig) withFreshConfigForRefresh(fn func(lockErr error) error) error {
+	return c.withRefreshLock(func(lockErr error) error {
+		if err := c.reload(); err != nil {
+			return fmt.Errorf("could not reload configuration: %w", err)
+		}
+		return fn(lockErr)
+	})
+}
+
+// withRefreshLock runs fn while holding the locks described in withFreshConfigForRefresh, without reloading the
+// configuration. refreshCredentialForUser uses it so it can log the start of an attempt before reloading.
+func (c *AuthConfig) withRefreshLock(fn func(lockErr error) error) error {
 	c.refreshMu.Lock()
 	defer c.refreshMu.Unlock()
 
@@ -132,10 +143,6 @@ func (c *AuthConfig) withFreshConfigForRefresh(fn func(lockErr error) error) err
 		unlock = u
 	}
 	defer unlock()
-
-	if err := c.reload(); err != nil {
-		return fmt.Errorf("could not reload configuration: %w", err)
-	}
 
 	return fn(lockErr)
 }
@@ -447,12 +454,19 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 	defer func() { c.recordRefreshAttempt(hostname, attempt) }()
 	started := time.Now()
 
-	err := c.withFreshConfigForRefresh(func(lockErr error) (err error) {
+	err := c.withRefreshLock(func(lockErr error) (err error) {
 		attempt.lockWait = time.Since(started)
 		attempt.lock = refreshLockState(lockErr)
 		lockHeld := lockErr == nil
 		c.startRefreshLog(credential.ExpiresAt, lockErr, attempt.lockWait)
 		defer func() { c.endRefreshLog(attempt, err) }()
+		// Reload only after logging the start, so a failed reload still leaves a complete attempt in the log.
+		if err = c.reload(); err != nil {
+			attempt.outcome = refreshOutcomeReloadFailed
+			err = fmt.Errorf("could not reload configuration: %w", err)
+			c.warnRefreshFailed(hostname, username, err)
+			return err
+		}
 		// Re-read under the lock: another gh process may have refreshed the credential while we waited for it.
 		current, secure, err := c.refreshableForUser(hostname, username)
 		if err != nil {
@@ -645,12 +659,6 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 		status = gh.RefreshStatusDone
 		return nil
 	})
-	if err != nil && attempt.outcome == refreshOutcomeIncomplete {
-		// withFreshConfigForRefresh only fails without running the callback when reloading the configuration fails.
-		attempt.outcome = refreshOutcomeReloadFailed
-		c.endRefreshLog(attempt, err)
-		c.warnRefreshFailed(hostname, username, err)
-	}
 	return result, status, err
 }
 

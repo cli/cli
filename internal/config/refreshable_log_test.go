@@ -94,6 +94,27 @@ func TestRefreshLogRecordsFailedRefresh(t *testing.T) {
 	require.NotContains(t, string(data), "old-refresh")
 }
 
+func TestRefreshLogRecordsReloadFailure(t *testing.T) {
+	authCfg := newTestAuthConfig(t)
+	loginRefreshableWithExpiry(t, authCfg, "github.com", "test-user", "old-access", "old-refresh", time.Now().Add(-time.Hour), false)
+	authCfg.SetTokenRefresher(failingRefresher())
+	authCfg.reloadConfig = func() error { return errors.New("reload failed") }
+	logPath := enableRefreshLog(t, authCfg)
+	cutShort := `{"time":"` + time.Now().UTC().Format(time.RFC3339Nano) + `","event":"exchange_start"}` + "\n"
+	require.NoError(t, os.WriteFile(logPath, []byte(cutShort), 0600))
+
+	_, _, err := authCfg.ActiveTokenWithRefresh("github.com")
+	require.Error(t, err)
+
+	data, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	entries := parseRefreshLog(t, data[len(cutShort):])
+	require.Equal(t, []string{"start", "end"}, refreshLogEvents(entries))
+	require.Equal(t, "exchange_start", entries[0].InterruptedEvent)
+	require.Equal(t, "reload_failed", entries[1].Outcome)
+	require.Equal(t, "could not reload configuration: reload failed", entries[1].Error)
+}
+
 func TestRefreshLogPath(t *testing.T) {
 	earlier := `{"event":"end","outcome":"done"}` + "\n"
 	tests := []struct {
