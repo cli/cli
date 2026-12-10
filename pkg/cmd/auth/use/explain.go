@@ -90,6 +90,9 @@ func renderExplainHuman(ios *iostreams.IOStreams, report idstore.ExplainReport) 
 	if report.Effective.Identity != "" {
 		fmt.Fprintf(w, "  Identity: %s\n", cs.Bold(report.Effective.Identity))
 	}
+	if report.Effective.SSHHost != "" {
+		fmt.Fprintf(w, "  SSH host: %s\n", cs.Bold(report.Effective.SSHHost))
+	}
 	if report.Effective.Account != "" {
 		fmt.Fprintf(w, "  Account:  %s (%s)\n", cs.Bold(report.Effective.Account), colorExplainStatus(cs, report.Effective.Status))
 	} else if report.Effective.Source == idstore.ExplainLevelActiveAccount && report.Effective.Status == idstore.ExplainStatusLoggedIn {
@@ -169,6 +172,14 @@ func renderExplainHuman(ios *iostreams.IOStreams, report idstore.ExplainReport) 
 			u := report.Git.UserEmail
 			fmt.Fprintf(w, "  Git email: %s [%s] (%s)\n", formatExplainGitAttributionValue(cs, u), u.Scope, u.Origin)
 		}
+		if report.Git.SSHCommand != nil {
+			u := report.Git.SSHCommand
+			fmt.Fprintf(w, "  SSH cmd:   %s [%s] (%s)\n", u.Value, u.Scope, u.Origin)
+		}
+		if report.Git.SSHVariant != nil {
+			u := report.Git.SSHVariant
+			fmt.Fprintf(w, "  SSH var:   %s [%s] (%s)\n", u.Value, u.Scope, u.Origin)
+		}
 
 		if len(report.Git.CredentialHelpers) == 0 {
 			fmt.Fprintln(w, "  Helpers:   none")
@@ -204,7 +215,11 @@ func renderExplainHuman(ios *iostreams.IOStreams, report idstore.ExplainReport) 
 		} else {
 			fmt.Fprintln(w, "  SSH:")
 			for _, r := range report.Git.SSHRemotes {
-				fmt.Fprintf(w, "    - %s (%s)\n", r.Name, r.URL)
+				if r.RoutedVia != "" {
+					fmt.Fprintf(w, "    - %s (%s) (routed via %s)\n", r.Name, r.URL, r.RoutedVia)
+				} else {
+					fmt.Fprintf(w, "    - %s (%s)\n", r.Name, r.URL)
+				}
 			}
 		}
 	}

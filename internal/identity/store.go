@@ -22,6 +22,8 @@ const (
 	attributionSubdir = "attribution"
 	credentialsSubdir = "credentials"
 	ownersSubdir      = "owners"
+	sshSubdir         = "ssh"
+	sshConfigFile     = "config.gitconfig"
 	authConfigFile    = "auth.gitconfig"
 	lockFileName      = "identities.lock"
 	gitconfigSuffix   = ".gitconfig"
@@ -331,6 +333,14 @@ func (s *Store) CredentialOwnerPath(host string) string {
 	return filepath.Join(s.configDir, credentialsSubdir, ownersSubdir, host+gitconfigSuffix)
 }
 
+// SSHConfigPath returns the path to <configDir>/credentials/ssh/config.gitconfig,
+// isolated in its own subdirectory so it can never collide with a host named
+// "ssh", and created only when at least one active binding references an
+// identity with SSHHost set.
+func (s *Store) SSHConfigPath() string {
+	return filepath.Join(s.configDir, credentialsSubdir, sshSubdir, sshConfigFile)
+}
+
 func (s *Store) canonicalManagedPath(p string) string {
 	if canon, err := CanonicalizeFSPath(p); err == nil {
 		return canon
@@ -346,9 +356,9 @@ func (s *Store) lockPath() string {
 
 // ManagedFilePaths returns canonicalized paths of all `gh`-managed Git config
 // files currently on disk (auth.gitconfig, identities/*.gitconfig,
-// identities/attribution/*.gitconfig, credentials/*.gitconfig, and
-// credentials/owners/*.gitconfig), plus auth.gitconfig itself even if not yet
-// created.
+// identities/attribution/*.gitconfig, credentials/*.gitconfig,
+// credentials/owners/*.gitconfig, and credentials/ssh/config.gitconfig), plus
+// auth.gitconfig itself even if not yet created.
 func (s *Store) ManagedFilePaths() []string {
 	var paths []string
 	add := func(p string) {
@@ -362,6 +372,7 @@ func (s *Store) ManagedFilePaths() []string {
 		{identitiesSubdir, attributionSubdir},
 		{credentialsSubdir},
 		{credentialsSubdir, ownersSubdir},
+		{credentialsSubdir, sshSubdir},
 	} {
 		entries, ok, err := readRealManagedDirChain(s.configDir, subdirs...)
 		if err != nil || !ok {
@@ -613,10 +624,12 @@ func (s *Store) CreateIdentity(ctx context.Context, id Identity) (Identity, erro
 	return normalized, nil
 }
 
-// UpdateIdentity atomically updates mutable optional fields (such as GitName
-// and GitEmail) on an existing identity under the store lock. Name, Host, and
-// Account remain strictly immutable; attempting to change them inside mutate
-// returns an error without writing to disk.
+// UpdateIdentity atomically updates mutable optional fields (such as GitName,
+// GitEmail, and SSHHost) on an existing identity under the store lock. Name,
+// Host, and Account remain strictly immutable; attempting to change them inside
+// mutate returns an error without writing to disk. When SSHHost changes on a
+// currently bound identity, auth.gitconfig and credentials/ssh/config.gitconfig
+// are re-committed atomically under the same lock with rollback on failure.
 func (s *Store) UpdateIdentity(ctx context.Context, name string, mutate func(*Identity) error) (Identity, error) {
 	if err := ValidateName(name); err != nil {
 		return Identity{}, err
@@ -648,16 +661,27 @@ func (s *Store) UpdateIdentity(ctx context.Context, name string, mutate func(*Id
 	if err != nil {
 		return Identity{}, err
 	}
-	if normalized.GitName != "" || normalized.GitEmail != "" {
-		bindings, bindErr := s.ListBindings()
+
+	sshChanged := current.SSHHost != normalized.SSHHost
+	var bindings []Binding
+	if normalized.GitName != "" || normalized.GitEmail != "" || sshChanged {
+		var bindErr error
+		bindings, bindErr = s.ListBindings()
 		if bindErr != nil {
 			return Identity{}, bindErr
 		}
-		if err := s.validateCrossHostAttributionForEditLocked(bindings, normalized); err != nil {
-			return Identity{}, err
+		if normalized.GitName != "" || normalized.GitEmail != "" {
+			if err := s.validateCrossHostAttributionForEditLocked(bindings, normalized); err != nil {
+				return Identity{}, err
+			}
 		}
 	}
+
 	idSnap, err := captureSnapshot(s.IdentityPath(normalized.Name))
+	if err != nil {
+		return Identity{}, err
+	}
+	attrSnap, err := captureSnapshot(s.IdentityAttributionPath(normalized.Name))
 	if err != nil {
 		return Identity{}, err
 	}
@@ -667,7 +691,56 @@ func (s *Store) UpdateIdentity(ctx context.Context, name string, mutate func(*Id
 	if err := s.syncIdentityAttributionLocked(normalized); err != nil {
 		return Identity{}, errors.Join(fmt.Errorf("updating attribution config for identity %q: %w", normalized.Name, err), restoreSnapshots([]fileSnapshot{idSnap}))
 	}
+
+	if sshChanged {
+		hasBoundRef := slices.ContainsFunc(bindings, func(b Binding) bool {
+			return b.Identity == normalized.Name
+		})
+		if hasBoundRef {
+			if err := s.commitBindingsLocked(ctx, bindings, []fileSnapshot{idSnap, attrSnap}); err != nil {
+				return Identity{}, err
+			}
+		}
+	}
 	return normalized, nil
+}
+
+// FindSSHHostCollisions returns saved identities that share candidate.SSHHost
+// (case-insensitively) for a different (Host, Account) pair.
+func FindSSHHostCollisions(identities []Identity, candidate Identity) []Identity {
+	if candidate.SSHHost == "" {
+		return nil
+	}
+	var collisions []Identity
+	for _, other := range identities {
+		if other.Name == candidate.Name || other.SSHHost == "" {
+			continue
+		}
+		if !strings.EqualFold(other.SSHHost, candidate.SSHHost) {
+			continue
+		}
+		if strings.EqualFold(other.Host, candidate.Host) && strings.EqualFold(other.Account, candidate.Account) {
+			continue
+		}
+		collisions = append(collisions, other)
+	}
+	sort.Slice(collisions, func(i, j int) bool {
+		return collisions[i].Name < collisions[j].Name
+	})
+	return collisions
+}
+
+// FindSSHHostCollisions lists identities in s that collide on candidate.SSHHost
+// for a different (Host, Account) pair.
+func (s *Store) FindSSHHostCollisions(candidate Identity) ([]Identity, error) {
+	if candidate.SSHHost == "" {
+		return nil, nil
+	}
+	all, err := s.ListIdentities()
+	if err != nil {
+		return nil, err
+	}
+	return FindSSHHostCollisions(all, candidate), nil
 }
 
 func (s *Store) checkIdentityPathsNotSymlink(name string) error {
@@ -769,6 +842,16 @@ func (s *Store) InspectReset(ctx context.Context) (ResetInspectResult, error) {
 					continue
 				}
 				res.CredentialFiles = append(res.CredentialFiles, ownersSubdir+"/"+e.Name())
+			}
+		}
+		if sshEntries, sshOK, sshErr := readRealManagedDirChain(s.configDir, credentialsSubdir, sshSubdir); sshErr != nil {
+			return ResetInspectResult{}, fmt.Errorf("reading scoped SSH config directory: %w", sshErr)
+		} else if sshOK {
+			for _, e := range sshEntries {
+				if e.IsDir() || e.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(e.Name(), gitconfigSuffix) {
+					continue
+				}
+				res.CredentialFiles = append(res.CredentialFiles, sshSubdir+"/"+e.Name())
 			}
 		}
 		sort.Strings(res.CredentialFiles)
@@ -885,6 +968,7 @@ func (s *Store) Reset(ctx context.Context) (ResetResult, error) {
 
 	credDir := filepath.Join(s.configDir, credentialsSubdir)
 	ownerCredDir := filepath.Join(credDir, ownersSubdir)
+	sshCredDir := filepath.Join(credDir, sshSubdir)
 	removedCreds, err := removeManagedGitconfigFilesChain(s.configDir, credentialsSubdir)
 	if err != nil {
 		return ResetResult{}, fmt.Errorf("removing credentials: %w", err)
@@ -895,6 +979,13 @@ func (s *Store) Reset(ctx context.Context) (ResetResult, error) {
 	}
 	for _, fileName := range removedOwnerCreds {
 		removedCreds = append(removedCreds, ownersSubdir+"/"+fileName)
+	}
+	removedSSHCreds, err := removeManagedGitconfigFilesChain(s.configDir, credentialsSubdir, sshSubdir)
+	if err != nil {
+		return ResetResult{}, fmt.Errorf("removing scoped SSH configs: %w", err)
+	}
+	for _, fileName := range removedSSHCreds {
+		removedCreds = append(removedCreds, sshSubdir+"/"+fileName)
 	}
 	result.RemovedCredentials = removedCreds
 	sort.Strings(result.RemovedCredentials)
@@ -916,6 +1007,13 @@ func (s *Store) Reset(ctx context.Context) (ResetResult, error) {
 		return ResetResult{}, err
 	} else if ok {
 		if err := removeDirIfEmpty(ownerCredDir); err != nil {
+			return ResetResult{}, err
+		}
+	}
+	if ok, err := isRealManagedDirChain(s.configDir, credentialsSubdir, sshSubdir); err != nil {
+		return ResetResult{}, err
+	} else if ok {
+		if err := removeDirIfEmpty(sshCredDir); err != nil {
 			return ResetResult{}, err
 		}
 	}
@@ -1557,8 +1655,22 @@ func (s *Store) DeleteIdentityIfUnchanged(ctx context.Context, name string, expe
 }
 
 func errIdentityChanged(name string, expected, current Identity) error {
-	return fmt.Errorf("%w: identity %q changed from %s (%s) to %s (%s); retry the command",
-		ErrIdentityChanged, name, expected.Host, expected.Account, current.Host, current.Account)
+	formatSummary := func(id Identity) string {
+		var details []string
+		details = append(details, id.Account)
+		if expected.SSHHost != current.SSHHost {
+			details = append(details, fmt.Sprintf("ssh=%q", id.SSHHost))
+		}
+		if expected.GitName != current.GitName {
+			details = append(details, fmt.Sprintf("gitName=%q", id.GitName))
+		}
+		if expected.GitEmail != current.GitEmail {
+			details = append(details, fmt.Sprintf("gitEmail=%q", id.GitEmail))
+		}
+		return fmt.Sprintf("%s (%s)", id.Host, strings.Join(details, ", "))
+	}
+	return fmt.Errorf("%w: identity %q changed from %s to %s; retry the command",
+		ErrIdentityChanged, name, formatSummary(expected), formatSummary(current))
 }
 
 func (s *Store) deleteIdentity(ctx context.Context, name string, checkExpected bool, expected Identity, expectedBindings []Binding) (Identity, []Binding, error) {
@@ -1693,6 +1805,8 @@ func (s *Store) commitBindingsWithRollbackLocked(ctx context.Context, next []Bin
 	activeHosts := map[string]bool{}
 	activeOwnerHosts := map[string]bool{}
 	activeOwnerIdentities := map[string]bool{}
+	boundIdentities := map[string]Identity{}
+	needSSHConfig := false
 	for _, b := range next {
 		if b.Kind == ScopeOwner {
 			activeOwnerHosts[b.Host] = true
@@ -1700,10 +1814,24 @@ func (s *Store) commitBindingsWithRollbackLocked(ctx context.Context, next []Bin
 		} else {
 			activeHosts[b.Host] = true
 		}
+		if _, loaded := boundIdentities[b.Identity]; !loaded {
+			id, getErr := s.GetIdentity(b.Identity)
+			if getErr != nil {
+				return nil, nil, errors.Join(
+					fmt.Errorf("loading retained bound identity %q: %w", b.Identity, getErr),
+					restoreSnapshots(snaps),
+				)
+			}
+			boundIdentities[b.Identity] = id
+			if id.SSHHost != "" {
+				needSSHConfig = true
+			}
+		}
 	}
 
 	credDir := filepath.Join(s.configDir, credentialsSubdir)
 	ownerCredDir := filepath.Join(credDir, ownersSubdir)
+	sshCredDir := filepath.Join(credDir, sshSubdir)
 	var existingCredFiles []string
 	if entries, ok, err := readRealManagedDirChain(s.configDir, credentialsSubdir); err == nil && ok {
 		for _, e := range entries {
@@ -1734,9 +1862,22 @@ func (s *Store) commitBindingsWithRollbackLocked(ctx context.Context, next []Bin
 			snaps = append(snaps, snap)
 		}
 	}
+	var existingSSHConfig bool
+	if ok, err := isRealManagedDirChain(s.configDir, credentialsSubdir, sshSubdir); err == nil && ok {
+		sshPath := s.SSHConfigPath()
+		if info, lstatErr := os.Lstat(sshPath); lstatErr == nil && info.Mode()&os.ModeSymlink == 0 && !info.IsDir() {
+			existingSSHConfig = true
+			snap, snapErr := captureSnapshot(sshPath)
+			if snapErr != nil {
+				return nil, nil, errors.Join(snapErr, restoreSnapshots(snaps))
+			}
+			snaps = append(snaps, snap)
+		}
+	}
 
-	// 1. Write required per-host credential files (and ensure attribution-only
-	// files for attributed owner-bound identities) BEFORE publishing auth.gitconfig.
+	// 1. Write required per-host credential files, credentials/ssh/config.gitconfig
+	// (only when at least one bound identity sets SSHHost), and attribution-only
+	// files for attributed owner-bound identities BEFORE publishing auth.gitconfig.
 	if len(activeHosts) > 0 {
 		if err := ensureNoSymlinkChain(s.configDir, credentialsSubdir); err != nil {
 			return nil, nil, errors.Join(err, restoreSnapshots(snaps))
@@ -1753,6 +1894,22 @@ func (s *Store) commitBindingsWithRollbackLocked(ctx context.Context, next []Bin
 		data := renderCredentialConfig(isWindowsPlatform, host, s.ghPath)
 		if err := writeFileAtomic(credPath, data, 0o600); err != nil {
 			return nil, nil, errors.Join(fmt.Errorf("writing credential config for %s: %w", host, err), restoreSnapshots(snaps))
+		}
+	}
+	if needSSHConfig {
+		if err := ensureNoSymlinkChain(s.configDir, credentialsSubdir, sshSubdir); err != nil {
+			return nil, nil, errors.Join(err, restoreSnapshots(snaps))
+		}
+		sshPath := s.SSHConfigPath()
+		if info, err := os.Lstat(sshPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return nil, nil, errors.Join(fmt.Errorf("refusing to write SSH config: %s is a symbolic link", sshPath), restoreSnapshots(snaps))
+		}
+		if !existingSSHConfig {
+			snaps = append(snaps, fileSnapshot{path: sshPath, existed: false})
+		}
+		data := renderSSHConfig(isWindowsPlatform, s.ghPath)
+		if err := writeFileAtomic(sshPath, data, 0o600); err != nil {
+			return nil, nil, errors.Join(fmt.Errorf("writing scoped SSH config: %w", err), restoreSnapshots(snaps))
 		}
 	}
 	if len(activeOwnerHosts) > 0 {
@@ -1774,8 +1931,8 @@ func (s *Store) commitBindingsWithRollbackLocked(ctx context.Context, next []Bin
 		}
 	}
 	for idName := range activeOwnerIdentities {
-		id, getErr := s.GetIdentity(idName)
-		if getErr != nil || (id.GitName == "" && id.GitEmail == "") {
+		id, ok := boundIdentities[idName]
+		if !ok || (id.GitName == "" && id.GitEmail == "") {
 			continue
 		}
 		if err := s.checkIdentityPathsNotSymlink(idName); err != nil {
@@ -1796,6 +1953,10 @@ func (s *Store) commitBindingsWithRollbackLocked(ctx context.Context, next []Bin
 			return nil, nil, errors.Join(fmt.Errorf("removing auth.gitconfig: %w", err), restoreSnapshots(snaps))
 		}
 	} else {
+		sshCanon := ""
+		if needSSHConfig {
+			sshCanon = s.canonicalManagedPath(s.SSHConfigPath())
+		}
 		authData := renderAuthConfig(
 			isWindowsPlatform,
 			next,
@@ -1803,6 +1964,11 @@ func (s *Store) commitBindingsWithRollbackLocked(ctx context.Context, next []Bin
 			func(host string) string { return s.canonicalManagedPath(s.CredentialOwnerPath(host)) },
 			func(name string) string { return s.canonicalManagedPath(s.IdentityPath(name)) },
 			func(name string) string { return s.canonicalManagedPath(s.IdentityAttributionPath(name)) },
+			sshCanon,
+			func(name string) (Identity, bool) {
+				id, ok := boundIdentities[name]
+				return id, ok
+			},
 		)
 		if err := writeFileAtomic(s.AuthConfigPath(), authData, 0o600); err != nil {
 			return nil, nil, errors.Join(fmt.Errorf("writing auth.gitconfig: %w", err), restoreSnapshots(snaps))
@@ -1819,24 +1985,41 @@ func (s *Store) commitBindingsWithRollbackLocked(ctx context.Context, next []Bin
 		return nil, nil, errors.Join(fmt.Errorf("updating global Git configuration: %w", err), restoreSnapshots(snaps))
 	}
 
-	// 4. Prune orphaned credential files ONLY AFTER auth.gitconfig and global config are live.
+	// 4. Prune orphaned credential and SSH config files ONLY AFTER auth.gitconfig and global config are live.
 	if ok, _ := isRealManagedDirChain(s.configDir, credentialsSubdir); ok {
 		for _, fileName := range existingCredFiles {
 			host := strings.TrimSuffix(fileName, gitconfigSuffix)
-			if !activeHosts[host] {
-				target := filepath.Join(credDir, fileName)
-				if info, lstatErr := os.Lstat(target); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
-					continue
+			if activeHosts[host] {
+				continue
+			}
+			target := filepath.Join(credDir, fileName)
+			if info, lstatErr := os.Lstat(target); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
+			if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+				var rbErr error
+				if restoreGlobal != nil {
+					rbErr = errors.Join(rbErr, restoreGlobal())
 				}
-				if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+				rbErr = errors.Join(rbErr, restoreSnapshots(snaps))
+				return nil, nil, errors.Join(fmt.Errorf("removing unused credential config %q: %w", fileName, err), rbErr)
+			}
+		}
+	}
+	if !needSSHConfig && existingSSHConfig {
+		if ok, _ := isRealManagedDirChain(s.configDir, credentialsSubdir, sshSubdir); ok {
+			sshPath := s.SSHConfigPath()
+			if info, lstatErr := os.Lstat(sshPath); lstatErr == nil && info.Mode()&os.ModeSymlink == 0 && !info.IsDir() {
+				if err := os.Remove(sshPath); err != nil && !os.IsNotExist(err) {
 					var rbErr error
 					if restoreGlobal != nil {
 						rbErr = errors.Join(rbErr, restoreGlobal())
 					}
 					rbErr = errors.Join(rbErr, restoreSnapshots(snaps))
-					return nil, nil, errors.Join(fmt.Errorf("removing unused credential config %q: %w", fileName, err), rbErr)
+					return nil, nil, errors.Join(fmt.Errorf("removing unused scoped SSH config: %w", err), rbErr)
 				}
 			}
+			_ = removeDirIfEmpty(sshCredDir)
 		}
 	}
 	if ok, _ := isRealManagedDirChain(s.configDir, credentialsSubdir, ownersSubdir); ok {
@@ -2256,21 +2439,26 @@ func (s *Store) inspectGlobalIncludeState(ctx context.Context, authPath string) 
 				}
 			}
 
-			// Any non-authPath credential.*, user.name, user.email, include.path,
-			// or includeif.*.path entry appearing after auth.gitconfig can override
-			// `gh`'s bindings and scoped Git attribution.
-			if !isAuthMatch &&
-				(strings.HasPrefix(lowerKey, "credential.") ||
-					lowerKey == "user.name" ||
-					lowerKey == "user.email" ||
-					lowerKey == "include.path" ||
-					(strings.HasPrefix(lowerKey, "includeif.") && strings.HasSuffix(lowerKey, ".path"))) {
+			// Any non-authPath credential.*, user.name, user.email, core.sshCommand,
+			// ssh.variant, include.path, or includeif.*.path entry appearing after
+			// auth.gitconfig can override `gh`'s bindings, scoped SSH, or attribution.
+			if !isAuthMatch && isManagedOverrideKey(lowerKey) {
 				state.lastTrailingOverrideIdx = entryIdx
 			}
 			entryIdx++
 		}
 	}
 	return state, nil
+}
+
+func isManagedOverrideKey(lowerKey string) bool {
+	return strings.HasPrefix(lowerKey, "credential.") ||
+		lowerKey == "user.name" ||
+		lowerKey == "user.email" ||
+		lowerKey == "core.sshcommand" ||
+		lowerKey == "ssh.variant" ||
+		lowerKey == "include.path" ||
+		(strings.HasPrefix(lowerKey, "includeif.") && strings.HasSuffix(lowerKey, ".path"))
 }
 
 // gitUserHomeDir resolves the home directory used by Git for `--global`
@@ -2443,11 +2631,19 @@ func normalizeAndValidateIdentity(id Identity) (Identity, error) {
 			return Identity{}, err
 		}
 	}
+	var sshHost string
+	if id.SSHHost != "" {
+		if err := ValidateSSHHost(id.SSHHost); err != nil {
+			return Identity{}, err
+		}
+		sshHost = id.SSHHost
+	}
 	return Identity{
 		Name:     id.Name,
 		Host:     host,
 		Account:  id.Account,
 		GitName:  gitName,
 		GitEmail: gitEmail,
+		SSHHost:  sshHost,
 	}, nil
 }
