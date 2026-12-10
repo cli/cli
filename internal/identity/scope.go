@@ -3,6 +3,8 @@ package identity
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 
@@ -37,6 +39,20 @@ func NewScopeProvider(store *Store, gitClient *git.Client, cwdFunc func() (strin
 	}
 }
 
+// BoundHosts returns the sorted unique hostnames present in the cached
+// read-only snapshot of auth.gitconfig.
+func (p *ScopeProvider) BoundHosts(ctx context.Context) ([]string, error) {
+	snap, err := p.loadSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	hosts := map[string]struct{}{}
+	for _, b := range snap.Bindings {
+		hosts[b.Host] = struct{}{}
+	}
+	return slices.Sorted(maps.Keys(hosts)), nil
+}
+
 // ResolveScope resolves the highest-precedence persistent identity binding for
 // host in the current working context:
 //   - Inside a non-bare, non-submodule Git repository: repository binding
@@ -59,17 +75,7 @@ func (p *ScopeProvider) ResolveScope(ctx context.Context, host string) (authreso
 	if err != nil {
 		return authresolve.ScopeMatch{}, false, err
 	}
-	if len(snap.Bindings) == 0 {
-		return authresolve.ScopeMatch{}, false, nil
-	}
-
-	var hostBindings []Binding
-	for _, b := range snap.Bindings {
-		if strings.EqualFold(b.Host, normHost) {
-			hostBindings = append(hostBindings, b)
-		}
-	}
-	if len(hostBindings) == 0 {
+	if !hasHostBinding(snap.Bindings, normHost) {
 		return authresolve.ScopeMatch{}, false, nil
 	}
 
@@ -78,39 +84,7 @@ func (p *ScopeProvider) ResolveScope(ctx context.Context, host string) (authreso
 		return authresolve.ScopeMatch{}, false, err
 	}
 
-	var matched *Binding
-	var source authresolve.Source
-
-	if probe.inRepo {
-		// Exclude bare repositories (including bare-repo linked worktrees) and
-		// standard /.git/modules/ submodules, matching Git's gitdir:**/.git rules.
-		if probe.isBare || probe.isModuleSubmodule {
-			return authresolve.ScopeMatch{}, false, nil
-		}
-		// 1. Repository/worktree binding matches common Git directory.
-		for i := range hostBindings {
-			b := &hostBindings[i]
-			if b.Kind == ScopeRepository && pathsEqual(isWindowsPlatform, b.Path, probe.commonDir) {
-				matched = b
-				source = authresolve.SourceBindingRepository
-				break
-			}
-		}
-		// 2. Otherwise deepest directory binding matching main repository root.
-		if matched == nil && probe.mainWorktreeRoot != "" {
-			if dirBinding := matchDeepestDirectory(hostBindings, probe.mainWorktreeRoot); dirBinding != nil {
-				matched = dirBinding
-				source = authresolve.SourceBindingDirectory
-			}
-		}
-	} else {
-		// Outside a Git repository: deepest directory binding matching cwd.
-		if dirBinding := matchDeepestDirectory(hostBindings, cwdCanon); dirBinding != nil {
-			matched = dirBinding
-			source = authresolve.SourceBindingDirectory
-		}
-	}
-
+	matched, source := matchBinding(snap.Bindings, normHost, cwdCanon, probe)
 	if matched == nil {
 		return authresolve.ScopeMatch{}, false, nil
 	}
@@ -154,12 +128,75 @@ func (p *ScopeProvider) resolveContext(ctx context.Context) (string, rawRepoRevP
 	return p.cwdCanon, p.probe, p.repoErr
 }
 
-func matchDeepestDirectory(bindings []Binding, candidate string) *Binding {
+// HasMoreSpecificBinding reports whether targetDir (a repository or worktree
+// beneath dirScopePath) is already governed for host by a higher-precedence
+// binding in bindings: either a repository binding on targetDir's repository
+// or a directory binding strictly deeper than dirScopePath.
+func HasMoreSpecificBinding(ctx context.Context, gitClient *git.Client, bindings []Binding, host, dirScopePath, targetDir string) bool {
+	normHost, err := NormalizeHost(host)
+	if err != nil || !hasHostBinding(bindings, normHost) {
+		return false
+	}
+	canonTarget, err := CanonicalizeFSPath(targetDir)
+	if err != nil {
+		return false
+	}
+	probe, err := probeGitRepo(ctx, gitClient, canonTarget)
+	if err != nil || !probe.inRepo {
+		return false
+	}
+	matched, src := matchBinding(bindings, normHost, canonTarget, probe)
+	if matched == nil {
+		return false
+	}
+	if src == authresolve.SourceBindingRepository {
+		return true
+	}
+	return pathDepth(isWindowsPlatform, matched.Path) > pathDepth(isWindowsPlatform, dirScopePath)
+}
+
+func hasHostBinding(bindings []Binding, normHost string) bool {
+	for _, b := range bindings {
+		if strings.EqualFold(b.Host, normHost) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchBinding selects the highest-precedence binding for normHost in the
+// given working context: repository binding > deepest directory binding.
+// Bare repositories and submodules are excluded.
+func matchBinding(bindings []Binding, normHost, cwdCanon string, probe rawRepoRevParse) (*Binding, authresolve.Source) {
+	if probe.inRepo {
+		if probe.isBare || probe.isModuleSubmodule {
+			return nil, ""
+		}
+		for i := range bindings {
+			b := &bindings[i]
+			if strings.EqualFold(b.Host, normHost) && b.Kind == ScopeRepository && pathsEqual(isWindowsPlatform, b.Path, probe.commonDir) {
+				return b, authresolve.SourceBindingRepository
+			}
+		}
+		if probe.mainWorktreeRoot != "" {
+			if dirBinding := matchDeepestDirectory(bindings, normHost, probe.mainWorktreeRoot); dirBinding != nil {
+				return dirBinding, authresolve.SourceBindingDirectory
+			}
+		}
+		return nil, ""
+	}
+	if dirBinding := matchDeepestDirectory(bindings, normHost, cwdCanon); dirBinding != nil {
+		return dirBinding, authresolve.SourceBindingDirectory
+	}
+	return nil, ""
+}
+
+func matchDeepestDirectory(bindings []Binding, normHost, candidate string) *Binding {
 	var best *Binding
 	bestDepth := -1
 	for i := range bindings {
 		b := &bindings[i]
-		if b.Kind != ScopeDirectory {
+		if !strings.EqualFold(b.Host, normHost) || b.Kind != ScopeDirectory {
 			continue
 		}
 		if !pathIsWithin(isWindowsPlatform, candidate, b.Path) {

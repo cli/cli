@@ -149,6 +149,7 @@ func TestCreateRun(t *testing.T) {
 			wantStderr: []string{
 				"Created identity work for github.com account bob",
 				"Config file:",
+				"gh auth use work",
 			},
 		},
 		{
@@ -169,6 +170,7 @@ func TestCreateRun(t *testing.T) {
 			wantStderr: []string{
 				"Created identity corp for enterprise.internal account octocat",
 				"Config file:",
+				"gh auth use corp",
 			},
 		},
 		{

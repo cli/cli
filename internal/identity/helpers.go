@@ -362,6 +362,15 @@ func classifyCredentialEntriesForHost(isWindows bool, store *Store, host, accoun
 	for _, e := range entries {
 		if store.IsManagedOrigin(e.origin) || isAuthIncludeEntry(store, e) {
 			sawManagedAuth = true
+			// When gh's managed credentials/<host>.gitconfig already applies
+			// and resets credential.<host>.helper in this scope, pre-include
+			// global helpers for host were already consented to and overridden.
+			if store.IsManagedOrigin(e.origin) {
+				if m := matchCredentialKeyForHost(e.key, host); m.attr == "helper" && m.kind == credMatchHost && strings.TrimSpace(e.value) == "" {
+					preManagedGlobalHelpers = nil
+					clear(preManagedPathHelpers)
+				}
+			}
 			continue
 		}
 		m := matchCredentialKeyForHost(e.key, host)
