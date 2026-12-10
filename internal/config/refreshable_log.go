@@ -8,14 +8,17 @@ import (
 	"time"
 
 	"github.com/cli/cli/v2/internal/build"
-	ghConfig "github.com/cli/go-gh/v2/pkg/config"
 )
 
-// refreshLogFile names the file, in the state directory next to the refresh lock, where gh logs the steps of token
-// refresh attempts as JSON lines. Successful attempts are kept too, since the last one that worked helps explain a later
-// failure. It is never sent anywhere; it is there for users to share when they report a problem. It never contains
-// tokens or account names.
+// refreshLogFile names the file gh creates for the refresh log when the configured log path is an existing directory.
+// The refresh log holds the steps of token refresh attempts as JSON lines. Successful attempts are kept too, since the
+// last one that worked helps explain a later failure. It is never sent anywhere; it is there for users to share when
+// they report a problem. It never contains tokens or account names. The log is opt-in; see refreshLogFilePath.
 const refreshLogFile = "refresh.log"
+
+// refreshLogPathEnv names the environment variable that sets the refresh log path, taking precedence over the
+// refresh_log_path configuration.
+const refreshLogPathEnv = "GH_REFRESH_LOG_PATH"
 
 // refreshLogMaxSize is the size above which the refresh log is trimmed to its most recent half, so it cannot grow
 // without bound.
@@ -70,12 +73,25 @@ func refreshLogError(err error) string {
 	return err.Error()
 }
 
-// refreshLogFilePath returns the path of the refresh log, or an empty string when the log is disabled.
+// refreshLogFilePath returns the path of the refresh log, or an empty string when the log is disabled. The user turns
+// the log on by setting refreshLogPathEnv or, when that is empty, the refresh_log_path configuration. An existing
+// directory holds the log in a refreshLogFile inside it; any other path is used as the log file itself.
 func (c *AuthConfig) refreshLogFilePath() string {
-	if c.refreshLogPath != nil {
-		return c.refreshLogPath()
+	getenv := c.getenv
+	if getenv == nil {
+		getenv = os.Getenv
 	}
-	return filepath.Join(ghConfig.StateDir(), refreshLogFile)
+	path := getenv(refreshLogPathEnv)
+	if path == "" {
+		path, _ = c.cfg.Get([]string{refreshLogPathKey})
+	}
+	if path == "" {
+		return ""
+	}
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		return filepath.Join(path, refreshLogFile)
+	}
+	return path
 }
 
 // appendRefreshLog appends entry to the refresh log, filling in its time and process ID. Failures are ignored because

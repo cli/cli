@@ -130,6 +130,11 @@ var HelpTopics = []helpTopic{
 
 			%[1]sGH_SPINNER_DISABLED%[1]s: set to a truthy value to replace the spinner animation with
 			a textual progress indicator.
+
+			%[1]sGH_REFRESH_LOG_PATH%[1]s: the file, or the directory to hold %[1]srefresh.log%[1]s, where gh keeps
+			a local log of token refresh attempts to share when reporting sign-in problems. A path that is not an
+			existing directory is used as the log file. Takes precedence over the %[1]srefresh_log_path%[1]s
+			configuration. The log is off when neither is set.
 		`, "`"),
 	},
 	{

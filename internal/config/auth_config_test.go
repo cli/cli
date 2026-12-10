@@ -25,8 +25,10 @@ func newTestAuthConfig(t *testing.T) *AuthConfig {
 		reloadConfig: func() error {
 			return nil
 		},
-		sleep:          func(time.Duration) {},
-		refreshLogPath: tempRefreshLogPath(t),
+		sleep: func(time.Duration) {},
+		getenv: func(string) string {
+			return ""
+		},
 	}
 }
 

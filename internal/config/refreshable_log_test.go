@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -45,6 +46,14 @@ func parseRefreshLog(t *testing.T, data []byte) []refreshLogEntry {
 	return entries
 }
 
+// enableRefreshLog points the refresh log of authCfg at a file in a temporary directory and returns its path.
+func enableRefreshLog(t *testing.T, authCfg *AuthConfig) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), refreshLogFile)
+	authCfg.cfg.Set([]string{refreshLogPathKey}, path)
+	return path
+}
+
 func refreshLogEvents(entries []refreshLogEntry) []string {
 	events := make([]string, 0, len(entries))
 	for _, entry := range entries {
@@ -58,7 +67,7 @@ func TestRefreshLogRecordsFailedRefresh(t *testing.T) {
 	loginRefreshableWithExpiry(t, authCfg, "github.com", "test-user", "old-access", "old-refresh", time.Now().Add(-time.Hour), false)
 	authCfg.SetTokenRefresher(failingRefresher())
 	authCfg.SetTelemetryCommand("gh api")
-	logPath := authCfg.refreshLogFilePath()
+	logPath := enableRefreshLog(t, authCfg)
 
 	_, _, err := authCfg.ActiveTokenWithRefresh("github.com")
 	require.Error(t, err)
@@ -86,10 +95,105 @@ func TestRefreshLogRecordsFailedRefresh(t *testing.T) {
 	require.NotContains(t, string(data), "old-refresh")
 }
 
+func TestRefreshLogPath(t *testing.T) {
+	earlier := `{"event":"end","outcome":"done"}` + "\n"
+	tests := []struct {
+		name    string
+		env     string
+		config  string
+		setup   func(t *testing.T, dir string)
+		wantLog string
+	}{
+		{
+			name: "off when no path is set",
+		},
+		{
+			name:   "in an existing directory",
+			config: "logs",
+			setup: func(t *testing.T, dir string) {
+				require.NoError(t, os.Mkdir(filepath.Join(dir, "logs"), 0700))
+			},
+			wantLog: filepath.Join("logs", refreshLogFile),
+		},
+		{
+			name:    "at a new file",
+			config:  "custom.log",
+			wantLog: "custom.log",
+		},
+		{
+			name:   "appended to an existing file",
+			config: "existing.log",
+			setup: func(t *testing.T, dir string) {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "existing.log"), []byte(earlier), 0600))
+			},
+			wantLog: "existing.log",
+		},
+		{
+			name:    "from the environment variable over the configuration",
+			env:     "env.log",
+			config:  "config.log",
+			wantLog: "env.log",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tt.setup != nil {
+				tt.setup(t, dir)
+			}
+			authCfg := newTestAuthConfig(t)
+			authCfg.getenv = func(key string) string {
+				if key == refreshLogPathEnv && tt.env != "" {
+					return filepath.Join(dir, tt.env)
+				}
+				return ""
+			}
+			if tt.config != "" {
+				authCfg.cfg.Set([]string{refreshLogPathKey}, filepath.Join(dir, tt.config))
+			}
+			loginRefreshableWithExpiry(t, authCfg, "github.com", "test-user", "old-access", "old-refresh", time.Now().Add(-time.Hour), false)
+			authCfg.SetTokenRefresher(failingRefresher())
+			_, statErr := os.Stat(filepath.Join(dir, tt.wantLog))
+			existed := tt.wantLog != "" && statErr == nil
+
+			_, _, err := authCfg.ActiveTokenWithRefresh("github.com")
+			require.Error(t, err)
+
+			if tt.wantLog == "" {
+				require.Empty(t, dirFiles(t, dir))
+				return
+			}
+			require.Equal(t, []string{tt.wantLog}, dirFiles(t, dir))
+			data, err := os.ReadFile(filepath.Join(dir, tt.wantLog))
+			require.NoError(t, err)
+			if existed {
+				require.True(t, bytes.HasPrefix(data, []byte(earlier)))
+				data = data[len(earlier):]
+			}
+			require.Equal(t, []string{"start", "preflight", "exchange_start", "exchange", "end"}, refreshLogEvents(parseRefreshLog(t, data)))
+		})
+	}
+}
+
+// dirFiles returns the paths, relative to dir, of the files under dir.
+func dirFiles(t *testing.T, dir string) []string {
+	t.Helper()
+	var files []string
+	require.NoError(t, filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		rel, err := filepath.Rel(dir, path)
+		files = append(files, rel)
+		return err
+	}))
+	return files
+}
+
 func TestRefreshLogKeptAfterSuccessfulRefresh(t *testing.T) {
 	authCfg := newTestAuthConfig(t)
 	loginRefreshableWithExpiry(t, authCfg, "github.com", "test-user", "old-access", "old-refresh", time.Now().Add(-time.Hour), false)
-	logPath := authCfg.refreshLogFilePath()
+	logPath := enableRefreshLog(t, authCfg)
 	earlier := `{"event":"end","outcome":"exchange_failed"}` + "\n"
 	require.NoError(t, os.WriteFile(logPath, []byte(earlier), 0600))
 	authCfg.SetTokenRefresher(renewingRefresher())
@@ -139,7 +243,7 @@ func TestRefreshLogReportsInterruptedAttempt(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			authCfg := newTestAuthConfig(t)
 			loginRefreshableWithExpiry(t, authCfg, "github.com", "test-user", "old-access", "old-refresh", time.Now().Add(-time.Hour), false)
-			logPath := authCfg.refreshLogFilePath()
+			logPath := enableRefreshLog(t, authCfg)
 			require.NoError(t, os.WriteFile(logPath, []byte(tt.log), 0600))
 			authCfg.acquireRefreshLock = func(context.Context, string) (func(), error) {
 				return func() {}, tt.lockErr
@@ -168,7 +272,7 @@ func TestRefreshLogReportsInterruptedAttempt(t *testing.T) {
 func TestRefreshLogTrimmedWhenTooLarge(t *testing.T) {
 	authCfg := newTestAuthConfig(t)
 	loginRefreshableWithExpiry(t, authCfg, "github.com", "test-user", "old-access", "old-refresh", time.Now().Add(-time.Hour), false)
-	logPath := authCfg.refreshLogFilePath()
+	logPath := enableRefreshLog(t, authCfg)
 	line := `{"event":"end","outcome":"exchange_failed","error":"` + strings.Repeat("x", 100) + `"}` + "\n"
 	require.NoError(t, os.WriteFile(logPath, []byte(strings.Repeat(line, 2*refreshLogMaxSize/len(line))), 0600))
 	authCfg.SetTokenRefresher(failingRefresher())
