@@ -1,0 +1,442 @@
+package identity
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/cli/cli/v2/git"
+	ghauth "github.com/cli/go-gh/v2/pkg/auth"
+)
+
+const (
+	minGitMajor = 2
+	minGitMinor = 26
+)
+
+// RepoScope describes a validated, non-bare, non-submodule Git repository
+// family (main checkout and all linked worktrees).
+type RepoScope struct {
+	CommonDir        string
+	MainWorktreeRoot string
+	WorktreePaths    []string
+}
+
+// SSHTranslator maps SSH remote URLs (for example ~/.ssh/config Host aliases)
+// to their canonical GitHub host URL. It matches go-gh's ssh.Translator.
+type SSHTranslator interface {
+	Translate(u *url.URL) *url.URL
+}
+
+// SSHRemote describes a Git remote configured with an SSH URL for a target host.
+type SSHRemote struct {
+	Name string `json:"name"`
+	URL  string `json:"url"`
+	Host string `json:"host"`
+}
+
+// CheckGitVersion verifies that the installed Git executable is at least 2.26,
+// which is required for `git config --show-scope`.
+func CheckGitVersion(ctx context.Context, gitClient *git.Client) error {
+	cmd, err := gitClient.Command(ctx, "--version")
+	if err != nil {
+		return err
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("checking Git version: %w", err)
+	}
+	major, minor, ok := parseGitVersion(string(out))
+	if !ok {
+		return fmt.Errorf("%w: could not parse %q", ErrUnsupportedGitVersion, strings.TrimSpace(string(out)))
+	}
+	if major < minGitMajor || (major == minGitMajor && minor < minGitMinor) {
+		return fmt.Errorf("%w (found Git %d.%d)", ErrUnsupportedGitVersion, major, minor)
+	}
+	return nil
+}
+
+// parseGitVersion parses major and minor version numbers from `git --version`
+// output (for example "git version 2.46.0" or "git version 2.45.2.windows.1").
+func parseGitVersion(raw string) (int, int, bool) {
+	fields := strings.FieldsSeq(raw)
+	for f := range fields {
+		if len(f) == 0 || f[0] < '0' || f[0] > '9' {
+			continue
+		}
+		parts := strings.Split(f, ".")
+		if len(parts) < 2 {
+			continue
+		}
+		major, err1 := strconv.Atoi(parts[0])
+		minor, err2 := strconv.Atoi(parts[1])
+		if err1 == nil && err2 == nil {
+			return major, minor, true
+		}
+	}
+	return 0, 0, false
+}
+
+type rawRepoRevParse struct {
+	inRepo            bool
+	isBare            bool
+	hasSuperproject   bool
+	isModuleSubmodule bool
+	commonDir         string
+	gitDir            string
+	mainWorktreeRoot  string
+}
+
+func isDotGitBase(p string) bool {
+	base := filepath.Base(p)
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.EqualFold(base, ".git")
+	}
+	return base == ".git"
+}
+
+func probeGitRepo(ctx context.Context, gitClient *git.Client, dir string) (rawRepoRevParse, error) {
+	gc := gitClient.Copy()
+	gc.RepoDir = dir
+
+	cmd, err := gc.Command(ctx, "rev-parse", "--git-common-dir", "--git-dir", "--is-bare-repository", "--show-superproject-working-tree")
+	if err != nil {
+		return rawRepoRevParse{}, err
+	}
+	// Git uses exit status 128 for both normal outside-repository discovery misses
+	// and fatal errors (invalid GIT_DIR, dubious ownership, malformed config).
+	// Force C locale and check the English diagnostic because Git exposes no
+	// narrower exit code to distinguish them.
+	setGitEnglishLocale(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		var gitErr *git.GitError
+		if errors.As(err, &gitErr) && gitErr.ExitCode == 128 &&
+			strings.Contains(strings.ToLower(gitErr.Stderr), "not a git repository (or any") {
+			return rawRepoRevParse{inRepo: false}, nil
+		}
+		return rawRepoRevParse{}, err
+	}
+
+	lines := splitPreservingEmpty(string(out))
+	if len(lines) < 3 {
+		return rawRepoRevParse{inRepo: false}, nil
+	}
+
+	resolveRel := func(p string) (string, error) {
+		if p == "" {
+			return "", nil
+		}
+		if !filepath.IsAbs(p) && dir != "" {
+			p = dir + string(filepath.Separator) + p
+		}
+		return CanonicalizeFSPath(p)
+	}
+
+	commonDir, err := resolveRel(lines[0])
+	if err != nil {
+		return rawRepoRevParse{}, err
+	}
+	gitDir, err := resolveRel(lines[1])
+	if err != nil {
+		return rawRepoRevParse{}, err
+	}
+	isBare := strings.EqualFold(strings.TrimSpace(lines[2]), "true")
+	if !isBare && commonDir != "" && !isDotGitBase(commonDir) {
+		// Linked worktrees of a bare repository report --is-bare-repository=false
+		// even though their common repository config has core.bare=true.
+		if bareCommon, bareErr := isCommonConfigBare(ctx, gitClient, commonDir); bareErr == nil && bareCommon {
+			isBare = true
+		}
+	}
+	superproject := ""
+	if len(lines) >= 4 {
+		superproject = strings.TrimSpace(lines[3])
+	}
+	hasSuperproject := superproject != ""
+	isModuleSubmodule := isSubmoduleGitDir(commonDir) || isSubmoduleGitDir(gitDir)
+
+	// Set mainWorktreeRoot only when commonDir is a standard "<root>/.git"
+	// directory so ScopeProvider matches Git's `gitdir:<dir>/**/.git` rules
+	// cleanly and never splits from Git on --separate-git-dir repos or
+	// bare-repository linked worktrees.
+	var mainRoot string
+	if !isBare && !isModuleSubmodule && isDotGitBase(commonDir) {
+		mainRoot = normalizeGitPath(isWindowsPlatform, filepath.Dir(commonDir))
+	}
+
+	return rawRepoRevParse{
+		inRepo:            true,
+		isBare:            isBare,
+		hasSuperproject:   hasSuperproject,
+		isModuleSubmodule: isModuleSubmodule,
+		commonDir:         commonDir,
+		gitDir:            gitDir,
+		mainWorktreeRoot:  mainRoot,
+	}, nil
+}
+
+func isCommonConfigBare(ctx context.Context, gitClient *git.Client, commonDir string) (bool, error) {
+	cfgPath := filepath.Join(filepath.FromSlash(commonDir), "config")
+	if _, err := os.Stat(cfgPath); err != nil {
+		return false, err
+	}
+	cmd, err := gitClient.Command(ctx, "config", "--file", cfgPath, "--bool", "--get", "core.bare")
+	if err != nil {
+		return false, err
+	}
+	setGitEnglishLocale(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return false, err
+	}
+	return strings.EqualFold(strings.TrimSpace(string(out)), "true"), nil
+}
+
+func splitPreservingEmpty(s string) []string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.TrimSuffix(s, "\n")
+	return strings.Split(s, "\n")
+}
+
+func isSubmoduleGitDir(canonPath string) bool {
+	lower := strings.ToLower(canonPath)
+	return strings.Contains(lower, "/.git/modules/") || strings.HasSuffix(lower, "/.git/modules")
+}
+
+// ResolveRepoScope inspects dir and returns the repository family's canonical
+// common Git directory, main worktree root, and all existing linked worktrees.
+// It rejects non-repositories, bare repositories, and Git submodules.
+func ResolveRepoScope(ctx context.Context, gitClient *git.Client, dir string) (*RepoScope, error) {
+	probe, err := probeGitRepo(ctx, gitClient, dir)
+	if err != nil {
+		return nil, err
+	}
+	if !probe.inRepo {
+		return nil, ErrNotGitRepository
+	}
+	if probe.isBare {
+		return nil, ErrBareRepository
+	}
+	if probe.hasSuperproject || probe.isModuleSubmodule {
+		return nil, ErrSubmodule
+	}
+	if err := validateGitDirPath(isWindowsPlatform, probe.commonDir); err != nil {
+		return nil, err
+	}
+
+	worktrees, err := listWorktreePaths(ctx, gitClient, dir)
+	if err != nil {
+		return nil, err
+	}
+	if len(worktrees) == 0 && probe.mainWorktreeRoot != "" {
+		worktrees = []string{probe.mainWorktreeRoot}
+	}
+	return &RepoScope{
+		CommonDir:        probe.commonDir,
+		MainWorktreeRoot: probe.mainWorktreeRoot,
+		WorktreePaths:    worktrees,
+	}, nil
+}
+
+func listWorktreePaths(ctx context.Context, gitClient *git.Client, dir string) ([]string, error) {
+	gc := gitClient.Copy()
+	gc.RepoDir = dir
+
+	worktrees, err := gc.Worktrees(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("listing Git worktrees: %w", err)
+	}
+
+	var paths []string
+	for _, wt := range worktrees {
+		if wt.Path == "" || wt.Bare || wt.Prunable {
+			continue
+		}
+		if _, statErr := os.Stat(wt.Path); statErr != nil {
+			continue
+		}
+		if canon, canonErr := CanonicalizeFSPath(wt.Path); canonErr == nil {
+			paths = append(paths, canon)
+		}
+	}
+	return paths, nil
+}
+
+// ValidateDirectoryScope verifies that dir exists, is a directory, and is not
+// inside an existing Git working tree, returning its canonical path.
+func ValidateDirectoryScope(ctx context.Context, gitClient *git.Client, dir string) (string, error) {
+	if dir == "" {
+		return "", errors.New("directory path cannot be empty")
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return "", fmt.Errorf("inspecting directory %q: %w", dir, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("%q is not a directory", dir)
+	}
+	canon, err := CanonicalizeScopePath(dir)
+	if err != nil {
+		return "", err
+	}
+
+	probe, err := probeGitRepo(ctx, gitClient, canon)
+	if err != nil {
+		return "", err
+	}
+	if probe.inRepo {
+		return "", fmt.Errorf("%w: %s", ErrDirectoryInsideRepo, canon)
+	}
+	return canon, nil
+}
+
+// DetectSSHRemotes inspects repository remotes (fetch and push URLs) at repoDir
+// using translator and returns any SSH remotes targeting host (including
+// ssh.github.com:443, gist.<host>, and ~/.ssh/config aliases).
+func DetectSSHRemotes(ctx context.Context, gitClient *git.Client, repoDir, host string, translator SSHTranslator) ([]SSHRemote, error) {
+	normHost, err := NormalizeHost(host)
+	if err != nil {
+		return nil, err
+	}
+	gistHost, hasGist := GistCredentialHost(normHost)
+
+	remotes, err := readRepoRemotes(ctx, gitClient, repoDir)
+	if err != nil {
+		return nil, err
+	}
+
+	seen := map[SSHRemote]bool{}
+	var matches []SSHRemote
+	for _, r := range remotes {
+		u, parseErr := git.ParseURL(r.url)
+		if parseErr != nil || u.Scheme != "ssh" {
+			continue
+		}
+		translated := u
+		if tr := translator.Translate(u); tr != nil {
+			translated = tr
+		}
+		remoteHost := normalizeSSHRemoteHost(translated.Hostname())
+		if remoteHost == "" {
+			continue
+		}
+		if remoteHost != normHost && (!hasGist || remoteHost != gistHost) {
+			continue
+		}
+		entry := SSHRemote{
+			Name: r.name,
+			URL:  r.url,
+			Host: remoteHost,
+		}
+		if seen[entry] {
+			continue
+		}
+		seen[entry] = true
+		matches = append(matches, entry)
+	}
+	slices.SortFunc(matches, func(a, b SSHRemote) int {
+		if c := cmp.Compare(a.Name, b.Name); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.URL, b.URL)
+	})
+	return matches, nil
+}
+
+// RepoRemoteHosts returns the unique normalized hostnames configured on
+// remotes (fetch and push URLs) of the repository at repoDir, translating SSH
+// aliases via translator.
+func RepoRemoteHosts(ctx context.Context, gitClient *git.Client, repoDir string, translator SSHTranslator) ([]string, error) {
+	remotes, err := readRepoRemotes(ctx, gitClient, repoDir)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	for _, r := range remotes {
+		u, parseErr := git.ParseURL(r.url)
+		if parseErr != nil {
+			continue
+		}
+		if u.Scheme == "ssh" {
+			if tr := translator.Translate(u); tr != nil {
+				u = tr
+			}
+		}
+		h := strings.ToLower(u.Hostname())
+		if u.Scheme == "ssh" {
+			h = normalizeSSHRemoteHost(h)
+		}
+		if h != "" {
+			seen[h] = true
+		}
+	}
+	return slices.Sorted(maps.Keys(seen)), nil
+}
+
+// normalizeSSHRemoteHost maps GitHub's official SSH-over-443 hostnames (such
+// as ssh.github.com and ssh.<tenant>.ghe.com) back to their canonical host.
+func normalizeSSHRemoteHost(host string) string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" {
+		return ""
+	}
+	if h == "ssh.github.com" {
+		return "github.com"
+	}
+	if stripped, ok := strings.CutPrefix(h, "ssh."); ok && ghauth.IsTenancy(stripped) {
+		return stripped
+	}
+	return h
+}
+
+type rawRemoteEntry struct {
+	name string
+	url  string
+}
+
+// readRepoRemotes reads raw remote URLs directly from `git remote -v` rather
+// than git.Client.Remotes because git.ParseURL strips explicit SSH ports (such
+// as :443 and :2222), rewrites SCP URLs, and Client.Remotes retains only one
+// push URL per remote.
+func readRepoRemotes(ctx context.Context, gitClient *git.Client, repoDir string) ([]rawRemoteEntry, error) {
+	gc := gitClient.Copy()
+	gc.RepoDir = repoDir
+	cmd, err := gc.Command(ctx, "remote", "-v")
+	if err != nil {
+		return nil, err
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("reading Git remotes: %w", err)
+	}
+	var entries []rawRemoteEntry
+	for rawLine := range bytes.SplitSeq(out, []byte("\n")) {
+		line := strings.TrimSpace(string(rawLine))
+		if line == "" {
+			continue
+		}
+		name, rest, ok := strings.Cut(line, "\t")
+		if !ok {
+			continue
+		}
+		rest = strings.TrimSpace(rest)
+		if idx := strings.LastIndex(rest, " ("); idx > 0 {
+			rest = strings.TrimSpace(rest[:idx])
+		}
+		if name != "" && rest != "" {
+			entries = append(entries, rawRemoteEntry{name: name, url: rest})
+		}
+	}
+	return entries, nil
+}
