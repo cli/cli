@@ -184,12 +184,17 @@ func (r *ResolvedRemotes) RemoteWithNetworkRepo(repo ghrepo.Interface) (*Remote,
 		}
 	}
 	for i, candidate := range r.remotes {
-		if candidate == remote {
-			if i < len(r.network.Repositories) && r.network.Repositories[i] != nil {
-				return remote, nil
-			}
-			return nil, errors.New("not found")
+		if candidate == remote && i < len(r.network.Repositories) && r.network.Repositories[i] != nil {
+			return remote, nil
 		}
+	}
+
+	network, err := api.RepoNetwork(r.apiClient, []ghrepo.Interface{remote})
+	if err != nil {
+		return nil, err
+	}
+	if len(network.Repositories) == 1 && network.Repositories[0] != nil {
+		return remote, nil
 	}
 	return nil, errors.New("not found")
 }

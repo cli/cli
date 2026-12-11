@@ -427,8 +427,12 @@ func TestDefaultRun(t *testing.T) {
 			},
 			httpStubs: func(reg *httpmock.Registry) {
 				reg.Register(
-					httpmock.GraphQL(`query RepositoryNetwork\b`),
+					httpmock.GraphQL(`(?s)repo_000.*repo_001`),
 					httpmock.StringResponse(`{"data":{"repo_000":{"name":"OTHER","owner":{"login":"OWNER"}},"repo_001":null}}`),
+				)
+				reg.Register(
+					httpmock.GraphQL(`(?s)repo_000`),
+					httpmock.StringResponse(`{"data":{"repo_000":null}}`),
 				)
 			},
 			wantErr: true,
