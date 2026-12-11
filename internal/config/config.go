@@ -63,11 +63,8 @@ type cfg struct {
 }
 
 func (c *cfg) get(hostname, key string) o.Option[string] {
-	if hostname != "" {
-		val, err := c.cfg.Get([]string{hostsKey, hostname, key})
-		if err == nil {
-			return o.Some(val)
-		}
+	if val := c.GetForHost(hostname, key); val.IsSome() {
+		return val
 	}
 
 	val, err := c.cfg.Get([]string{key})
@@ -76,6 +73,22 @@ func (c *cfg) get(hostname, key string) o.Option[string] {
 	}
 
 	return o.None[string]()
+}
+
+// GetForHost retrieves a user-provided configuration value stored directly
+// under hosts.<hostname>, without falling back to top-level configuration or
+// application defaults.
+func (c *cfg) GetForHost(hostname, key string) o.Option[string] {
+	if hostname == "" {
+		return o.None[string]()
+	}
+
+	val, err := c.cfg.Get([]string{hostsKey, hostname, key})
+	if err != nil {
+		return o.None[string]()
+	}
+
+	return o.Some(val)
 }
 
 func (c *cfg) GetOrDefault(hostname, key string) o.Option[gh.ConfigEntry] {

@@ -158,10 +158,9 @@ func HasActiveEnvToken(lookupEnv func(string) (string, bool)) bool {
 // configuration and environment variables, without touching the OS keyring.
 type ResolvedAccounts struct {
 	ActiveHost string
-	// ActiveConfigHost is the exact hostname key used for host-scoped `gh`
-	// config lookups (for example, api.acme.ghe.com when hosts.yml is keyed
-	// under that hostname), avoiding bypass of host-level overrides when
-	// ActiveHost is normalized.
+	// ActiveConfigHost is the exact raw default hostname (for example, from
+	// GH_HOST or hosts.yml such as api.acme.ghe.com) used for host-scoped `gh`
+	// config lookups before falling back to normalized ActiveHost.
 	ActiveConfigHost string
 	ActiveAccount    *AccountKey
 	AnyAccounts      []AccountKey
@@ -233,7 +232,6 @@ func ResolveAccounts(cfg gh.Config, lookupEnv func(string) (string, bool)) Resol
 			if err == nil && strings.TrimSpace(user) != "" {
 				acct := AccountKey{Host: normalizedActive, User: strings.TrimSpace(user)}
 				result.ActiveAccount = &acct
-				result.ActiveConfigHost = resolvedRawHost
 				addAccount(acct.Host, resolvedRawHost, acct.User)
 			}
 		}

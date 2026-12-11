@@ -1230,6 +1230,175 @@ func TestRawConfigHostOverrideNotBypassedByNormalizedCache(t *testing.T) {
 	assert.Zero(t, hits.Load(), "Refresh must respect raw host config override and skip remote fetch")
 }
 
+func TestCanonicalHostConfigOverrideWinsOverGlobal(t *testing.T) {
+	t.Run("canonical host disabled overrides global enabled and skips remote refresh", func(t *testing.T) {
+		cfg, _ := config.NewIsolatedTestConfig(t, `feature_x: enabled
+hosts:
+  api.acme.ghe.com:
+    user: bob
+    users:
+      bob:
+        oauth_token: gho_bob
+  acme.ghe.com:
+    feature_x: disabled
+`)
+		t.Setenv("GH_HOST", "api.acme.ghe.com")
+
+		reg, err := NewRegistry(Definition{
+			Name:      "feature_x",
+			Scope:     ScopeActiveAccount,
+			Remote:    true,
+			ConfigKey: "feature_x",
+		})
+		require.NoError(t, err)
+
+		now := time.Date(2026, 12, 4, 20, 0, 0, 0, time.UTC)
+		cacheDir := t.TempDir()
+		ep, err := EndpointURL("acme.ghe.com", "")
+		require.NoError(t, err)
+		require.NoError(t, writeCache(CachePath(cacheDir, ""), map[AccountKey]cachedAccountEntry{
+			{Host: "acme.ghe.com", User: "bob"}: {
+				Host:           "acme.ghe.com",
+				User:           "bob",
+				Endpoint:       ep,
+				FetchedAt:      now.Add(-5 * time.Minute),
+				RequestedFlags: []string{"feature_x"},
+				Status:         AccountStatusOK,
+				Flags:          map[string]bool{"feature_x": true},
+			},
+		}, nil))
+
+		res, loadErr := LoadFromCache(LoadOptions{
+			Registry:  reg,
+			Config:    cfg,
+			CacheDir:  cacheDir,
+			LookupEnv: envLookup(nil),
+			Now:       func() time.Time { return now },
+		})
+		require.NoError(t, loadErr)
+		assert.False(t, res.Snapshot.Enabled("feature_x"), "canonical host disabled override must beat global enabled")
+		assert.False(t, res.NeedsRefresh)
+
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"feature_flags":[{"name":"feature_x","is_enabled":true}]}`))
+		}))
+		defer srv.Close()
+
+		require.NoError(t, Refresh(t.Context(), RefreshOptions{
+			Registry:          reg,
+			Config:            cfg,
+			CacheDir:          cacheDir,
+			ServerURLOverride: srv.URL,
+			HTTPClient:        srv.Client(),
+			LookupEnv:         envLookup(nil),
+			Now:               func() time.Time { return now },
+		}))
+		assert.Zero(t, hits.Load(), "Refresh must respect canonical host config override and skip remote fetch")
+	})
+
+	t.Run("uppercase GH_HOST with GH_TOKEN honors canonical hosts.github.com disabled over global enabled", func(t *testing.T) {
+		cfg, _ := config.NewIsolatedTestConfig(t, `feature_x: enabled
+hosts:
+  github.com:
+    user: alice
+    feature_x: disabled
+`)
+		t.Setenv("GH_HOST", "GITHUB.COM")
+		t.Setenv("GH_TOKEN", "ghp_envtoken")
+
+		reg, err := NewRegistry(Definition{
+			Name:      "feature_x",
+			Scope:     ScopeActiveAccount,
+			Remote:    true,
+			ConfigKey: "feature_x",
+		})
+		require.NoError(t, err)
+
+		res, loadErr := LoadFromCache(LoadOptions{
+			Registry:  reg,
+			Config:    cfg,
+			CacheDir:  t.TempDir(),
+			LookupEnv: envLookup(map[string]string{"GH_TOKEN": "ghp_envtoken"}),
+			Now:       time.Now,
+		})
+		require.NoError(t, loadErr)
+		assert.False(t, res.Snapshot.Enabled("feature_x"), "hosts.github.com disabled must beat global enabled when GH_HOST=GITHUB.COM with GH_TOKEN")
+		assert.False(t, res.NeedsRefresh)
+	})
+
+	t.Run("exact host override without user entry beats canonical host and global enabled", func(t *testing.T) {
+		cfg, _ := config.NewIsolatedTestConfig(t, `feature_x: enabled
+hosts:
+  acme.ghe.com:
+    user: bob
+    feature_x: enabled
+    users:
+      bob:
+        oauth_token: gho_bob
+  api.acme.ghe.com:
+    feature_x: disabled
+`)
+		t.Setenv("GH_HOST", "api.acme.ghe.com")
+
+		reg, err := NewRegistry(Definition{
+			Name:      "feature_x",
+			Scope:     ScopeActiveAccount,
+			Remote:    true,
+			ConfigKey: "feature_x",
+		})
+		require.NoError(t, err)
+
+		now := time.Date(2026, 12, 4, 20, 0, 0, 0, time.UTC)
+		cacheDir := t.TempDir()
+		ep, err := EndpointURL("acme.ghe.com", "")
+		require.NoError(t, err)
+		require.NoError(t, writeCache(CachePath(cacheDir, ""), map[AccountKey]cachedAccountEntry{
+			{Host: "acme.ghe.com", User: "bob"}: {
+				Host:           "acme.ghe.com",
+				User:           "bob",
+				Endpoint:       ep,
+				FetchedAt:      now.Add(-5 * time.Minute),
+				RequestedFlags: []string{"feature_x"},
+				Status:         AccountStatusOK,
+				Flags:          map[string]bool{"feature_x": true},
+			},
+		}, nil))
+
+		res, loadErr := LoadFromCache(LoadOptions{
+			Registry:  reg,
+			Config:    cfg,
+			CacheDir:  cacheDir,
+			LookupEnv: envLookup(nil),
+			Now:       func() time.Time { return now },
+		})
+		require.NoError(t, loadErr)
+		assert.False(t, res.Snapshot.Enabled("feature_x"), "exact host api.acme.ghe.com disabled must beat canonical acme.ghe.com enabled and global enabled")
+		assert.False(t, res.NeedsRefresh)
+
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"feature_flags":[{"name":"feature_x","is_enabled":true}]}`))
+		}))
+		defer srv.Close()
+
+		require.NoError(t, Refresh(t.Context(), RefreshOptions{
+			Registry:          reg,
+			Config:            cfg,
+			CacheDir:          cacheDir,
+			ServerURLOverride: srv.URL,
+			HTTPClient:        srv.Client(),
+			LookupEnv:         envLookup(nil),
+			Now:               func() time.Time { return now },
+		}))
+		assert.Zero(t, hits.Load(), "Refresh must respect exact host config override even when active user is configured under canonical host")
+	})
+}
+
 func TestRefreshFairSchedulingPreventsStarvationAcrossAttempts(t *testing.T) {
 	cfg, _ := config.NewIsolatedTestConfig(t, `hosts:
   github.com:

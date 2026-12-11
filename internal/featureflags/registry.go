@@ -127,9 +127,10 @@ type EvalInputs struct {
 	Config gh.Config
 	// ActiveHost is the normalized default host for ScopeActiveAccount config lookups.
 	ActiveHost string
-	// ActiveConfigHost is the exact raw hostname key in hosts.yml (for example,
-	// api.acme.ghe.com). When set, config lookups check ActiveConfigHost before
-	// falling back to ActiveHost.
+	// ActiveConfigHost is the exact raw default hostname (for example, from
+	// GH_HOST or hosts.yml such as api.acme.ghe.com). When set,
+	// ScopeActiveAccount config overrides check ActiveConfigHost, then
+	// ActiveHost, and finally global config.
 	ActiveConfigHost string
 	// ActiveAccount is the eligible active account for ScopeActiveAccount remote lookups.
 	ActiveAccount *AccountKey
@@ -154,6 +155,9 @@ type EvalReport struct {
 
 // Evaluate computes an immutable Snapshot using precedence:
 // env > config (gh.ConfigUserProvided only) > remote > DefaultValue.
+// For ScopeActiveAccount, config overrides resolve in order: exact host
+// (ActiveConfigHost), canonical host (ActiveHost), then global config.
+// For ScopeAnyAccount, only global config overrides apply.
 func (r *Registry) Evaluate(inputs EvalInputs) (Snapshot, EvalReport) {
 	if len(r.defs) == 0 {
 		return Snapshot{}, EvalReport{}
@@ -174,26 +178,12 @@ func (r *Registry) Evaluate(inputs EvalInputs) (Snapshot, EvalReport) {
 		}
 
 		if def.ConfigKey != "" && inputs.Config != nil {
-			cfgHost := inputs.ActiveConfigHost
-			if cfgHost == "" {
-				cfgHost = inputs.ActiveHost
-			}
-			if def.Scope == ScopeAnyAccount {
-				cfgHost = ""
-			}
-			entry, ok := inputs.Config.GetOrDefault(cfgHost, def.ConfigKey).Value()
-			hasUserOverride := ok && entry.Source == gh.ConfigUserProvided && strings.TrimSpace(entry.Value) != ""
-			canFallbackToActiveHost := def.Scope == ScopeActiveAccount && inputs.ActiveHost != "" && cfgHost != inputs.ActiveHost
-			if !hasUserOverride && canFallbackToActiveHost {
-				entry, ok = inputs.Config.GetOrDefault(inputs.ActiveHost, def.ConfigKey).Value()
-				hasUserOverride = ok && entry.Source == gh.ConfigUserProvided && strings.TrimSpace(entry.Value) != ""
-			}
-			if hasUserOverride {
-				if val, valid := parseBoolOverride(entry.Value); valid {
+			if raw, ok := lookupConfigOverride(inputs.Config, def.Scope, inputs.ActiveConfigHost, inputs.ActiveHost, def.ConfigKey); ok {
+				if val, valid := parseBoolOverride(raw); valid {
 					values[def.Name] = val
 					continue
 				}
-				report.Warnings = append(report.Warnings, fmt.Sprintf("ignoring invalid boolean value %q for config key %s", entry.Value, def.ConfigKey))
+				report.Warnings = append(report.Warnings, fmt.Sprintf("ignoring invalid boolean value %q for config key %s", raw, def.ConfigKey))
 			}
 		}
 
@@ -237,6 +227,25 @@ func (r *Registry) Evaluate(inputs EvalInputs) (Snapshot, EvalReport) {
 	}
 
 	return Snapshot{values: values}, report
+}
+
+func lookupConfigOverride(cfg gh.Config, scope Scope, activeConfigHost, activeHost, key string) (string, bool) {
+	if scope == ScopeActiveAccount {
+		if val, ok := cfg.GetForHost(activeConfigHost, key).Value(); ok && strings.TrimSpace(val) != "" {
+			return val, true
+		}
+		if activeHost != activeConfigHost {
+			if val, ok := cfg.GetForHost(activeHost, key).Value(); ok && strings.TrimSpace(val) != "" {
+				return val, true
+			}
+		}
+	}
+
+	entry, ok := cfg.GetOrDefault("", key).Value()
+	if ok && entry.Source == gh.ConfigUserProvided && strings.TrimSpace(entry.Value) != "" {
+		return entry.Value, true
+	}
+	return "", false
 }
 
 func parseBoolOverride(raw string) (bool, bool) {

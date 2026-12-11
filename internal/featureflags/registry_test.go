@@ -87,11 +87,26 @@ func TestNewRegistryValidation(t *testing.T) {
 func TestRegistryEvaluatePrecedenceAndScopes(t *testing.T) {
 	acctA := featureflags.AccountKey{Host: "github.com", User: "alice"}
 	acctB := featureflags.AccountKey{Host: "tenant.ghe.com", User: "bob"}
+	acctAcme := featureflags.AccountKey{Host: "acme.ghe.com", User: "bob"}
 
 	mockConfigWithEntry := func(wantHost, wantKey string, entry o.Option[gh.ConfigEntry]) gh.Config {
 		m := &ghmock.ConfigMock{}
+		m.GetForHostFunc = func(hostname, key string) o.Option[string] {
+			if wantHost != "" && hostname == wantHost && key == wantKey {
+				if e, ok := entry.Value(); ok && e.Source == gh.ConfigUserProvided {
+					return o.Some(e.Value)
+				}
+			}
+			return o.None[string]()
+		}
 		m.GetOrDefaultFunc = func(hostname, key string) o.Option[gh.ConfigEntry] {
-			if hostname == wantHost && key == wantKey {
+			if key != wantKey {
+				return o.None[gh.ConfigEntry]()
+			}
+			if wantHost == "" {
+				return entry
+			}
+			if e, ok := entry.Value(); ok && e.Source == gh.ConfigDefaultProvided {
 				return entry
 			}
 			return o.None[gh.ConfigEntry]()
@@ -219,6 +234,176 @@ func TestRegistryEvaluatePrecedenceAndScopes(t *testing.T) {
 			},
 			wantEnabled:     false,
 			wantNeedsActive: false,
+		},
+		{
+			name: "canonical host config disabled overrides global enabled when exact host omits key",
+			def: featureflags.Definition{
+				Name:      "feature_x",
+				Remote:    true,
+				ConfigKey: "feature_x",
+			},
+			inputs: featureflags.EvalInputs{
+				LookupEnv: envMap(nil),
+				Config: config.NewMockConfigFromString(`feature_x: enabled
+hosts:
+  api.acme.ghe.com:
+    user: bob
+  acme.ghe.com:
+    feature_x: disabled
+`),
+				ActiveConfigHost: "api.acme.ghe.com",
+				ActiveHost:       "acme.ghe.com",
+				ActiveAccount:    &acctAcme,
+				RemoteFlags:      map[featureflags.AccountKey]map[string]bool{acctAcme: {"feature_x": true}},
+			},
+			wantEnabled:     false,
+			wantNeedsActive: false,
+		},
+		{
+			name: "exact host config enabled overrides canonical host disabled and global disabled",
+			def: featureflags.Definition{
+				Name:      "feature_x",
+				Remote:    true,
+				ConfigKey: "feature_x",
+			},
+			inputs: featureflags.EvalInputs{
+				LookupEnv: envMap(nil),
+				Config: config.NewMockConfigFromString(`feature_x: disabled
+hosts:
+  api.acme.ghe.com:
+    feature_x: enabled
+  acme.ghe.com:
+    feature_x: disabled
+`),
+				ActiveConfigHost: "api.acme.ghe.com",
+				ActiveHost:       "acme.ghe.com",
+				ActiveAccount:    &acctAcme,
+				RemoteFlags:      map[featureflags.AccountKey]map[string]bool{acctAcme: {"feature_x": false}},
+			},
+			wantEnabled:     true,
+			wantNeedsActive: false,
+		},
+		{
+			name: "global config enabled applies when neither exact nor canonical host sets key",
+			def: featureflags.Definition{
+				Name:      "feature_x",
+				Remote:    true,
+				ConfigKey: "feature_x",
+			},
+			inputs: featureflags.EvalInputs{
+				LookupEnv: envMap(nil),
+				Config: config.NewMockConfigFromString(`feature_x: enabled
+hosts:
+  api.acme.ghe.com:
+    user: bob
+  acme.ghe.com:
+    user: bob
+`),
+				ActiveConfigHost: "api.acme.ghe.com",
+				ActiveHost:       "acme.ghe.com",
+				ActiveAccount:    &acctAcme,
+				RemoteFlags:      map[featureflags.AccountKey]map[string]bool{acctAcme: {"feature_x": false}},
+			},
+			wantEnabled:     true,
+			wantNeedsActive: false,
+		},
+		{
+			name: "whitespace exact host value falls through to canonical host config",
+			def: featureflags.Definition{
+				Name:      "feature_x",
+				Remote:    true,
+				ConfigKey: "feature_x",
+			},
+			inputs: featureflags.EvalInputs{
+				LookupEnv: envMap(nil),
+				Config: config.NewMockConfigFromString(`feature_x: enabled
+hosts:
+  api.acme.ghe.com:
+    feature_x: "   "
+  acme.ghe.com:
+    feature_x: disabled
+`),
+				ActiveConfigHost: "api.acme.ghe.com",
+				ActiveHost:       "acme.ghe.com",
+				ActiveAccount:    &acctAcme,
+				RemoteFlags:      map[featureflags.AccountKey]map[string]bool{acctAcme: {"feature_x": true}},
+			},
+			wantEnabled:     false,
+			wantNeedsActive: false,
+		},
+		{
+			name: "blank exact and canonical host values fall through to global config",
+			def: featureflags.Definition{
+				Name:      "feature_x",
+				Remote:    true,
+				ConfigKey: "feature_x",
+			},
+			inputs: featureflags.EvalInputs{
+				LookupEnv: envMap(nil),
+				Config: config.NewMockConfigFromString(`feature_x: enabled
+hosts:
+  api.acme.ghe.com:
+    feature_x: "   "
+  acme.ghe.com:
+    feature_x: ""
+`),
+				ActiveConfigHost: "api.acme.ghe.com",
+				ActiveHost:       "acme.ghe.com",
+				ActiveAccount:    &acctAcme,
+				RemoteFlags:      map[featureflags.AccountKey]map[string]bool{acctAcme: {"feature_x": false}},
+			},
+			wantEnabled:     true,
+			wantNeedsActive: false,
+		},
+		{
+			name: "invalid exact host value warns and does not fall through to canonical or global config",
+			def: featureflags.Definition{
+				Name:      "feature_x",
+				Remote:    true,
+				ConfigKey: "feature_x",
+			},
+			inputs: featureflags.EvalInputs{
+				LookupEnv: envMap(nil),
+				Config: config.NewMockConfigFromString(`feature_x: disabled
+hosts:
+  api.acme.ghe.com:
+    feature_x: maybe
+  acme.ghe.com:
+    feature_x: disabled
+`),
+				ActiveConfigHost: "api.acme.ghe.com",
+				ActiveHost:       "acme.ghe.com",
+				ActiveAccount:    &acctAcme,
+				RemoteFlags:      map[featureflags.AccountKey]map[string]bool{acctAcme: {"feature_x": true}},
+			},
+			wantEnabled:       true,
+			wantNeedsActive:   true,
+			wantWarningSubstr: `ignoring invalid boolean value "maybe" for config key feature_x`,
+		},
+		{
+			name: "invalid canonical host value warns and does not fall through to global config",
+			def: featureflags.Definition{
+				Name:      "feature_x",
+				Remote:    true,
+				ConfigKey: "feature_x",
+			},
+			inputs: featureflags.EvalInputs{
+				LookupEnv: envMap(nil),
+				Config: config.NewMockConfigFromString(`feature_x: disabled
+hosts:
+  api.acme.ghe.com:
+    user: bob
+  acme.ghe.com:
+    feature_x: bogus
+`),
+				ActiveConfigHost: "api.acme.ghe.com",
+				ActiveHost:       "acme.ghe.com",
+				ActiveAccount:    &acctAcme,
+				RemoteFlags:      map[featureflags.AccountKey]map[string]bool{acctAcme: {"feature_x": true}},
+			},
+			wantEnabled:       true,
+			wantNeedsActive:   true,
+			wantWarningSubstr: `ignoring invalid boolean value "bogus" for config key feature_x`,
 		},
 		{
 			name: "remote-only flag ignores local env and config controls",

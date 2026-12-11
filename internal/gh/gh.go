@@ -37,6 +37,10 @@ type ConfigEntry struct {
 type Config interface {
 	// GetOrDefault provides primitive access for fetching configuration values, optionally scoped by host.
 	GetOrDefault(hostname string, key string) o.Option[ConfigEntry]
+	// GetForHost retrieves a user-provided configuration value stored directly
+	// under hosts.<hostname>, without falling back to top-level configuration or
+	// application defaults.
+	GetForHost(hostname string, key string) o.Option[string]
 	// Set provides primitive access for setting configuration values, optionally scoped by host.
 	Set(hostname string, key string, value string)
 

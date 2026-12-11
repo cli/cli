@@ -249,4 +249,23 @@ func TestResolveAccounts(t *testing.T) {
 			{Host: "github.com", User: "legacy-user"},
 		}, resolved.AnyAccounts)
 	})
+
+	t.Run("preserves exact ActiveConfigHost when active user lives under canonical host", func(t *testing.T) {
+		cfg, _ := config.NewIsolatedTestConfig(t, `hosts:
+  acme.ghe.com:
+    user: bob
+    users:
+      bob: {}
+  api.acme.ghe.com:
+    feature_x: disabled
+`)
+		t.Setenv("GH_HOST", "api.acme.ghe.com")
+
+		resolved := featureflags.ResolveAccounts(cfg, func(string) (string, bool) { return "", false })
+		assert.Equal(t, "api.acme.ghe.com", resolved.ActiveConfigHost)
+		assert.Equal(t, "acme.ghe.com", resolved.ActiveHost)
+		require.NotNil(t, resolved.ActiveAccount)
+		assert.Equal(t, featureflags.AccountKey{Host: "acme.ghe.com", User: "bob"}, *resolved.ActiveAccount)
+		assert.Equal(t, "acme.ghe.com", resolved.RawHostFor(*resolved.ActiveAccount))
+	})
 }
