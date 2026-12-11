@@ -64,11 +64,8 @@ type cfg struct {
 }
 
 func (c *cfg) get(hostname, key string) o.Option[string] {
-	if hostname != "" {
-		val, err := c.cfg.Get([]string{hostsKey, hostname, key})
-		if err == nil {
-			return o.Some(val)
-		}
+	if val := c.GetForHost(hostname, key); val.IsSome() {
+		return val
 	}
 
 	val, err := c.cfg.Get([]string{key})
@@ -77,6 +74,22 @@ func (c *cfg) get(hostname, key string) o.Option[string] {
 	}
 
 	return o.None[string]()
+}
+
+// GetForHost retrieves a user-provided configuration value stored directly
+// under hosts.<hostname>, without falling back to top-level configuration or
+// application defaults.
+func (c *cfg) GetForHost(hostname, key string) o.Option[string] {
+	if hostname == "" {
+		return o.None[string]()
+	}
+
+	val, err := c.cfg.Get([]string{hostsKey, hostname, key})
+	if err != nil {
+		return o.None[string]()
+	}
+
+	return o.Some(val)
 }
 
 func (c *cfg) GetOrDefault(hostname, key string) o.Option[gh.ConfigEntry] {
@@ -444,6 +457,24 @@ func (c *AuthConfig) TokenFromKeyringForUser(hostname, username string) (string,
 	}
 
 	return keyring.Get(keyringServiceName(hostname), username)
+}
+
+// HostOAuthToken returns the insecure oauth_token stored directly under
+// hosts.<hostname> in config, without consulting environment variables,
+// encrypted storage, or top-level oauth_token.
+func (c *AuthConfig) HostOAuthToken(hostname string) (string, bool) {
+	if hostname == "" || c.cfg == nil {
+		return "", false
+	}
+	token, err := c.cfg.Get([]string{hostsKey, hostname, oauthTokenKey})
+	if err != nil {
+		return "", false
+	}
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return "", false
+	}
+	return token, true
 }
 
 // ActiveUser will retrieve the username for the active user at the given hostname.

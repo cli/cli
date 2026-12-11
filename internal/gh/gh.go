@@ -37,6 +37,10 @@ type ConfigEntry struct {
 type Config interface {
 	// GetOrDefault provides primitive access for fetching configuration values, optionally scoped by host.
 	GetOrDefault(hostname string, key string) o.Option[ConfigEntry]
+	// GetForHost retrieves a user-provided configuration value stored directly
+	// under hosts.<hostname>, without falling back to top-level configuration or
+	// application defaults.
+	GetForHost(hostname string, key string) o.Option[string]
 	// Set provides primitive access for setting configuration values, optionally scoped by host.
 	Set(hostname string, key string, value string)
 
@@ -258,6 +262,11 @@ type AuthConfig interface {
 	// An empty username will return an error because the potential to return the currently active token under
 	// surprising cases is just too high to risk compared to the utility of having the function being smart.
 	TokenFromKeyringForUser(hostname, username string) (token string, err error)
+
+	// HostOAuthToken returns the insecure oauth_token stored directly under
+	// hosts.<hostname> in config, without consulting environment variables,
+	// encrypted storage, or top-level oauth_token.
+	HostOAuthToken(hostname string) (token string, found bool)
 
 	// ActiveUser will retrieve the username for the active user at the given hostname.
 	//

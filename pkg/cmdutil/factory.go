@@ -6,6 +6,7 @@ import (
 	"github.com/cli/cli/v2/context"
 	"github.com/cli/cli/v2/git"
 	"github.com/cli/cli/v2/internal/browser"
+	"github.com/cli/cli/v2/internal/featureflags"
 	"github.com/cli/cli/v2/internal/gh"
 	"github.com/cli/cli/v2/internal/gh/ghtelemetry"
 	"github.com/cli/cli/v2/internal/ghrepo"
@@ -18,6 +19,10 @@ type Factory struct {
 	AppVersion     string
 	ExecutablePath string
 	InvokingAgent  string
+
+	// FeatureFlags holds an immutable snapshot of client-side feature flags
+	// evaluated before command construction. Its zero value disables every flag.
+	FeatureFlags featureflags.Snapshot
 
 	Browser           browser.Browser
 	ExtensionManager  extensions.ExtensionManager
