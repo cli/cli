@@ -170,3 +170,26 @@ func (r *ResolvedRemotes) RemoteForRepo(repo ghrepo.Interface) (*Remote, error) 
 	}
 	return nil, errors.New("not found")
 }
+
+// RemoteWithNetworkRepo finds the git remote that points to a repository only
+// if the network lookup also found that repository.
+func (r *ResolvedRemotes) RemoteWithNetworkRepo(repo ghrepo.Interface) (*Remote, error) {
+	remote, err := r.RemoteForRepo(repo)
+	if err != nil {
+		return nil, err
+	}
+	if r.network == nil {
+		if err := resolveNetwork(r, 0); err != nil {
+			return nil, err
+		}
+	}
+	for i, candidate := range r.remotes {
+		if candidate == remote {
+			if i < len(r.network.Repositories) && r.network.Repositories[i] != nil {
+				return remote, nil
+			}
+			return nil, errors.New("not found")
+		}
+	}
+	return nil, errors.New("not found")
+}

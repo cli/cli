@@ -388,6 +388,28 @@ func TestDefaultRun(t *testing.T) {
 			errMsg:  "none of the git remotes correspond to a valid remote repository",
 		},
 		{
+			name: "non-interactive mode moved repo with missing network result",
+			opts: SetDefaultOptions{Repo: ghrepo.New("OWNER", "MOVED")},
+			remotes: []*context.Remote{
+				{
+					Remote: &git.Remote{Name: "origin"},
+					Repo:   ghrepo.New("OWNER", "MOVED"),
+				},
+				{
+					Remote: &git.Remote{Name: "upstream"},
+					Repo:   ghrepo.New("OWNER", "OTHER"),
+				},
+			},
+			httpStubs: func(reg *httpmock.Registry) {
+				reg.Register(
+					httpmock.GraphQL(`query RepositoryNetwork\b`),
+					httpmock.StringResponse(`{"data":{"repo_000":{"name":"OTHER","owner":{"login":"OWNER"}},"repo_001":null}}`),
+				)
+			},
+			wantErr: true,
+			errMsg:  "OWNER/MOVED does not correspond to any git remotes",
+		},
+		{
 			name: "non-interactive mode moved repo selected by remote url",
 			tty:  true,
 			opts: SetDefaultOptions{Repo: ghrepo.New("OWNER", "MOVED")},
