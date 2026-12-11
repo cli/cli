@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/cli/cli/v2/context"
 	"github.com/cli/cli/v2/git"
@@ -33,8 +34,8 @@ func (rr *remoteResolver) Resolver() func() (context.Remotes, error) {
 
 		gitRemotes, err := rr.readRemotes()
 		if err != nil {
-			rr.remotesError = err
-			return nil, err
+			rr.remotesError = notARepositoryError(err)
+			return nil, rr.remotesError
 		}
 		if len(gitRemotes) == 0 {
 			rr.remotesError = errors.New("no git remotes found")
@@ -97,4 +98,16 @@ func (rr *remoteResolver) Resolver() func() (context.Remotes, error) {
 
 func isHostEnv(src string) bool {
 	return src == GH_HOST
+}
+
+// notARepositoryError names the flag that supplies a repository when git cannot
+// find one. A directory that is not a checkout otherwise surfaces only git's
+// "not a git repository" line, which does not say that --repo or GH_REPO works
+// outside a checkout. Other git failures are returned unchanged.
+func notARepositoryError(err error) error {
+	var gitErr *git.GitError
+	if errors.As(err, &gitErr) && strings.Contains(gitErr.Stderr, "not a git repository") {
+		return fmt.Errorf("current directory is not a git repository, so no repository could be determined: %w\npass --repo owner/name or set GH_REPO", err)
+	}
+	return err
 }

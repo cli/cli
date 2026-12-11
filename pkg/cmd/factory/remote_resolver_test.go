@@ -376,6 +376,50 @@ func Test_remoteResolver_Caching(t *testing.T) {
 	})
 }
 
+func TestRemoteResolverNotAGitRepositoryNamesRepoFlag(t *testing.T) {
+	// Given git reports the working directory is not a repository
+	rr := &remoteResolver{
+		readRemotes: func() (git.RemoteSet, error) {
+			return nil, &git.GitError{
+				ExitCode: 128,
+				Stderr:   "fatal: not a git repository (or any of the parent directories): .git",
+			}
+		},
+		getConfig: func() (gh.Config, error) {
+			t.Fatal("config must not be read when the directory is not a git repository")
+			return nil, nil
+		},
+	}
+
+	// When the repository is resolved
+	remotes, err := rr.Resolver()()
+
+	// Then the error still fails, and names the flag that supplies the repository
+	require.Error(t, err)
+	require.Nil(t, remotes)
+	// The current failure is exactly git's line. That text must not be the whole error.
+	assert.NotEqual(t, "failed to run git: fatal: not a git repository (or any of the parent directories): .git", err.Error())
+	assert.Contains(t, err.Error(), "--repo")
+	assert.Contains(t, err.Error(), "GH_REPO")
+	var gitErr *git.GitError
+	require.ErrorAs(t, err, &gitErr)
+}
+
+func TestRemoteResolverOtherGitErrorUnchanged(t *testing.T) {
+	gitErr := &git.GitError{ExitCode: 1, Stderr: "fatal: bad config"}
+	rr := &remoteResolver{
+		readRemotes: func() (git.RemoteSet, error) {
+			return nil, gitErr
+		},
+	}
+
+	remotes, err := rr.Resolver()()
+
+	require.ErrorIs(t, err, gitErr)
+	require.Nil(t, remotes)
+	assert.NotContains(t, err.Error(), "--repo")
+}
+
 func mapRemotesToNames(remotes context.Remotes) []string {
 	names := make([]string, len(remotes))
 	for i, r := range remotes {
