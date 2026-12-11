@@ -178,17 +178,6 @@ func (r *ResolvedRemotes) RemoteWithNetworkRepo(repo ghrepo.Interface) (*Remote,
 	if err != nil {
 		return nil, err
 	}
-	if r.network == nil {
-		if err := resolveNetwork(r, 0); err != nil {
-			return nil, err
-		}
-	}
-	for i, candidate := range r.remotes {
-		if candidate == remote && i < len(r.network.Repositories) && r.network.Repositories[i] != nil {
-			return remote, nil
-		}
-	}
-
 	network, err := api.RepoNetwork(r.apiClient, []ghrepo.Interface{remote})
 	if err != nil {
 		return nil, err

@@ -403,8 +403,12 @@ func TestDefaultRun(t *testing.T) {
 			},
 			httpStubs: func(reg *httpmock.Registry) {
 				reg.Register(
-					httpmock.GraphQL(`query RepositoryNetwork\b`),
+					httpmock.GraphQL(`(?s)repo_000.*repo_001`),
 					httpmock.StringResponse(`{"data":{"repo_000":null,"repo_001":{"name":"NEW","owner":{"login":"OWNER"}}}}`),
+				)
+				reg.Register(
+					httpmock.GraphQL(`(?s)repo_000`),
+					httpmock.StringResponse(`{"data":{"repo_000":{"name":"NEW","owner":{"login":"OWNER"}}}}`),
 				)
 			},
 			gitStubs: func(cs *run.CommandStubber) {
@@ -449,6 +453,10 @@ func TestDefaultRun(t *testing.T) {
 				},
 			},
 			httpStubs: func(reg *httpmock.Registry) {
+				reg.Register(
+					httpmock.GraphQL(`query RepositoryNetwork\b`),
+					httpmock.StringResponse(`{"data":{"repo_000":{"name":"NEW","owner":{"login":"OWNER"}}}}`),
+				)
 				reg.Register(
 					httpmock.GraphQL(`query RepositoryNetwork\b`),
 					httpmock.StringResponse(`{"data":{"repo_000":{"name":"NEW","owner":{"login":"OWNER"}}}}`),
