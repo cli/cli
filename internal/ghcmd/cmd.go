@@ -21,6 +21,7 @@ import (
 	"github.com/cli/cli/v2/internal/build"
 	"github.com/cli/cli/v2/internal/ci"
 	"github.com/cli/cli/v2/internal/config"
+	"github.com/cli/cli/v2/internal/featureflags"
 	"github.com/cli/cli/v2/internal/gh"
 	"github.com/cli/cli/v2/internal/gh/ghtelemetry"
 	"github.com/cli/cli/v2/internal/telemetry"
@@ -32,6 +33,7 @@ import (
 	"github.com/cli/cli/v2/pkg/iostreams"
 	"github.com/cli/cli/v2/utils"
 	ghauth "github.com/cli/go-gh/v2/pkg/auth"
+	ghConfig "github.com/cli/go-gh/v2/pkg/config"
 	xcolor "github.com/cli/go-gh/v2/pkg/x/color"
 	"github.com/cli/safeexec"
 	"github.com/mgutz/ansi"
@@ -39,6 +41,8 @@ import (
 )
 
 type exitCode int
+
+var newCmdRoot = root.NewCmdRoot
 
 const (
 	exitOK      exitCode = 0
@@ -49,9 +53,14 @@ const (
 )
 
 func Main() exitCode {
+	if isFeatureFlagRefreshWorker(os.Args, os.LookupEnv) {
+		return runFeatureFlagRefreshWorkerMain(os.Stderr)
+	}
+
 	buildDate := build.Date
 	buildVersion := build.Version
 	hasDebug, _ := utils.IsDebugEnabled()
+	hasGHDebug := isGHDebugEnabled(os.LookupEnv)
 	invokingAgent := agents.Detect()
 
 	cfg, cfgErr := config.NewConfig()
@@ -143,6 +152,34 @@ func Main() exitCode {
 	cmdFactory := factory.New(buildVersion, string(invokingAgent), cfgFunc, ioStreams, ghExecutablePath, telemetryService)
 
 	ctx := context.Background()
+	skipFeatureFlagRefresh := len(os.Args) > 1 && os.Args[1] == "send-telemetry"
+	featureFlagCfg := cfg
+	if cfgErr != nil {
+		featureFlagCfg = nil
+	}
+	featureFlagSnapshot, featureFlagWarnings, featureFlagErr := loadFeatureFlagSnapshot(featureFlagStartupOptions{
+		registry:     featureFlagRegistry(),
+		cfg:          featureFlagCfg,
+		cacheDir:     ghConfig.CacheDir(),
+		serverURL:    os.Getenv(featureflags.ServerURLEnvVar),
+		skipRefresh:  skipFeatureFlagRefresh,
+		lookupEnv:    os.LookupEnv,
+		now:          time.Now,
+		beginRefresh: featureflags.BeginRefresh,
+		startRefresh: func(attemptID string) error {
+			return startFeatureFlagRefresh(cmdFactory.ExecutablePath, attemptID)
+		},
+	})
+	cmdFactory.FeatureFlags = featureFlagSnapshot
+	if hasGHDebug {
+		for _, warning := range featureFlagWarnings {
+			fmt.Fprintf(stderr, "warning: feature flags: %s\n", warning)
+		}
+		if featureFlagErr != nil {
+			fmt.Fprintf(stderr, "warning: feature flag startup failed: %v\n", featureFlagErr)
+		}
+	}
+
 	updateCtx, updateCancel := context.WithCancel(ctx)
 	defer updateCancel()
 	updateMessageChan := make(chan *update.ReleaseInfo)
@@ -175,7 +212,7 @@ func Main() exitCode {
 		cobra.MousetrapHelpText = ""
 	}
 
-	rootCmd, err := root.NewCmdRoot(cmdFactory, telemetryService, buildVersion, buildDate)
+	rootCmd, err := newCmdRoot(cmdFactory, telemetryService, buildVersion, buildDate)
 	if err != nil {
 		fmt.Fprintf(stderr, "failed to create root command: %s\n", err)
 		return exitError
