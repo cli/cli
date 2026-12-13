@@ -82,6 +82,19 @@ func TestCommitExportData(t *testing.T) {
 			},
 			output: `{"author":{"id":"","is_bot":true,"login":"app/foo","type":"","url":""},"commit":{"author":{"date":"2021-02-27T11:30:00Z","email":"","name":"Foo"},"comment_count":0,"committer":{"date":"2021-02-28T12:30:00Z","email":"","name":"Bar"},"message":"test message","tree":{"sha":""}},"committer":{"id":"123","is_bot":false,"login":"bar","type":"","url":""},"sha":"8dd03144ffdc6c0d"}`,
 		},
+		{
+			name:   "detects a bot commit author from its REST type",
+			fields: []string{"author"},
+			commit: Commit{
+				Author: User{Login: "dependabot[bot]", ID: "MDM6Qm90NDk2OTkzMzM=", Type: "Bot"},
+				Info: CommitInfo{
+					Author: CommitUser{Date: authoredAt, Name: "dependabot[bot]"},
+					Message: "test message",
+				},
+				Sha: "8dd03144ffdc6c0d",
+			},
+			output: `{"author":{"id":"MDM6Qm90NDk2OTkzMzM=","is_bot":true,"login":"app/dependabot","type":"Bot","url":""}}`,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -141,7 +154,7 @@ func TestIssueExportData(t *testing.T) {
 			name:   "exports requested fields",
 			fields: []string{"assignees", "body", "commentsCount", "labels", "isLocked", "repository", "title", "updatedAt"},
 			issue: Issue{
-				Assignees:     []User{{Login: "test", ID: "123"}, {Login: "foo"}},
+				Assignees:     []User{{Login: "test", ID: "123", Type: "User"}, {Login: "foo"}, {Login: "dependabot[bot]", ID: "MDM6Qm90NDk2OTkzMzM=", Type: "Bot"}},
 				Body:          "body",
 				CommentsCount: 1,
 				Labels:        []Label{{Name: "label1"}, {Name: "label2"}},
@@ -150,7 +163,7 @@ func TestIssueExportData(t *testing.T) {
 				Title:         "title",
 				UpdatedAt:     updatedAt,
 			},
-			output: `{"assignees":[{"id":"123","is_bot":false,"login":"test","type":"","url":""},{"id":"","is_bot":true,"login":"app/foo","type":"","url":""}],"body":"body","commentsCount":1,"isLocked":true,"labels":[{"color":"","description":"","id":"","name":"label1"},{"color":"","description":"","id":"","name":"label2"}],"repository":{"name":"repo","nameWithOwner":"owner/repo"},"title":"title","updatedAt":"2021-02-28T12:30:00Z"}`,
+			output: `{"assignees":[{"id":"123","is_bot":false,"login":"test","type":"User","url":""},{"id":"","is_bot":true,"login":"app/foo","type":"","url":""},{"id":"MDM6Qm90NDk2OTkzMzM=","is_bot":true,"login":"app/dependabot","type":"Bot","url":""}],"body":"body","commentsCount":1,"isLocked":true,"labels":[{"color":"","description":"","id":"","name":"label1"},{"color":"","description":"","id":"","name":"label2"}],"repository":{"name":"repo","nameWithOwner":"owner/repo"},"title":"title","updatedAt":"2021-02-28T12:30:00Z"}`,
 		},
 		{
 			name:   "state when issue",

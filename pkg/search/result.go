@@ -261,14 +261,18 @@ func (u User) IsBot() bool {
 	// copied from api/queries_issue.go
 	// would ideally be shared, but it would require coordinating a "user"
 	// abstraction in a bunch of places.
-	return u.ID == ""
+	// Search results are decoded from the REST API, where bot accounts do
+	// carry an ID, so their type is the only reliable signal there.
+	return u.Type == "Bot" || u.ID == ""
 }
 
 func (u User) ExportData() map[string]any {
 	isBot := u.IsBot()
 	login := u.Login
 	if isBot {
-		login = "app/" + login
+		// REST search logins for bots carry a "[bot]" suffix; normalize to the
+		// bare app login reported by the GraphQL queries, e.g. "app/dependabot".
+		login = "app/" + strings.TrimSuffix(login, "[bot]")
 	}
 	return map[string]any{
 		"id":     u.ID,
