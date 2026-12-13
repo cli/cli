@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strconv"
+	"strings"
 
 	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/git"
@@ -62,12 +64,32 @@ func NewCmdClose(f *cmdutil.Factory, runF func(*CloseOptions) error) *cobra.Comm
 	return cmd
 }
 
+// isBranchSelector reports whether the selector names a branch rather than a
+// single pull request. A number or a URL always identifies one pull request.
+func isBranchSelector(selector string) bool {
+	if _, err := strconv.Atoi(strings.TrimPrefix(selector, "#")); err == nil {
+		return false
+	}
+	if _, _, _, err := shared.ParseURL(selector); err == nil {
+		return false
+	}
+	return true
+}
+
 func closeRun(opts *CloseOptions) error {
 	cs := opts.IO.ColorScheme()
 
 	findOptions := shared.FindOptions{
 		Selector: opts.SelectorArg,
 		Fields:   []string{"state", "number", "title", "isCrossRepository", "headRefName"},
+	}
+	// A branch name can also match an older pull request that is already
+	// closed, and then the command reports it as closed and --delete-branch
+	// never runs. Only an open pull request can be closed, so a branch
+	// selector looks at open pull requests only, and reports when there is
+	// none. See https://github.com/cli/cli/issues/15319
+	if isBranchSelector(opts.SelectorArg) {
+		findOptions.States = []string{"OPEN"}
 	}
 	pr, baseRepo, err := opts.Finder.Find(findOptions)
 	if err != nil {

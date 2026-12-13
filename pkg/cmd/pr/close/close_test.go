@@ -2,6 +2,7 @@ package close
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -102,6 +103,59 @@ func TestNoArgs(t *testing.T) {
 	_, err := runCommand(http, true, "")
 
 	assert.EqualError(t, err, "cannot close pull request: number, url, or branch required")
+}
+
+type recordingFinder struct {
+	opts shared.FindOptions
+	err  error
+}
+
+func (f *recordingFinder) Find(opts shared.FindOptions) (*api.PullRequest, ghrepo.Interface, error) {
+	f.opts = opts
+	return nil, nil, f.err
+}
+
+func TestPrClose_branchSelectorLooksUpOpenPullRequestsOnly(t *testing.T) {
+	tests := []struct {
+		name     string
+		selector string
+		want     []string
+	}{
+		{name: "number", selector: "96"},
+		{name: "number with hash", selector: "#96"},
+		{name: "url", selector: "https://github.com/OWNER/REPO/pull/96"},
+		{name: "branch", selector: "feature", want: []string{"OPEN"}},
+		{name: "qualified branch", selector: "OWNER:feature", want: []string{"OPEN"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ios, _, _, _ := iostreams.Test()
+			finder := &recordingFinder{err: errors.New("stop")}
+
+			err := closeRun(&CloseOptions{
+				IO:          ios,
+				SelectorArg: tt.selector,
+				Finder:      finder,
+			})
+
+			assert.EqualError(t, err, "stop")
+			assert.Equal(t, tt.want, finder.opts.States)
+		})
+	}
+}
+
+func TestPrClose_branchSelectorNoOpenPullRequest(t *testing.T) {
+	http := &httpmock.Registry{}
+	defer http.Verify(t)
+
+	baseRepo, _ := stubPR("OWNER/REPO", "OWNER/REPO:feature")
+	shared.StubFinderForRunCommandStyleTests(t, "feature", nil, baseRepo)
+
+	output, err := runCommand(http, true, "feature --delete-branch")
+	assert.EqualError(t, err, "no pull requests found")
+	assert.Equal(t, "", output.String())
+	assert.Equal(t, "", output.Stderr())
 }
 
 func TestPrClose(t *testing.T) {
