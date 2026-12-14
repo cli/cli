@@ -81,6 +81,13 @@ func TestStandardSearchString(t *testing.T) {
 			out: `"embedded \"quoted\" phrase" "\"unmatched"`,
 		},
 		{
+			name: "quotes control whitespace in quoted keywords",
+			query: Query{
+				Keywords: []string{"\"format\tkeywords\""},
+			},
+			out: `"\"format\tkeywords\""`,
+		},
+		{
 			name: "quotes keywords that are qualifiers",
 			query: Query{
 				Keywords: []string{"quote:keywords", "quote:multiword keywords"},
@@ -178,6 +185,13 @@ func TestAdvancedIssueSearchString(t *testing.T) {
 				Keywords: []string{`embedded "quoted" phrase`, `"unmatched`},
 			},
 			out: `"embedded \"quoted\" phrase" "\"unmatched"`,
+		},
+		{
+			name: "quotes control whitespace in quoted keywords",
+			query: Query{
+				Keywords: []string{"\"format\tkeywords\""},
+			},
+			out: `"\"format\tkeywords\""`,
 		},
 		{
 			name: "quotes keywords that are qualifiers",
