@@ -1,6 +1,7 @@
 package search
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -59,6 +60,27 @@ func TestStandardSearchString(t *testing.T) {
 			out: `"quote keywords"`,
 		},
 		{
+			name: "preserves a quoted keyword",
+			query: Query{
+				Keywords: []string{`"formatKeywords"`},
+			},
+			out: `"formatKeywords"`,
+		},
+		{
+			name: "preserves a quoted phrase",
+			query: Query{
+				Keywords: []string{`"quoted phrase"`},
+			},
+			out: `"quoted phrase"`,
+		},
+		{
+			name: "quotes embedded and unmatched quotes",
+			query: Query{
+				Keywords: []string{`embedded "quoted" phrase`, `"unmatched`},
+			},
+			out: `"embedded \"quoted\" phrase" "\"unmatched"`,
+		},
+		{
 			name: "quotes keywords that are qualifiers",
 			query: Query{
 				Keywords: []string{"quote:keywords", "quote:multiword keywords"},
@@ -73,6 +95,15 @@ func TestStandardSearchString(t *testing.T) {
 				},
 			},
 			out: `topic:"quote qualifier"`,
+		},
+		{
+			name: "quotes quote-bearing qualifier values",
+			query: Query{
+				Qualifiers: Qualifiers{
+					Topic: []string{`"quote qualifier"`},
+				},
+			},
+			out: `topic:"\"quote qualifier\""`,
 		},
 		{
 			name: "respects immutable keywords",
@@ -102,7 +133,10 @@ func TestStandardSearchString(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			keywords := slices.Clone(tt.query.Keywords)
 			assert.Equal(t, tt.out, tt.query.StandardSearchString())
+			assert.Equal(t, tt.out, tt.query.StandardSearchString())
+			assert.Equal(t, keywords, tt.query.Keywords)
 		})
 	}
 }
@@ -125,6 +159,27 @@ func TestAdvancedIssueSearchString(t *testing.T) {
 			out: `"quote keywords"`,
 		},
 		{
+			name: "preserves a quoted keyword",
+			query: Query{
+				Keywords: []string{`"formatKeywords"`},
+			},
+			out: `"formatKeywords"`,
+		},
+		{
+			name: "preserves a quoted phrase",
+			query: Query{
+				Keywords: []string{`"quoted phrase"`},
+			},
+			out: `"quoted phrase"`,
+		},
+		{
+			name: "quotes embedded and unmatched quotes",
+			query: Query{
+				Keywords: []string{`embedded "quoted" phrase`, `"unmatched`},
+			},
+			out: `"embedded \"quoted\" phrase" "\"unmatched"`,
+		},
+		{
 			name: "quotes keywords that are qualifiers",
 			query: Query{
 				Keywords: []string{"quote:keywords", "quote:multiword keywords"},
@@ -139,6 +194,15 @@ func TestAdvancedIssueSearchString(t *testing.T) {
 				},
 			},
 			out: `label:"quote qualifier"`,
+		},
+		{
+			name: "quotes quote-bearing qualifier values",
+			query: Query{
+				Qualifiers: Qualifiers{
+					Topic: []string{`"quote qualifier"`},
+				},
+			},
+			out: `topic:"\"quote qualifier\""`,
 		},
 		{
 			name: "respects immutable keywords",
@@ -233,7 +297,10 @@ func TestAdvancedIssueSearchString(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			keywords := slices.Clone(tt.query.Keywords)
 			assert.Equal(t, tt.out, tt.query.AdvancedIssueSearchString())
+			assert.Equal(t, tt.out, tt.query.AdvancedIssueSearchString())
+			assert.Equal(t, keywords, tt.query.Keywords)
 		})
 	}
 }

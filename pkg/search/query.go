@@ -342,7 +342,11 @@ func formatKeywords(ks []string) []string {
 	for i, k := range ks {
 		before, after, found := strings.Cut(k, ":")
 		if !found {
-			result[i] = quote(k)
+			if strings.HasPrefix(k, `"`) && strings.HasSuffix(k, `"`) && strings.Count(k, `"`) == 2 {
+				result[i] = k
+			} else {
+				result[i] = quote(k)
+			}
 		} else {
 			result[i] = fmt.Sprintf("%s:%s", before, quote(after))
 		}
