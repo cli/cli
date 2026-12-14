@@ -126,7 +126,7 @@ func Test_NewCmdMerge(t *testing.T) {
 		},
 		{
 			name:  "match-head-commit specified",
-			args:  "123 --match-head-commit 555",
+			args:  "123 --match-head-commit 285ed5ab740f53ff6b0b4b629c59a9df23b9c6db",
 			isTTY: true,
 			want: MergeOptions{
 				SelectorArg:             "123",
@@ -137,7 +137,7 @@ func Test_NewCmdMerge(t *testing.T) {
 				MergeStrategyEmpty:      true,
 				Body:                    "",
 				BodySet:                 false,
-				MatchHeadCommit:         "555",
+				MatchHeadCommit:         "285ed5ab740f53ff6b0b4b629c59a9df23b9c6db",
 				AuthorEmail:             "",
 			},
 		},
@@ -156,6 +156,18 @@ func Test_NewCmdMerge(t *testing.T) {
 				BodySet:                 false,
 				AuthorEmail:             "octocat@github.com",
 			},
+		},
+		{
+			name:    "abbreviated match-head-commit",
+			args:    "123 --match-head-commit 285ed5ab7",
+			isTTY:   true,
+			wantErr: `invalid value for --match-head-commit: "285ed5ab7" is not a full 40-character commit SHA`,
+		},
+		{
+			name:    "non-hex match-head-commit",
+			args:    "123 --match-head-commit zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+			isTTY:   true,
+			wantErr: `invalid value for --match-head-commit: "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz" is not a full 40-character commit SHA`,
 		},
 		{
 			name:    "body and body-file flags",
