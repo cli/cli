@@ -13,6 +13,7 @@ description: Use for any GitHub task with `gh`, including issues, PRs, JSON outp
 - **JSON**: Use `--json field1,field2` (empty `--json` lists fields) plus `--jq` or `--template`. On `issue/pr view`, put `comments` inside `--json` instead of passing `--comments`.
 - **Search**: On `gh search`, pass each qualifier as a bare token, never one quoted string; quote only multi-word free text. Use `--app <slug>` or `--author "<slug>[bot]"` for bots.
 - **PR reads**: Use `gh pr diff` or `gh pr view` for read-only inspection; `gh pr checkout` switches branches.
+- **Timeouts**: Never kill `gh` after a short timeout. It may be refreshing an expiring token, and interrupting it can lose the user's credential. If you can't wait, stop waiting but let `gh` finish.
 
 ## References (load on demand)
 
@@ -28,5 +29,5 @@ Read only the matching file under `references/` in this skill's directory before
 | `gh issue artifact` (`list`, `view`, `--version`, `create`, `edit`, `--restore-version`, `delete`, `download`) | [references/issue-artifacts.md](references/issue-artifacts.md) |
 | `gh repo read-file` and `read-dir` (`--ref`, `--output`, `--allow-escape-sequences`) | [references/reading-files.md](references/reading-files.md) |
 | `gh event listen` and `gh event subscription` (waiting for PR reviews, CI, merge, close) | [references/events.md](references/events.md) |
-| `gh auth status --json hosts`, refreshable tokens, `refresh_expired`, `GH_TOKEN`/`GITHUB_TOKEN` | [references/auth.md](references/auth.md) |
+| `gh auth status --json hosts`, refreshable tokens, `refresh_expired`, `GH_TOKEN`/`GITHUB_TOKEN`, timeouts while refreshing | [references/auth.md](references/auth.md) |
 | `gh pr checkout --worktree`, `gh issue develop --checkout --worktree`, `GH_FORCE_TTY`, `NO_COLOR` | [references/other-notes.md](references/other-notes.md) |
