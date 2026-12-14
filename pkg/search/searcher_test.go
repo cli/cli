@@ -63,37 +63,52 @@ func TestSearcherCode(t *testing.T) {
 			},
 		},
 		{
-			name: "searches code with quoted keyword and repository qualifier",
+			name: "searches code with quoted keyword across pages",
 			query: Query{
 				Keywords: []string{`"formatKeywords"`},
 				Kind:     "code",
-				Limit:    10,
+				Limit:    2,
 				Qualifiers: Qualifiers{
 					Repo: []string{"cli/cli"},
 				},
 			},
 			result: CodeResult{
 				IncompleteResults: false,
-				Items:             []Code{{Name: "file.go"}},
-				Total:             1,
+				Items:             []Code{{Name: "file.go"}, {Name: "file2.go"}},
+				Total:             2,
 			},
 			httpStubs: func(reg *httpmock.Registry) {
-				reg.Register(
-					httpmock.QueryMatcher("GET", "search/code", url.Values{
-						"page":     []string{"1"},
-						"per_page": []string{"10"},
-						"q":        []string{`"formatKeywords" repo:cli/cli`},
-					}),
-					httpmock.JSONResponse(map[string]any{
-						"incomplete_results": false,
-						"total_count":        1,
-						"items": []any{
-							map[string]any{
-								"name": "file.go",
-							},
+				firstReq := httpmock.QueryMatcher("GET", "search/code", url.Values{
+					"page":     []string{"1"},
+					"per_page": []string{"2"},
+					"q":        []string{`"formatKeywords" repo:cli/cli`},
+				})
+				firstRes := httpmock.JSONResponse(map[string]any{
+					"incomplete_results": false,
+					"total_count":        2,
+					"items": []any{
+						map[string]any{
+							"name": "file.go",
 						},
-					}),
-				)
+					},
+				})
+				firstRes = httpmock.WithHeader(firstRes, "Link", `<https://api.github.com/search/code?page=2&per_page=2&q=%22formatKeywords%22+repo%3Acli%2Fcli>; rel="next"`)
+				secondReq := httpmock.QueryMatcher("GET", "search/code", url.Values{
+					"page":     []string{"2"},
+					"per_page": []string{"2"},
+					"q":        []string{`"formatKeywords" repo:cli/cli`},
+				})
+				secondRes := httpmock.JSONResponse(map[string]any{
+					"incomplete_results": false,
+					"total_count":        2,
+					"items": []any{
+						map[string]any{
+							"name": "file2.go",
+						},
+					},
+				})
+				reg.Register(firstReq, firstRes)
+				reg.Register(secondReq, secondRes)
 			},
 		},
 		{

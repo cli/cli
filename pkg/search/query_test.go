@@ -1,6 +1,7 @@
 package search
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -59,25 +60,11 @@ func TestStandardSearchString(t *testing.T) {
 			out: `"quote keywords"`,
 		},
 		{
-			name: "preserves quoted keyword",
+			name: "preserves standalone quoted keywords",
 			query: Query{
-				Keywords: []string{`"formatKeywords"`},
+				Keywords: []string{`"formatKeywords"`, `"quote keywords"`, `"foo:bar"`},
 			},
-			out: `"formatKeywords"`,
-		},
-		{
-			name: "preserves quoted phrase",
-			query: Query{
-				Keywords: []string{`"quote keywords"`},
-			},
-			out: `"quote keywords"`,
-		},
-		{
-			name: "preserves quoted keyword with colon",
-			query: Query{
-				Keywords: []string{`"foo:bar"`},
-			},
-			out: `"foo:bar"`,
+			out: `"formatKeywords" "quote keywords" "foo:bar"`,
 		},
 		{
 			name: "quotes empty quoted keyword",
@@ -87,32 +74,18 @@ func TestStandardSearchString(t *testing.T) {
 			out: `"\"\""`,
 		},
 		{
-			name: "quotes keyword with embedded quotes",
+			name: "quotes embedded and unmatched quotes",
 			query: Query{
-				Keywords: []string{`quote "keywords"`},
+				Keywords: []string{`quote "keywords"`, `quote "keywords`},
 			},
-			out: `"quote \"keywords\""`,
+			out: `"quote \"keywords\"" "quote \"keywords"`,
 		},
 		{
-			name: "quotes keyword with unmatched quote",
+			name: "escapes controls and backslashes in quoted keywords",
 			query: Query{
-				Keywords: []string{`quote "keywords`},
+				Keywords: []string{"\"quote\tkeywords\"", "\"quote\\keywords\""},
 			},
-			out: `"quote \"keywords"`,
-		},
-		{
-			name: "escapes control whitespace in quoted keyword",
-			query: Query{
-				Keywords: []string{"\"quote\tkeywords\""},
-			},
-			out: "\"\\\"quote\\tkeywords\\\"\"",
-		},
-		{
-			name: "escapes backslashes in quoted keyword",
-			query: Query{
-				Keywords: []string{"\"quote\\keywords\""},
-			},
-			out: `"\"quote\\keywords\""`,
+			out: "\"\\\"quote\\tkeywords\\\"\" \"\\\"quote\\\\keywords\\\"\"",
 		},
 		{
 			name: "quotes qualifier value with quotes",
@@ -120,6 +93,15 @@ func TestStandardSearchString(t *testing.T) {
 				Keywords: []string{`repo:"cli/cli"`},
 			},
 			out: `repo:"\"cli/cli\""`,
+		},
+		{
+			name: "quotes quote-bearing qualifier values",
+			query: Query{
+				Qualifiers: Qualifiers{
+					Topic: []string{`"quote qualifier"`},
+				},
+			},
+			out: `topic:"\"quote qualifier\""`,
 		},
 		{
 			name: "quotes keywords that are qualifiers",
@@ -165,7 +147,11 @@ func TestStandardSearchString(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.out, tt.query.StandardSearchString())
+			keywords := slices.Clone(tt.query.Keywords)
+			got := tt.query.StandardSearchString()
+			assert.Equal(t, tt.out, got)
+			assert.Equal(t, got, tt.query.StandardSearchString())
+			assert.Equal(t, keywords, tt.query.Keywords)
 		})
 	}
 }
@@ -188,25 +174,11 @@ func TestAdvancedIssueSearchString(t *testing.T) {
 			out: `"quote keywords"`,
 		},
 		{
-			name: "preserves quoted keyword",
+			name: "preserves standalone quoted keywords",
 			query: Query{
-				Keywords: []string{`"formatKeywords"`},
+				Keywords: []string{`"formatKeywords"`, `"quote keywords"`, `"foo:bar"`},
 			},
-			out: `"formatKeywords"`,
-		},
-		{
-			name: "preserves quoted phrase",
-			query: Query{
-				Keywords: []string{`"quote keywords"`},
-			},
-			out: `"quote keywords"`,
-		},
-		{
-			name: "preserves quoted keyword with colon",
-			query: Query{
-				Keywords: []string{`"foo:bar"`},
-			},
-			out: `"foo:bar"`,
+			out: `"formatKeywords" "quote keywords" "foo:bar"`,
 		},
 		{
 			name: "quotes keywords that are qualifiers",
@@ -317,7 +289,11 @@ func TestAdvancedIssueSearchString(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.out, tt.query.AdvancedIssueSearchString())
+			keywords := slices.Clone(tt.query.Keywords)
+			got := tt.query.AdvancedIssueSearchString()
+			assert.Equal(t, tt.out, got)
+			assert.Equal(t, got, tt.query.AdvancedIssueSearchString())
+			assert.Equal(t, keywords, tt.query.Keywords)
 		})
 	}
 }
