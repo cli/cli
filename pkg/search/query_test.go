@@ -73,6 +73,13 @@ func TestStandardSearchString(t *testing.T) {
 			out: `"quote keywords"`,
 		},
 		{
+			name: "preserves quoted keyword with colon",
+			query: Query{
+				Keywords: []string{`"foo:bar"`},
+			},
+			out: `"foo:bar"`,
+		},
+		{
 			name: "quotes empty quoted keyword",
 			query: Query{
 				Keywords: []string{`""`},
@@ -99,6 +106,13 @@ func TestStandardSearchString(t *testing.T) {
 				Keywords: []string{"\"quote\tkeywords\""},
 			},
 			out: "\"\\\"quote\\tkeywords\\\"\"",
+		},
+		{
+			name: "escapes backslashes in quoted keyword",
+			query: Query{
+				Keywords: []string{"\"quote\\keywords\""},
+			},
+			out: `"\"quote\\keywords\""`,
 		},
 		{
 			name: "quotes qualifier value with quotes",
@@ -186,6 +200,13 @@ func TestAdvancedIssueSearchString(t *testing.T) {
 				Keywords: []string{`"quote keywords"`},
 			},
 			out: `"quote keywords"`,
+		},
+		{
+			name: "preserves quoted keyword with colon",
+			query: Query{
+				Keywords: []string{`"foo:bar"`},
+			},
+			out: `"foo:bar"`,
 		},
 		{
 			name: "quotes keywords that are qualifiers",

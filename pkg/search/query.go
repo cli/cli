@@ -340,13 +340,14 @@ func formatQualifiers(qs Qualifiers, formatter func(qualifier string, vs []strin
 func formatKeywords(ks []string) []string {
 	result := make([]string, len(ks))
 	for i, k := range ks {
+		if isQuotedKeyword(k) {
+			result[i] = k
+			continue
+		}
+
 		before, after, found := strings.Cut(k, ":")
 		if !found {
-			if isQuotedKeyword(k) {
-				result[i] = k
-			} else {
-				result[i] = quote(k)
-			}
+			result[i] = quote(k)
 		} else {
 			result[i] = fmt.Sprintf("%s:%s", before, quote(after))
 		}
