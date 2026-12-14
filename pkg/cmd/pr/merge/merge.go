@@ -143,6 +143,10 @@ func NewCmdMerge(f *cmdutil.Factory, runF func(*MergeOptions) error) *cobra.Comm
 				return err
 			}
 
+			if opts.MatchHeadCommit != "" && !isFullCommitSHA(opts.MatchHeadCommit) {
+				return cmdutil.FlagErrorf("invalid value for --match-head-commit: %q is not a full 40-character commit SHA", opts.MatchHeadCommit)
+			}
+
 			if bodyProvided || bodyFileProvided {
 				opts.BodySet = true
 				if bodyFileProvided {
@@ -181,7 +185,7 @@ func NewCmdMerge(f *cmdutil.Factory, runF func(*MergeOptions) error) *cobra.Comm
 	cmd.Flags().BoolVarP(&flagSquash, "squash", "s", false, "Squash the commits into one commit and merge it into the base branch")
 	cmd.Flags().BoolVar(&opts.AutoMergeEnable, "auto", false, "Automatically merge only after necessary requirements are met")
 	cmd.Flags().BoolVar(&opts.AutoMergeDisable, "disable-auto", false, "Disable auto-merge for this pull request")
-	cmd.Flags().StringVar(&opts.MatchHeadCommit, "match-head-commit", "", "Commit `SHA` that the pull request head must match to allow merge")
+	cmd.Flags().StringVar(&opts.MatchHeadCommit, "match-head-commit", "", "Full 40-character commit `SHA` that the pull request head must match to allow merge")
 	cmd.Flags().StringVarP(&opts.AuthorEmail, "author-email", "A", "", "Email `text` for merge commit author")
 	return cmd
 }
@@ -830,4 +834,18 @@ func isImmediatelyMergeable(status string) bool {
 	default:
 		return false
 	}
+}
+
+// isFullCommitSHA reports whether s is a full 40-character hexadecimal
+// commit SHA, as required by the GraphQL expectedHeadOid field.
+func isFullCommitSHA(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	for _, c := range s {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
 }
