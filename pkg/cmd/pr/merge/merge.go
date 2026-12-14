@@ -143,7 +143,7 @@ func NewCmdMerge(f *cmdutil.Factory, runF func(*MergeOptions) error) *cobra.Comm
 				return err
 			}
 
-			if opts.MatchHeadCommit != "" && !isFullCommitSHA(opts.MatchHeadCommit) {
+			if cmd.Flags().Changed("match-head-commit") && !isFullCommitSHA(opts.MatchHeadCommit) {
 				return cmdutil.FlagErrorf("invalid value for --match-head-commit: %q is not a full 40-character commit SHA", opts.MatchHeadCommit)
 			}
 
