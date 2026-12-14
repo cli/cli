@@ -63,6 +63,40 @@ func TestSearcherCode(t *testing.T) {
 			},
 		},
 		{
+			name: "searches code with quoted keyword and repository qualifier",
+			query: Query{
+				Keywords: []string{`"formatKeywords"`},
+				Kind:     "code",
+				Limit:    10,
+				Qualifiers: Qualifiers{
+					Repo: []string{"cli/cli"},
+				},
+			},
+			result: CodeResult{
+				IncompleteResults: false,
+				Items:             []Code{{Name: "file.go"}},
+				Total:             1,
+			},
+			httpStubs: func(reg *httpmock.Registry) {
+				reg.Register(
+					httpmock.QueryMatcher("GET", "search/code", url.Values{
+						"page":     []string{"1"},
+						"per_page": []string{"10"},
+						"q":        []string{`"formatKeywords" repo:cli/cli`},
+					}),
+					httpmock.JSONResponse(map[string]any{
+						"incomplete_results": false,
+						"total_count":        1,
+						"items": []any{
+							map[string]any{
+								"name": "file.go",
+							},
+						},
+					}),
+				)
+			},
+		},
+		{
 			name:  "searches code for enterprise host",
 			host:  "enterprise.com",
 			query: query,

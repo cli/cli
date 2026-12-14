@@ -59,6 +59,41 @@ func TestStandardSearchString(t *testing.T) {
 			out: `"quote keywords"`,
 		},
 		{
+			name: "preserves quoted keyword",
+			query: Query{
+				Keywords: []string{`"formatKeywords"`},
+			},
+			out: `"formatKeywords"`,
+		},
+		{
+			name: "preserves quoted phrase",
+			query: Query{
+				Keywords: []string{`"quote keywords"`},
+			},
+			out: `"quote keywords"`,
+		},
+		{
+			name: "quotes empty quoted keyword",
+			query: Query{
+				Keywords: []string{`""`},
+			},
+			out: `"\"\""`,
+		},
+		{
+			name: "quotes keyword with embedded quotes",
+			query: Query{
+				Keywords: []string{`quote "keywords"`},
+			},
+			out: `"quote \"keywords\""`,
+		},
+		{
+			name: "quotes qualifier value with quotes",
+			query: Query{
+				Keywords: []string{`repo:"cli/cli"`},
+			},
+			out: `repo:"\"cli/cli\""`,
+		},
+		{
 			name: "quotes keywords that are qualifiers",
 			query: Query{
 				Keywords: []string{"quote:keywords", "quote:multiword keywords"},
@@ -121,6 +156,20 @@ func TestAdvancedIssueSearchString(t *testing.T) {
 			name: "quotes keywords",
 			query: Query{
 				Keywords: []string{"quote keywords"},
+			},
+			out: `"quote keywords"`,
+		},
+		{
+			name: "preserves quoted keyword",
+			query: Query{
+				Keywords: []string{`"formatKeywords"`},
+			},
+			out: `"formatKeywords"`,
+		},
+		{
+			name: "preserves quoted phrase",
+			query: Query{
+				Keywords: []string{`"quote keywords"`},
 			},
 			out: `"quote keywords"`,
 		},
