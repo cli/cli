@@ -87,6 +87,20 @@ func TestStandardSearchString(t *testing.T) {
 			out: `"quote \"keywords\""`,
 		},
 		{
+			name: "quotes keyword with unmatched quote",
+			query: Query{
+				Keywords: []string{`quote "keywords`},
+			},
+			out: `"quote \"keywords"`,
+		},
+		{
+			name: "escapes control whitespace in quoted keyword",
+			query: Query{
+				Keywords: []string{"\"quote\tkeywords\""},
+			},
+			out: "\"\\\"quote\\tkeywords\\\"\"",
+		},
+		{
 			name: "quotes qualifier value with quotes",
 			query: Query{
 				Keywords: []string{`repo:"cli/cli"`},

@@ -342,12 +342,21 @@ func formatKeywords(ks []string) []string {
 	for i, k := range ks {
 		before, after, found := strings.Cut(k, ":")
 		if !found {
-			result[i] = quote(k)
+			if isQuotedKeyword(k) {
+				result[i] = k
+			} else {
+				result[i] = quote(k)
+			}
 		} else {
 			result[i] = fmt.Sprintf("%s:%s", before, quote(after))
 		}
 	}
 	return result
+}
+
+func isQuotedKeyword(s string) bool {
+	return len(s) > 2 && s[0] == '"' && s[len(s)-1] == '"' &&
+		strings.Count(s, `"`) == 2 && !strings.ContainsAny(s, "\\\t\r\n")
 }
 
 // CamelToKebab returns a copy of the string s that is converted from camel case form to '-' separated form.
