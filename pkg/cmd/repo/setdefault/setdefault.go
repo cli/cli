@@ -193,8 +193,10 @@ func setDefaultRun(opts *SetDefaultOptions) error {
 			}
 		}
 		if selectedRepo == nil {
-			if remote, _ := resolvedRemotes.RemoteWithNetworkRepo(opts.Repo); remote != nil {
+			if remote, err := resolvedRemotes.RemoteWithNetworkRepo(opts.Repo); err == nil {
 				selectedRepo = remote.Repo
+			} else if !errors.Is(err, context.ErrRemoteNotFound) {
+				return err
 			}
 		}
 		if selectedRepo == nil {

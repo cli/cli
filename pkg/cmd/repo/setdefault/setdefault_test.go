@@ -417,6 +417,32 @@ func TestDefaultRun(t *testing.T) {
 			wantStdout: "✓ Set OWNER/MOVED as the default repository for the current directory\n",
 		},
 		{
+			name: "non-interactive mode moved repo lookup error",
+			opts: SetDefaultOptions{Repo: ghrepo.New("OWNER", "MOVED")},
+			remotes: []*context.Remote{
+				{
+					Remote: &git.Remote{Name: "origin"},
+					Repo:   ghrepo.New("OWNER", "MOVED"),
+				},
+				{
+					Remote: &git.Remote{Name: "upstream"},
+					Repo:   ghrepo.New("OWNER", "OTHER"),
+				},
+			},
+			httpStubs: func(reg *httpmock.Registry) {
+				reg.Register(
+					httpmock.GraphQL(`(?s)repo_000.*repo_001`),
+					httpmock.StringResponse(`{"data":{"repo_000":{"name":"OTHER","owner":{"login":"OWNER"}},"repo_001":null}}`),
+				)
+				reg.Register(
+					httpmock.GraphQL(`(?s)repo_000`),
+					httpmock.StatusStringResponse(500, `HTTP 500`),
+				)
+			},
+			wantErr: true,
+			errMsg:  "HTTP 500 (https://api.github.com/graphql)",
+		},
+		{
 			name: "non-interactive mode moved repo with missing network result",
 			opts: SetDefaultOptions{Repo: ghrepo.New("OWNER", "MOVED")},
 			remotes: []*context.Remote{

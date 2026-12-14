@@ -161,6 +161,9 @@ func (r *ResolvedRemotes) NetworkRepos(remotesForLookup int) ([]*api.Repository,
 	return repos, nil
 }
 
+// ErrRemoteNotFound is returned when no git remote points to the requested repository.
+var ErrRemoteNotFound = errors.New("not found")
+
 // RemoteForRepo finds the git remote that points to a repository
 func (r *ResolvedRemotes) RemoteForRepo(repo ghrepo.Interface) (*Remote, error) {
 	for _, remote := range r.remotes {
@@ -168,7 +171,7 @@ func (r *ResolvedRemotes) RemoteForRepo(repo ghrepo.Interface) (*Remote, error) 
 			return remote, nil
 		}
 	}
-	return nil, errors.New("not found")
+	return nil, ErrRemoteNotFound
 }
 
 // RemoteWithNetworkRepo finds the git remote that points to a repository only
@@ -185,5 +188,5 @@ func (r *ResolvedRemotes) RemoteWithNetworkRepo(repo ghrepo.Interface) (*Remote,
 	if len(network.Repositories) == 1 && network.Repositories[0] != nil {
 		return remote, nil
 	}
-	return nil, errors.New("not found")
+	return nil, ErrRemoteNotFound
 }
