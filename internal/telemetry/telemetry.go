@@ -10,7 +10,6 @@ import (
 	"io"
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -20,6 +19,7 @@ import (
 	"time"
 
 	"github.com/cli/cli/v2/internal/config"
+	"github.com/cli/cli/v2/internal/detach"
 	"github.com/cli/cli/v2/internal/gh/ghtelemetry"
 	"github.com/cli/cli/v2/pkg/jsoncolor"
 	"github.com/google/uuid"
@@ -442,29 +442,12 @@ func SpawnSendTelemetry(executable string, payload SendTelemetryPayload) {
 		return
 	}
 
-	// Resolve the executable to an absolute path before changing the child's
-	// working directory. Without this, a relative path (e.g. from GH_PATH) would
-	// be resolved against cmd.Dir at Start time and fail to spawn.
-	if abs, err := filepath.Abs(executable); err == nil {
-		executable = abs
-	}
-
-	cmd := exec.Command(executable, "send-telemetry")
+	// Detach the child from the parent so that it can continue running after the parent exits, and so that it
+	// doesn't receive any signals sent to the parent.
+	cmd := detach.Command(executable, "send-telemetry")
 
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
-
-	// Set the working directory to a stable directory elsewhere so that the subprocess doesn't
-	// hold a reference to the parent's current working directory, avoiding any weirdness around
-	// deleting the parent process's current working directory while the child is still running.
-	// Only do this when we have an absolute executable path so that the child can still be found.
-	if filepath.IsAbs(executable) {
-		cmd.Dir = os.TempDir()
-	}
-
-	// Configure the child process to be detached from the parent so that it can continue running
-	// after the parent exits, and so that it doesn't receive any signals sent to the parent.
-	cmd.SysProcAttr = detachAttrs()
 
 	// Get the write end of the stdin pipe before starting.
 	stdin, err := cmd.StdinPipe()
