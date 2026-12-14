@@ -170,6 +170,12 @@ func Test_NewCmdMerge(t *testing.T) {
 			wantErr: `invalid value for --match-head-commit: "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz" is not a full 40-character commit SHA`,
 		},
 		{
+			name:    "empty match-head-commit",
+			args:    "123 --match-head-commit ''",
+			isTTY:   true,
+			wantErr: `invalid value for --match-head-commit: "" is not a full 40-character commit SHA`,
+		},
+		{
 			name:    "body and body-file flags",
 			args:    "123 --body 'test' --body-file 'test-file.txt'",
 			isTTY:   true,
