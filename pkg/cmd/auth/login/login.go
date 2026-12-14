@@ -116,6 +116,10 @@ func NewCmdLogin(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder, r
 			gh can mark the token as non-cacheable; with older git a credential caching helper may store
 			and reuse an expired token.
 
+			Expiring credentials are rotated on every refresh, so scripts and tools should not kill commands
+			that may refresh them, including git operations, after a short timeout; interrupting a refresh
+			can lose the credential and require logging in again.
+
 			For more information on OAuth scopes, see
 			<https://docs.github.com/en/developers/apps/building-oauth-apps/scopes-for-oauth-apps/>.
 		`, "`"),
