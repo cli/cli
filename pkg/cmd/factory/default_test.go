@@ -544,12 +544,17 @@ func defaultConfig() *ghmock.ConfigMock {
 	return cfg
 }
 
-// recordingAuthConfig is a gh.AuthConfig that records SetTokenRefresher calls. It embeds the interface so it satisfies
-// gh.AuthConfig without implementing every method; only SetTokenRefresher is exercised by these tests.
+// recordingAuthConfig is a gh.AuthConfig that records SetTokenRefresher and SetErrOut calls. It embeds the interface
+// so it satisfies gh.AuthConfig without implementing every method; only those two are exercised by these tests.
 type recordingAuthConfig struct {
 	gh.AuthConfig
 	setCalls      int
 	lastRefresher gh.TokenRefresher
+	errOut        io.Writer
+}
+
+func (r *recordingAuthConfig) SetErrOut(w io.Writer) {
+	r.errOut = w
 }
 
 func (r *recordingAuthConfig) SetTokenRefresher(refresher gh.TokenRefresher) {
@@ -567,13 +572,14 @@ func TestConfigWithTokenRefresher(t *testing.T) {
 			return &http.Client{}, nil
 		}
 
-		wrapped := configWithTokenRefresher(func() (gh.Config, error) { return cfg, nil }, plainClientFunc)
+		wrapped := configWithTokenRefresher(func() (gh.Config, error) { return cfg, nil }, plainClientFunc, io.Discard)
 
 		got, err := wrapped()
 		require.NoError(t, err)
 		require.Same(t, cfg, got)
 		require.Equal(t, 1, authCfg.setCalls)
 		require.NotNil(t, authCfg.lastRefresher)
+		require.Equal(t, io.Discard, authCfg.errOut)
 
 		// A second resolution reuses the already-injected refresher rather than building another.
 		_, err = wrapped()
@@ -587,7 +593,7 @@ func TestConfigWithTokenRefresher(t *testing.T) {
 		cfg := &ghmock.ConfigMock{AuthenticationFunc: func() gh.AuthConfig { return authCfg }}
 		plainClientFunc := func() (*http.Client, error) { return nil, errors.New("no client") }
 
-		wrapped := configWithTokenRefresher(func() (gh.Config, error) { return cfg, nil }, plainClientFunc)
+		wrapped := configWithTokenRefresher(func() (gh.Config, error) { return cfg, nil }, plainClientFunc, io.Discard)
 
 		got, err := wrapped()
 		require.NoError(t, err)
@@ -602,7 +608,7 @@ func TestConfigWithTokenRefresher(t *testing.T) {
 			return &http.Client{}, nil
 		}
 
-		wrapped := configWithTokenRefresher(func() (gh.Config, error) { return nil, errors.New("config boom") }, plainClientFunc)
+		wrapped := configWithTokenRefresher(func() (gh.Config, error) { return nil, errors.New("config boom") }, plainClientFunc, io.Discard)
 
 		_, err := wrapped()
 		require.EqualError(t, err, "config boom")

@@ -3,6 +3,7 @@ package factory
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"regexp"
 	"sync"
@@ -30,7 +31,7 @@ func New(appVersion string, invokingAgent string, cfgFunc func() (gh.Config, err
 	// Inject the OAuth token refresher into the AuthConfig so refreshable credentials can be renewed during ordinary
 	// commands. It is wrapped around cfgFunc before anything else so every consumer resolves the same refresher-aware
 	// configuration.
-	cfgFunc = configWithTokenRefresher(cfgFunc, tokenRefresherHttpClientFunc(ios, appVersion, invokingAgent, telemetryDisabler))
+	cfgFunc = configWithTokenRefresher(cfgFunc, tokenRefresherHttpClientFunc(ios, appVersion, invokingAgent, telemetryDisabler), ios.ErrOut)
 
 	f := &cmdutil.Factory{
 		AppVersion:     appVersion,
@@ -280,7 +281,8 @@ func plainHttpClientFunc(ios *iostreams.IOStreams, appVersion string, invokingAg
 // refresher uses a plain HTTP client that sets no auth headers, since the token endpoint is reached without an
 // existing token. Injection runs once because Authentication returns a single shared AuthConfig; if the plain client
 // cannot be built, injection is skipped and token refresh simply stays inapplicable rather than failing the command.
-func configWithTokenRefresher(cfgFunc func() (gh.Config, error), plainClientFunc func() (*http.Client, error)) func() (gh.Config, error) {
+// errOut is injected as well, for notices a refresh shows while the command is still running.
+func configWithTokenRefresher(cfgFunc func() (gh.Config, error), plainClientFunc func() (*http.Client, error), errOut io.Writer) func() (gh.Config, error) {
 	var once sync.Once
 	return func() (gh.Config, error) {
 		cfg, err := cfgFunc()
@@ -288,6 +290,7 @@ func configWithTokenRefresher(cfgFunc func() (gh.Config, error), plainClientFunc
 			return nil, err
 		}
 		once.Do(func() {
+			cfg.Authentication().SetErrOut(errOut)
 			plainClient, err := plainClientFunc()
 			if err != nil {
 				return

@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"syscall"
@@ -464,6 +466,8 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 		storage:      refreshStorageUnknown,
 		storageError: refreshStorageErrorNone,
 	}
+	releaseSignals := func() {}
+	defer func() { releaseSignals() }()
 	defer func() { c.recordRefreshAttempt(hostname, attempt) }()
 	started := time.Now()
 
@@ -569,6 +573,9 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 				username, hostname, storageKind, err))
 			return fmt.Errorf("skipped token refresh because the credential could not be stored: %w", err)
 		}
+		// From here on the refresh token may be spent, so a renewed credential must be stored before gh exits. Waiting
+		// for the lock stays interruptible, since nothing is lost by exiting then.
+		releaseSignals = ignoreTerminationSignals(c.errOut)
 		c.appendRefreshLog(refreshLogEntry{Event: refreshLogEventExchangeStart})
 		exchangeStarted := time.Now()
 		renewed, err := c.refresher.Refresh(current.RefreshToken, hostname)
@@ -930,4 +937,45 @@ func refreshableServiceName(hostname string) string {
 func isKeyNotFound(err error) bool {
 	var keyNotFound *ghConfig.KeyNotFoundError
 	return errors.As(err, &keyNotFound)
+}
+
+var (
+	notifySignals = signal.Notify
+	stopSignals   = signal.Stop
+)
+
+// ignoreTerminationSignals ignores SIGINT, SIGTERM and SIGHUP until release is called, so killing gh or closing its
+// terminal in the middle of a token exchange does not discard a renewed credential the server has already committed to
+// by rotating the refresh token. The exchange timeout in internal/authflow and the storage timeouts bound how long that
+// lasts. The first signal prints a notice to notice, unless it is nil. Signals that cannot be caught, such as SIGKILL, are unaffected.
+//
+// SIGPIPE is held too, so writing the notice or anything else to a stderr or stdout whose reader has gone away fails
+// instead of killing gh. Go only does that for unhandled SIGPIPE on those file descriptors.
+//
+// This is deliberately kept simple for now: captured signals are dropped rather than replayed after release, to avoid
+// unexpected behaviour such as exiting halfway through a command, and to avoid breaking deferred actions that may be
+// added in the future.
+func ignoreTerminationSignals(notice io.Writer) (release func()) {
+	ch := make(chan os.Signal, 1)
+	done := make(chan struct{})
+	stopped := make(chan struct{})
+	pipeCh := make(chan os.Signal, 1)
+	notifySignals(ch, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	notifySignals(pipeCh, syscall.SIGPIPE)
+	go func() {
+		defer close(stopped)
+		select {
+		case <-ch:
+			if notice != nil {
+				fmt.Fprintln(notice, "! Ignoring interrupts until a token refresh finishes, so the stored credential is not lost.")
+			}
+		case <-done:
+		}
+	}()
+	return func() {
+		stopSignals(ch)
+		stopSignals(pipeCh)
+		close(done)
+		<-stopped
+	}
 }

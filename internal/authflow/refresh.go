@@ -19,8 +19,8 @@ import (
 // the anchor and assert the computed expiry deterministically.
 var timeNow = time.Now
 
-// refreshExchangeTimeout bounds the token exchange request, including reading the response, so a hung exchange does
-// not hold the refresh lock indefinitely. It is a package variable so tests can shorten it.
+// refreshExchangeTimeout bounds the token exchange request, including reading the response. gh ignores termination
+// signals during the exchange, so this is what ends a hung one. It is a package variable so tests can shorten it.
 var refreshExchangeTimeout = 2 * time.Minute
 
 // TokenRefresher exchanges a refresh token for a renewed credential against a host's OAuth token endpoint. It performs
