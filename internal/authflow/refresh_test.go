@@ -126,6 +126,30 @@ func TestTokenRefresherRefreshRejected(t *testing.T) {
 	require.ErrorIs(t, err, oauth.ErrRefreshTokenInvalid)
 }
 
+// hangingRoundTripper never answers, so only the client's timeout can end the request.
+type hangingRoundTripper struct{}
+
+func (hangingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	<-req.Context().Done()
+	return nil, req.Context().Err()
+}
+
+func TestTokenRefresherRefreshTimesOut(t *testing.T) {
+	original := refreshExchangeTimeout
+	refreshExchangeTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { refreshExchangeTimeout = original })
+
+	// A configured client with a longer timeout is capped, without changing the client itself.
+	client := &http.Client{Transport: hangingRoundTripper{}, Timeout: time.Hour}
+	refresher := NewTokenRefresher(client)
+
+	_, err := refresher.Refresh("ghr_OLD", "github.com")
+
+	require.ErrorContains(t, err, "the token refresh request timed out")
+	require.NotErrorIs(t, err, gh.ErrRefreshTokenInvalid)
+	require.Equal(t, time.Hour, client.Timeout)
+}
+
 func TestAuthResultFromToken(t *testing.T) {
 	// Production anchors the lifetime at timeNow().UTC(), so mirror that with a UTC anchor here.
 	requestedAt := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)

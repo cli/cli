@@ -11,6 +11,7 @@ package gh
 
 import (
 	"errors"
+	"io"
 	"time"
 
 	"github.com/cli/cli/v2/internal/gh/ghtelemetry"
@@ -326,6 +327,11 @@ type AuthConfig interface {
 	// SetTelemetryRecorder supplies the recorder used to report token refresh attempts. It is provided after
 	// construction because the telemetry service depends on configuration read through this AuthConfig.
 	SetTelemetryRecorder(recorder ghtelemetry.InvocationRecorder)
+
+	// SetErrOut supplies the writer for messages the user must see while a command is still running, such as a notice
+	// that interrupts are ignored until a token refresh finishes. It is provided after construction because the
+	// writer belongs to the I/O streams the command factory assembles.
+	SetErrOut(w io.Writer)
 
 	// SetTelemetryCommand sets the command path reported with token refresh attempts. It must never be a user-defined
 	// name, such as that of an extension or alias.

@@ -2,6 +2,7 @@ package config
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -1374,6 +1377,64 @@ func TestActiveTokenWithRefresh(t *testing.T) {
 		}
 	})
 
+	t.Run("after a lock timeout, keeps a token that is not about to expire", func(t *testing.T) {
+		authCfg := newTestAuthConfig(t)
+		authCfg.acquireRefreshLock = func(ctx context.Context, path string) (func(), error) {
+			return nil, flock.ErrTimeout
+		}
+		refresher := renewingRefresher()
+		authCfg.SetTokenRefresher(refresher)
+		loginRefreshableWithExpiry(t, authCfg, host, user, "old-access", "old-refresh", time.Now().Add(5*time.Minute), false)
+
+		credential, status, err := authCfg.ActiveTokenWithRefresh(host)
+
+		require.NoError(t, err)
+		require.Equal(t, gh.RefreshStatusUnnecessary, status)
+		require.Equal(t, "old-access", credential.Token)
+		require.Empty(t, refresher.RefreshCalls())
+		require.Empty(t, authCfg.Warnings())
+	})
+
+	t.Run("after a lock timeout, refreshes a token that is about to expire", func(t *testing.T) {
+		authCfg := newTestAuthConfig(t)
+		authCfg.acquireRefreshLock = func(ctx context.Context, path string) (func(), error) {
+			return nil, flock.ErrTimeout
+		}
+		refresher := renewingRefresher()
+		authCfg.SetTokenRefresher(refresher)
+		loginRefreshableWithExpiry(t, authCfg, host, user, "old-access", "old-refresh", time.Now().Add(time.Minute), false)
+
+		credential, status, err := authCfg.ActiveTokenWithRefresh(host)
+
+		require.NoError(t, err)
+		require.Equal(t, gh.RefreshStatusDone, status)
+		require.Equal(t, "new-access", credential.Token)
+		require.Len(t, refresher.RefreshCalls(), 1)
+	})
+
+	t.Run("swallows a signal received during the exchange and stores the refresh", func(t *testing.T) {
+		authCfg := newTestAuthConfig(t)
+		signals := stubTerminationSignals(t)
+		authCfg.SetErrOut(signals)
+		renewing := renewingRefresher()
+		refresher := &ghmock.TokenRefresherMock{
+			RefreshFunc: func(refreshToken string, hostname string) (gh.RefreshableCredential, error) {
+				signals.send(t, os.Interrupt)
+				require.Eventually(t, func() bool { return signals.noticeText() != "" }, time.Second, time.Millisecond)
+				return renewing.Refresh(refreshToken, hostname)
+			},
+		}
+		authCfg.SetTokenRefresher(refresher)
+		loginRefreshableWithExpiry(t, authCfg, host, user, "old-access", "old-refresh", time.Now().Add(-time.Hour), false)
+
+		_, status, err := authCfg.ActiveTokenWithRefresh(host)
+
+		require.NoError(t, err)
+		require.Equal(t, gh.RefreshStatusDone, status)
+		require.False(t, signals.subscribed())
+		require.Equal(t, "new-access", authCfg.ActiveToken(host).Token)
+	})
+
 	t.Run("cannot refresh when no refresher is configured", func(t *testing.T) {
 		authCfg := newTestAuthConfig(t)
 		loginRefreshableWithExpiry(t, authCfg, host, user, "old-access", "old-refresh", time.Now().Add(-time.Hour), false)
@@ -1557,4 +1618,161 @@ func TestTokenForUserWithRefresh(t *testing.T) {
 		require.Equal(t, gh.RefreshStatusInapplicable, status)
 		require.Empty(t, credential.Token)
 	})
+}
+
+// fakeTerminationSignals stands in for the process's signal handling and the notice writer, so tests can deliver
+// signals to ignoreTerminationSignals and observe what it prints.
+type fakeTerminationSignals struct {
+	mu     sync.Mutex
+	subs   map[os.Signal]chan<- os.Signal
+	notice bytes.Buffer
+}
+
+// stubTerminationSignals replaces the process's signal handling with a fake for the duration of the test.
+func stubTerminationSignals(t *testing.T) *fakeTerminationSignals {
+	t.Helper()
+	f := &fakeTerminationSignals{subs: map[os.Signal]chan<- os.Signal{}}
+	origNotify, origStop := notifySignals, stopSignals
+	t.Cleanup(func() { notifySignals, stopSignals = origNotify, origStop })
+	notifySignals = func(c chan<- os.Signal, sigs ...os.Signal) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		for _, sig := range sigs {
+			f.subs[sig] = c
+		}
+	}
+	stopSignals = func(c chan<- os.Signal) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		for sig, sub := range f.subs {
+			if sub == c {
+				delete(f.subs, sig)
+			}
+		}
+	}
+	return f
+}
+
+func (f *fakeTerminationSignals) Write(p []byte) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.notice.Write(p)
+}
+
+// send delivers sig like signal.Notify does, dropping it when the channel is full.
+func (f *fakeTerminationSignals) send(t *testing.T, sig os.Signal) {
+	t.Helper()
+	f.mu.Lock()
+	ch := f.subs[sig]
+	f.mu.Unlock()
+	require.NotNil(t, ch, "%v is not being ignored", sig)
+	select {
+	case ch <- sig:
+	default:
+	}
+}
+
+// drained reports whether every delivered signal has been read.
+func (f *fakeTerminationSignals) drained() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, ch := range f.subs {
+		if len(ch) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (f *fakeTerminationSignals) subscribed() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.subs) > 0
+}
+
+func (f *fakeTerminationSignals) noticeText() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.notice.String()
+}
+
+func TestIgnoreTerminationSignals(t *testing.T) {
+	t.Run("ignores every signal with a single notice", func(t *testing.T) {
+		f := stubTerminationSignals(t)
+		release := ignoreTerminationSignals(f)
+
+		f.send(t, os.Interrupt)
+		require.Eventually(t, func() bool { return f.noticeText() != "" }, time.Second, time.Millisecond)
+		f.send(t, syscall.SIGTERM)
+		f.send(t, syscall.SIGHUP)
+		f.send(t, os.Interrupt)
+		release()
+
+		require.False(t, f.subscribed())
+		require.Equal(t, 1, strings.Count(f.noticeText(), "Ignoring interrupts until a token refresh finishes"))
+	})
+
+	t.Run("prints nothing without a signal", func(t *testing.T) {
+		f := stubTerminationSignals(t)
+		release := ignoreTerminationSignals(f)
+
+		release()
+
+		require.False(t, f.subscribed())
+		require.Empty(t, f.noticeText())
+	})
+
+	t.Run("holds SIGPIPE without a notice", func(t *testing.T) {
+		f := stubTerminationSignals(t)
+		release := ignoreTerminationSignals(f)
+
+		f.send(t, syscall.SIGPIPE)
+		release()
+
+		require.False(t, f.subscribed())
+		require.Empty(t, f.noticeText())
+	})
+
+	t.Run("ignores a signal without a notice writer", func(t *testing.T) {
+		f := stubTerminationSignals(t)
+		release := ignoreTerminationSignals(nil)
+
+		f.send(t, os.Interrupt)
+		require.Eventually(t, f.drained, time.Second, time.Millisecond)
+		release()
+
+		require.False(t, f.subscribed())
+	})
+}
+
+func TestIgnoreTerminationSignalsSurvivesClosedStderr(t *testing.T) {
+	if os.Getenv("GH_TEST_CLOSED_STDERR_HELPER") == "1" {
+		release := ignoreTerminationSignals(os.Stderr)
+		self, err := os.FindProcess(os.Getpid())
+		if err != nil {
+			os.Exit(2)
+		}
+		_ = self.Signal(syscall.SIGTERM)
+		time.Sleep(200 * time.Millisecond)
+		fmt.Fprintln(os.Stderr, "written to a closed pipe")
+		release()
+		fmt.Println("survived")
+		os.Exit(0)
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("SIGPIPE and SIGTERM delivery are Unix only")
+	}
+
+	stderrReader, stderrWriter, err := os.Pipe()
+	require.NoError(t, err)
+	require.NoError(t, stderrReader.Close())
+	defer stderrWriter.Close()
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestIgnoreTerminationSignalsSurvivesClosedStderr$")
+	cmd.Env = append(os.Environ(), "GH_TEST_CLOSED_STDERR_HELPER=1")
+	cmd.Stderr = stderrWriter
+	out, err := cmd.Output()
+
+	require.NoError(t, err)
+	require.Equal(t, "survived\n", string(out))
 }

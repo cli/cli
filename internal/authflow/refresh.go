@@ -3,6 +3,7 @@ package authflow
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"time"
 
@@ -17,6 +18,10 @@ import (
 // server issued the token and is therefore never later than the true expiry. It is a package variable so tests can pin
 // the anchor and assert the computed expiry deterministically.
 var timeNow = time.Now
+
+// refreshExchangeTimeout bounds the token exchange request, including reading the response. gh ignores termination
+// signals during the exchange, so this is what ends a hung one. It is a package variable so tests can shorten it.
+var refreshExchangeTimeout = 2 * time.Minute
 
 // TokenRefresher exchanges a refresh token for a renewed credential against a host's OAuth token endpoint. It performs
 // only the token endpoint request and response parsing; deciding when to refresh and serializing concurrent refreshes
@@ -53,12 +58,7 @@ func (r *TokenRefresher) Refresh(refreshToken, hostname string) (gh.RefreshableC
 		ClientID:     r.clientID,
 		ClientSecret: r.clientSecret,
 		RefreshToken: refreshToken,
-	}
-	// Only set HTTPClient when we actually have one. RefreshOptions.HTTPClient is an interface, so assigning a nil
-	// *http.Client would store a non-nil typed nil that defeats the library's own http.DefaultClient fallback and
-	// panics when the request is made.
-	if r.httpClient != nil {
-		opts.HTTPClient = r.httpClient
+		HTTPClient:   r.exchangeClient(),
 	}
 
 	// Anchor the token lifetime to the instant just before the exchange. The server reports expires_in relative to
@@ -72,10 +72,28 @@ func (r *TokenRefresher) Refresh(refreshToken, hostname string) (gh.RefreshableC
 		if errors.Is(err, oauth.ErrRefreshTokenInvalid) {
 			return gh.RefreshableCredential{}, fmt.Errorf("%w: %w", gh.ErrRefreshTokenInvalid, err)
 		}
+		if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() {
+			return gh.RefreshableCredential{}, fmt.Errorf("the token refresh request timed out: %w", err)
+		}
 		return gh.RefreshableCredential{}, err
 	}
 
 	return refreshableCredentialFromAccessToken(token, requestedAt), nil
+}
+
+// exchangeClient returns the client for the token exchange: a copy of the configured client, or a default one, whose
+// timeout is capped at refreshExchangeTimeout. The configured client is copied so the cap does not leak to its other
+// users.
+func (r *TokenRefresher) exchangeClient() *http.Client {
+	client := &http.Client{}
+	if r.httpClient != nil {
+		copied := *r.httpClient
+		client = &copied
+	}
+	if client.Timeout == 0 || client.Timeout > refreshExchangeTimeout {
+		client.Timeout = refreshExchangeTimeout
+	}
+	return client
 }
 
 // refreshableCredentialFromAccessToken projects an OAuth access token onto gh.RefreshableCredential. It derives each

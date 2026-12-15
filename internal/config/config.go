@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -287,6 +288,9 @@ type AuthConfig struct {
 	// telemetryCommand is the command path reported with token refresh attempts. It is stored atomically because a
 	// background goroutine, such as the update check, may refresh a token while the command is still being resolved.
 	telemetryCommand atomic.Pointer[string]
+	// errOut receives messages the user must see while a command is still running, such as a notice that an interrupt
+	// is ignored during a token refresh. It is nil until SetErrOut is called, in which case they are dropped.
+	errOut io.Writer
 }
 
 // Warnings returns the deduplicated warnings recorded so far in this process, such as a skipped token refresh, in the
@@ -316,6 +320,13 @@ func (c *AuthConfig) SetTokenRefresher(refresher gh.TokenRefresher) {
 // single shared AuthConfig, a recorder set once remains available to every later caller.
 func (c *AuthConfig) SetTelemetryRecorder(recorder ghtelemetry.InvocationRecorder) {
 	c.telemetry = recorder
+}
+
+// SetErrOut supplies the writer for messages the user must see while a command is still running, such as a notice
+// that interrupts are ignored during a token refresh. Because Authentication returns a single shared
+// AuthConfig, a writer set once remains available to every later caller.
+func (c *AuthConfig) SetErrOut(w io.Writer) {
+	c.errOut = w
 }
 
 // SetTelemetryCommand sets the command reported with token refresh attempts, such as "gh auth token". Callers must
