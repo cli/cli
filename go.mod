@@ -53,7 +53,7 @@ require (
 	github.com/theupdateframework/go-tuf/v2 v2.6.0
 	github.com/twitchtv/twirp v8.1.3+incompatible
 	github.com/yuin/goldmark v1.8.7
-	github.com/zalando/go-keyring v0.2.8
+	github.com/zalando/go-keyring v0.2.9
 	golang.org/x/crypto v0.61.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.51.0
