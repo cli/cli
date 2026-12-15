@@ -45,6 +45,7 @@ type Options struct {
 	HomeDir    string // user home directory (for user scope)
 	Client     *api.Client
 	BlobCache  *discovery.BlobCache  // optional shared cache of verified raw blobs
+	CacheBlobs bool                  // retain newly downloaded blobs in BlobCache (for subsequent install plans)
 	OnProgress func(done, total int) // called after each skill is installed
 }
 
@@ -55,9 +56,13 @@ type Result struct {
 	Warnings  []string
 }
 
-type skillResult struct {
-	name string
-	err  error
+type fileWriteTarget struct {
+	skillIdx  int
+	filePath  string
+	relPath   string
+	destPath  string
+	pathErr   error
+	isSkillMD bool
 }
 
 // Install fetches and writes skills to the target directory.
@@ -79,17 +84,12 @@ func Install(opts *Options) (*Result, error) {
 		return &Result{Dir: targetDir}, nil
 	}
 
-	cache := opts.BlobCache
-	if cache == nil {
-		cache = discovery.NewBlobCache()
-	}
-
 	if opts.OnProgress != nil {
 		opts.OnProgress(0, total)
 	}
 
 	// Phase 1: Ensure every skill's file list is populated. Skills discovered
-	// via recursive repository tree or 2-level GraphQL path lookup already carry
+	// via recursive repository tree or 1-level GraphQL path lookup already carry
 	// Files and require zero additional tree requests.
 	skillFiles := make([][]discovery.SkillFile, total)
 	skillErrs := make([]error, total)
@@ -135,27 +135,19 @@ func Install(opts *Options) (*Result, error) {
 		treeWG.Wait()
 	}
 
-	// Phase 2: Batch-fetch all unique blobs across all skills in one pass.
-	var allFiles []discovery.SkillFile
-	for i, files := range skillFiles {
-		if skillErrs[i] == nil {
-			allFiles = append(allFiles, files...)
-		}
-	}
-	blobs, blobErrs := discovery.FetchBlobs(opts.Client, opts.Host, opts.Owner, opts.Repo, allFiles, cache)
-
-	// Phase 3: Write skill files to disk.
+	// Phase 2: Stream unique blobs through a byte-bounded download/write
+	// pipeline so each blob is written to every destination referencing its SHA
+	// as soon as it arrives and released without retaining all blobs in memory.
 	if total == 1 {
 		if opts.OnProgress != nil {
 			defer opts.OnProgress(1, 1)
 		}
 		skill := opts.Skills[0]
-		err := skillErrs[0]
-		if err == nil {
-			err = writeSkillFiles(opts, skill, skillFiles[0], blobs, blobErrs, targetDir)
+		if skillErrs[0] == nil {
+			streamInstallSkills(opts, opts.Skills, skillFiles, skillErrs, targetDir, nil)
 		}
-		if err != nil {
-			return nil, fmt.Errorf("failed to install skill %q: %w", skill.InstallName(), err)
+		if skillErrs[0] != nil {
+			return nil, fmt.Errorf("failed to install skill %q: %w", skill.InstallName(), skillErrs[0])
 		}
 		var warnings []string
 		if err := lockfile.RecordInstall(opts.Host, skill.InstallName(), opts.Owner, opts.Repo, skill.Path+"/SKILL.md", skill.TreeSHA, opts.PinnedRef); err != nil {
@@ -164,46 +156,26 @@ func Install(opts *Options) (*Result, error) {
 		return &Result{Installed: []string{skill.InstallName()}, Dir: targetDir, Warnings: warnings}, nil
 	}
 
-	results := make([]skillResult, total)
-	writeJobs := make(chan int, total)
-	for i := range total {
-		writeJobs <- i
-	}
-	close(writeJobs)
-
-	var writeWG sync.WaitGroup
 	var done atomic.Int32
-	workers := min(maxWriteConcurrency, total)
-	for range workers {
-		writeWG.Go(func() {
-			for i := range writeJobs {
-				s := opts.Skills[i]
-				err := skillErrs[i]
-				if err == nil {
-					err = writeSkillFiles(opts, s, skillFiles[i], blobs, blobErrs, targetDir)
-				}
-				results[i] = skillResult{name: s.InstallName(), err: err}
-				if opts.OnProgress != nil {
-					opts.OnProgress(int(done.Add(1)), total)
-				}
-			}
-		})
+	onSkillDone := func() {
+		if opts.OnProgress != nil {
+			opts.OnProgress(int(done.Add(1)), total)
+		}
 	}
-	writeWG.Wait()
+	streamInstallSkills(opts, opts.Skills, skillFiles, skillErrs, targetDir, onSkillDone)
 
 	var installed []string
 	var records []lockfile.InstallRecord
 	var warnings []string
 	var firstErr error
-	for i, r := range results {
-		if r.err != nil {
+	for i, skill := range opts.Skills {
+		if skillErrs[i] != nil {
 			if firstErr == nil {
-				firstErr = fmt.Errorf("failed to install skill %q: %w", r.name, r.err)
+				firstErr = fmt.Errorf("failed to install skill %q: %w", skill.InstallName(), skillErrs[i])
 			}
 			continue
 		}
-		installed = append(installed, r.name)
-		skill := opts.Skills[i]
+		installed = append(installed, skill.InstallName())
 		records = append(records, lockfile.InstallRecord{
 			Host:      opts.Host,
 			SkillName: skill.InstallName(),
@@ -215,7 +187,7 @@ func Install(opts *Options) (*Result, error) {
 		})
 	}
 
-	// Phase 4: Record all installed skills in a single lockfile transaction.
+	// Phase 3: Record all installed skills in a single lockfile transaction.
 	if len(records) > 0 {
 		if err := lockfile.RecordInstalls(records); err != nil {
 			for _, rec := range records {
@@ -376,116 +348,174 @@ func installSkill(opts *Options, skill discovery.Skill, baseDir string) error {
 		}
 	}
 
-	blobs, blobErrs := discovery.FetchBlobs(opts.Client, opts.Host, opts.Owner, opts.Repo, files, opts.BlobCache)
-	return writeSkillFiles(opts, skill, files, blobs, blobErrs, baseDir)
+	skillErrs := make([]error, 1)
+	streamInstallSkills(opts, []discovery.Skill{skill}, [][]discovery.SkillFile{files}, skillErrs, baseDir, nil)
+	return skillErrs[0]
 }
 
-func writeSkillFiles(opts *Options, skill discovery.Skill, files []discovery.SkillFile, blobs map[string][]byte, blobErrs map[string]error, baseDir string) error {
-	// Use skill.Name (not InstallName) for a flat directory layout.
-	skillDir := filepath.Join(baseDir, skill.Name)
-	if err := os.MkdirAll(skillDir, 0o755); err != nil {
-		return fmt.Errorf("could not create directory %s: %w", skillDir, err)
-	}
+// streamInstallSkills downloads each unique blob through a byte-bounded
+// pipeline and writes all destination files referencing that SHA immediately
+// upon arrival so downloaded bytes are released instead of buffered in full.
+func streamInstallSkills(opts *Options, skills []discovery.Skill, skillFiles [][]discovery.SkillFile, skillErrs []error, baseDir string, onSkillDone func()) {
+	total := len(skills)
+	remaining := make([]atomic.Int32, total)
+	targetsBySHA := make(map[string][]fileWriteTarget)
+	createdDirs := make(map[string]bool, total)
+	var allFiles []discovery.SkillFile
 
-	safeSkillDir, err := safepaths.ParseAbsolute(skillDir)
-	if err != nil {
-		return fmt.Errorf("could not resolve skill directory path: %w", err)
-	}
-
-	type preparedWrite struct {
-		destPath string
-		relPath  string
-		rawBytes []byte
-	}
-	prepared := make([]preparedWrite, 0, len(files))
-	createdDirs := map[string]bool{skillDir: true}
-
-	for _, file := range files {
-		if fetchErr, ok := blobErrs[file.SHA]; ok {
-			return fmt.Errorf("could not fetch %s: %w", file.Path, fetchErr)
-		}
-		rawBytes, ok := blobs[file.SHA]
-		if !ok {
-			return fmt.Errorf("could not fetch %s: missing blob %s", file.Path, file.SHA)
+	for i, skill := range skills {
+		if skillErrs[i] != nil {
+			if onSkillDone != nil {
+				onSkillDone()
+			}
+			continue
 		}
 
-		relPath := strings.TrimPrefix(file.Path, skill.Path+"/")
+		// Use skill.Name (not InstallName) for a flat directory layout.
+		skillDir := filepath.Join(baseDir, skill.Name)
+		if err := os.MkdirAll(skillDir, 0o755); err != nil {
+			skillErrs[i] = fmt.Errorf("could not create directory %s: %w", skillDir, err)
+			if onSkillDone != nil {
+				onSkillDone()
+			}
+			continue
+		}
+		createdDirs[skillDir] = true
 
-		safeDest, err := safeSkillDir.Join(relPath)
+		safeSkillDir, err := safepaths.ParseAbsolute(skillDir)
 		if err != nil {
-			if _, ok := errors.AsType[safepaths.PathTraversalError](err); ok {
-				return fmt.Errorf("blocked path traversal in %q", relPath)
+			skillErrs[i] = fmt.Errorf("could not resolve skill directory path: %w", err)
+			if onSkillDone != nil {
+				onSkillDone()
 			}
-			return fmt.Errorf("could not resolve destination path: %w", err)
-		}
-		destPath := safeDest.String()
-
-		if dir := filepath.Dir(destPath); !createdDirs[dir] {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
-				return fmt.Errorf("could not create directory: %w", err)
-			}
-			createdDirs[dir] = true
+			continue
 		}
 
-		prepared = append(prepared, preparedWrite{
-			destPath: destPath,
-			relPath:  relPath,
-			rawBytes: rawBytes,
-		})
+		files := skillFiles[i]
+		if len(files) == 0 {
+			if onSkillDone != nil {
+				onSkillDone()
+			}
+			continue
+		}
+
+		var pendingCount int32
+		for _, file := range files {
+			if file.SHA == "" {
+				if skillErrs[i] == nil {
+					skillErrs[i] = fmt.Errorf("could not fetch %s: missing blob %s", file.Path, file.SHA)
+				}
+				continue
+			}
+
+			relPath := strings.TrimPrefix(file.Path, skill.Path+"/")
+			var destPath string
+			var pathErr error
+			safeDest, joinErr := safeSkillDir.Join(relPath)
+			if joinErr != nil {
+				if _, ok := errors.AsType[safepaths.PathTraversalError](joinErr); ok {
+					pathErr = fmt.Errorf("blocked path traversal in %q", relPath)
+				} else {
+					pathErr = fmt.Errorf("could not resolve destination path: %w", joinErr)
+				}
+			} else {
+				destPath = safeDest.String()
+			}
+
+			targetsBySHA[file.SHA] = append(targetsBySHA[file.SHA], fileWriteTarget{
+				skillIdx:  i,
+				filePath:  file.Path,
+				relPath:   relPath,
+				destPath:  destPath,
+				pathErr:   pathErr,
+				isSkillMD: filepath.Base(relPath) == "SKILL.md",
+			})
+			allFiles = append(allFiles, file)
+			pendingCount++
+		}
+
+		if pendingCount == 0 {
+			if onSkillDone != nil {
+				onSkillDone()
+			}
+			continue
+		}
+		remaining[i].Store(pendingCount)
 	}
 
-	writeOne := func(pw preparedWrite) error {
-		// Install path: the blob is written to disk verbatim, so the raw bytes
-		// must be preserved.
-		data := pw.rawBytes
-		if filepath.Base(pw.relPath) == "SKILL.md" {
-			injected, err := frontmatter.InjectGitHubMetadata(string(pw.rawBytes), opts.Host, opts.Owner, opts.Repo, opts.RepoID, opts.Ref, skill.TreeSHA, opts.PinnedRef, skill.Path)
-			if err != nil {
-				return fmt.Errorf("could not inject metadata: %w", err)
-			}
-			data = []byte(injected)
+	if len(allFiles) == 0 {
+		return
+	}
+
+	var dirMu sync.Mutex
+	var errMu sync.Mutex
+
+	recordSkillErr := func(idx int, err error) {
+		errMu.Lock()
+		if skillErrs[idx] == nil {
+			skillErrs[idx] = err
+		}
+		errMu.Unlock()
+	}
+
+	ensureDir := func(dir string) error {
+		dirMu.Lock()
+		if createdDirs[dir] {
+			dirMu.Unlock()
+			return nil
+		}
+		dirMu.Unlock()
+
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("could not create directory: %w", err)
 		}
 
-		if err := os.WriteFile(pw.destPath, data, 0o644); err != nil {
-			return fmt.Errorf("could not write %s: %w", pw.destPath, err)
-		}
+		dirMu.Lock()
+		createdDirs[dir] = true
+		dirMu.Unlock()
 		return nil
 	}
 
-	if len(prepared) <= 8 {
-		for _, pw := range prepared {
-			if err := writeOne(pw); err != nil {
-				return err
+	discovery.FetchBlobsFunc(opts.Client, opts.Host, opts.Owner, opts.Repo, allFiles, opts.BlobCache, opts.CacheBlobs, func(sha string, rawBytes []byte, fetchErr error) {
+		targets := targetsBySHA[sha]
+		for _, t := range targets {
+			var writeErr error
+			switch {
+			case fetchErr != nil:
+				writeErr = fmt.Errorf("could not fetch %s: %w", t.filePath, fetchErr)
+			case t.pathErr != nil:
+				writeErr = t.pathErr
+			default:
+				if err := ensureDir(filepath.Dir(t.destPath)); err != nil {
+					writeErr = err
+				} else {
+					// Install path: the blob is written to disk verbatim, so the
+					// raw bytes must be preserved.
+					data := rawBytes
+					if t.isSkillMD {
+						skill := skills[t.skillIdx]
+						injected, err := frontmatter.InjectGitHubMetadata(string(rawBytes), opts.Host, opts.Owner, opts.Repo, opts.RepoID, opts.Ref, skill.TreeSHA, opts.PinnedRef, skill.Path)
+						if err != nil {
+							writeErr = fmt.Errorf("could not inject metadata: %w", err)
+						} else {
+							data = []byte(injected)
+						}
+					}
+					if writeErr == nil {
+						if err := os.WriteFile(t.destPath, data, 0o644); err != nil {
+							writeErr = fmt.Errorf("could not write %s: %w", t.destPath, err)
+						}
+					}
+				}
+			}
+			if writeErr != nil {
+				recordSkillErr(t.skillIdx, writeErr)
+			}
+			if remaining[t.skillIdx].Add(-1) == 0 && onSkillDone != nil {
+				onSkillDone()
 			}
 		}
-		return nil
-	}
-
-	writeErrs := make([]error, len(prepared))
-	jobs := make(chan int, len(prepared))
-	for i := range prepared {
-		jobs <- i
-	}
-	close(jobs)
-
-	var wg sync.WaitGroup
-	workers := min(maxWriteConcurrency, len(prepared))
-	for range workers {
-		wg.Go(func() {
-			for i := range jobs {
-				writeErrs[i] = writeOne(prepared[i])
-			}
-		})
-	}
-	wg.Wait()
-
-	for _, err := range writeErrs {
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
+	})
 }
 
 // ResolveGitRoot returns the git repository root using the provided client,

@@ -280,6 +280,7 @@ func installRun(opts *InstallOptions) error {
 	}
 
 	blobCache := discovery.NewBlobCache()
+	defer func() { _ = blobCache.Close() }()
 	prefetch := prefetchForInstall(opts.SkillName)
 	isPathInstall := discovery.IsSkillPath(opts.SkillName)
 
@@ -434,7 +435,11 @@ func installRun(opts *InstallOptions) error {
 		return err
 	}
 
-	for _, plan := range plans {
+	if len(plans) > 1 {
+		blobCache.EnableDiskSpill()
+	}
+
+	for i, plan := range plans {
 		if len(plans) > 1 {
 			fmt.Fprintf(opts.IO.ErrOut, "\nInstalling to %s for %s...\n", friendlyDir(plan.dir), formatPlanHosts(plan.hosts))
 		}
@@ -451,6 +456,7 @@ func installRun(opts *InstallOptions) error {
 			Dir:        plan.dir,
 			Client:     apiClient,
 			BlobCache:  blobCache,
+			CacheBlobs: i < len(plans)-1,
 			OnProgress: installProgress(opts.IO, len(plan.skills)),
 		})
 

@@ -1,12 +1,20 @@
 package discovery
 
 import (
+	"bytes"
 	"crypto/sha1" //nolint:gosec // Git blob SHA-1 test helper.
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/pkg/httpmock"
@@ -576,5 +584,506 @@ func TestFetchBlobs(t *testing.T) {
 		}, nil)
 		assert.Empty(t, errs)
 		assert.Equal(t, []byte(binaryRaw), got[shaBin])
+	})
+
+	// Helper to decode a GraphQL request's variables and return matching blobs.
+	makeGraphQLBlobResponder := func(t *testing.T, contents map[string]string, failOnSHA string, mu *sync.Mutex, recorded *[]map[string]any) httpmock.Responder {
+		t.Helper()
+		return func(req *http.Request) (*http.Response, error) {
+			var payload struct {
+				Query     string         `json:"query"`
+				Variables map[string]any `json:"variables"`
+			}
+			bodyBytes, err := io.ReadAll(req.Body)
+			require.NoError(t, err)
+			require.NoError(t, json.Unmarshal(bodyBytes, &payload))
+
+			mu.Lock()
+			*recorded = append(*recorded, payload.Variables)
+			mu.Unlock()
+
+			repoFields := make(map[string]any)
+			for k, v := range payload.Variables {
+				if !strings.HasPrefix(k, "o") || k == "owner" {
+					continue
+				}
+				sha, _ := v.(string)
+				if failOnSHA != "" && sha == failOnSHA {
+					return &http.Response{
+						StatusCode: http.StatusBadGateway,
+						Body:       io.NopCloser(strings.NewReader("bad gateway")),
+						Header:     make(http.Header),
+						Request:    req,
+					}, nil
+				}
+				txt := contents[sha]
+				idxStr := strings.TrimPrefix(k, "o")
+				repoFields["b"+idxStr] = map[string]any{
+					"text":        txt,
+					"byteSize":    len(txt),
+					"isBinary":    false,
+					"isTruncated": false,
+				}
+			}
+
+			respBytes, err := json.Marshal(map[string]any{
+				"data": map[string]any{"repository": repoFields},
+			})
+			require.NoError(t, err)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(bytes.NewReader(respBytes)),
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Request:    req,
+			}, nil
+		}
+	}
+
+	t.Run("count boundary: gqlMaxBlobsPerBatch fits in 1 batch and +1 splits into 2 batches", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			count       int
+			wantBatches int
+		}{
+			{name: "exact limit fits in 1 batch", count: gqlMaxBlobsPerBatch, wantBatches: 1},
+			{name: "limit plus one splits into 2 batches", count: gqlMaxBlobsPerBatch + 1, wantBatches: 2},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				files := make([]SkillFile, tc.count)
+				contents := make(map[string]string, tc.count)
+				for i := range tc.count {
+					txt := fmt.Sprintf("blob content #%03d\n", i)
+					sha := testBlobSHA1(txt)
+					contents[sha] = txt
+					files[i] = SkillFile{Path: fmt.Sprintf("f%03d.md", i), SHA: sha, Size: len(txt)}
+				}
+
+				var mu sync.Mutex
+				var recorded []map[string]any
+				reg := &httpmock.Registry{}
+				defer reg.Verify(t)
+				for range tc.wantBatches {
+					reg.Register(
+						httpmock.GraphQL("query SkillFetchBlobs"),
+						makeGraphQLBlobResponder(t, contents, "", &mu, &recorded),
+					)
+				}
+
+				client := api.NewClientFromHTTP(&http.Client{Transport: reg})
+				got, errs := FetchBlobs(client, "github.com", "monalisa", "skills-repo", files, nil)
+				assert.Empty(t, errs)
+				assert.Len(t, recorded, tc.wantBatches)
+
+				seenVars := make(map[string]bool, tc.count)
+				for _, vars := range recorded {
+					assert.Equal(t, "monalisa", vars["owner"])
+					assert.Equal(t, "skills-repo", vars["repo"])
+					batchOIDs := 0
+					for k, v := range vars {
+						if strings.HasPrefix(k, "o") && k != "owner" {
+							batchOIDs++
+							sha, _ := v.(string)
+							assert.False(t, seenVars[sha], "duplicate OID %s across batches", sha)
+							seenVars[sha] = true
+						}
+					}
+					assert.LessOrEqual(t, batchOIDs, gqlMaxBlobsPerBatch)
+				}
+				assert.Len(t, seenVars, tc.count)
+				for sha, want := range contents {
+					assert.Equal(t, []byte(want), got[sha])
+				}
+			})
+		}
+	})
+
+	t.Run("byte-budget boundary splits blobs and supports per-batch REST fallback", func(t *testing.T) {
+		// Three blobs each reporting 300 KiB: two fit in gqlMaxBytesPerBatch
+		// (600 KiB <= 768 KiB) while the third overflows into a second batch.
+		const reportedSize = 300 * 1024
+		text1 := "large-blob-1\n"
+		text2 := "large-blob-2\n"
+		text3 := "large-blob-3\n"
+		sha1 := testBlobSHA1(text1)
+		sha2 := testBlobSHA1(text2)
+		sha3 := testBlobSHA1(text3)
+		contents := map[string]string{sha1: text1, sha2: text2, sha3: text3}
+
+		var mu sync.Mutex
+		var recorded []map[string]any
+		reg := &httpmock.Registry{}
+		defer reg.Verify(t)
+
+		// Fail whichever batch carries sha3 (which is placed alone in the 2nd
+		// bin by FFD bin packing since all three have identical size).
+		for range 2 {
+			reg.Register(
+				httpmock.GraphQL("query SkillFetchBlobs"),
+				makeGraphQLBlobResponder(t, contents, sha3, &mu, &recorded),
+			)
+		}
+		// Only the failed batch's blob (sha3) should fall back to REST.
+		reg.Register(
+			httpmock.REST("GET", fmt.Sprintf("repos/monalisa/skills-repo/git/blobs/%s", sha3)),
+			httpmock.JSONResponse(map[string]any{
+				"sha": sha3, "encoding": "base64",
+				"content": base64.StdEncoding.EncodeToString([]byte(text3)),
+			}),
+		)
+
+		client := api.NewClientFromHTTP(&http.Client{Transport: reg})
+		got, errs := FetchBlobs(client, "github.com", "monalisa", "skills-repo", []SkillFile{
+			{Path: "one.md", SHA: sha1, Size: reportedSize},
+			{Path: "two.md", SHA: sha2, Size: reportedSize},
+			{Path: "three.md", SHA: sha3, Size: reportedSize},
+		}, nil)
+		assert.Empty(t, errs)
+		require.Len(t, recorded, 2)
+
+		var batchSizes []int
+		seenVars := make(map[string]bool, 3)
+		for _, vars := range recorded {
+			assert.Equal(t, "monalisa", vars["owner"])
+			assert.Equal(t, "skills-repo", vars["repo"])
+			n := 0
+			for k, v := range vars {
+				if strings.HasPrefix(k, "o") && k != "owner" {
+					n++
+					seenVars[v.(string)] = true
+				}
+			}
+			batchSizes = append(batchSizes, n)
+		}
+		assert.ElementsMatch(t, []int{2, 1}, batchSizes)
+		assert.Equal(t, map[string]bool{sha1: true, sha2: true, sha3: true}, seenVars)
+		assert.Equal(t, []byte(text1), got[sha1])
+		assert.Equal(t, []byte(text2), got[sha2])
+		assert.Equal(t, []byte(text3), got[sha3])
+	})
+}
+
+func TestBlobCacheBoundsAndDiskSpill(t *testing.T) {
+	t.Run("enforces in-memory byte cap when disk spill is disabled", func(t *testing.T) {
+		cache := NewBlobCacheWithLimit(20)
+		defer func() { _ = cache.Close() }()
+
+		cache.Set("sha-small", []byte("0123456789")) // 10 bytes, fits
+		cache.Set("sha-over", []byte("0123456789abcde"))
+
+		got, ok := cache.Get("sha-small")
+		require.True(t, ok)
+		assert.Equal(t, "0123456789", string(got))
+
+		_, ok = cache.Get("sha-over")
+		assert.False(t, ok, "entry exceeding remaining RAM cap should not be cached in memory")
+		assert.Equal(t, 10, cache.usedBytes)
+	})
+
+	t.Run("spills overflow entries to disk and cleans up on Close", func(t *testing.T) {
+		cache := NewBlobCacheWithLimit(16)
+		cache.EnableDiskSpill()
+
+		cache.Set("sha-ram", []byte("in-memory"))           // 9 bytes -> RAM
+		cache.Set("sha-disk", []byte("spilled-to-disk-12")) // 18 bytes -> disk spill
+
+		assert.Equal(t, 9, cache.usedBytes)
+		require.NotEmpty(t, cache.spillDir)
+		spillDir := cache.spillDir
+
+		gotRAM, ok := cache.Get("sha-ram")
+		require.True(t, ok)
+		assert.Equal(t, "in-memory", string(gotRAM))
+
+		gotDisk, ok := cache.Get("sha-disk")
+		require.True(t, ok)
+		assert.Equal(t, "spilled-to-disk-12", string(gotDisk))
+
+		require.NoError(t, cache.Close())
+		_, statErr := os.Stat(spillDir)
+		assert.True(t, os.IsNotExist(statErr), "Close should remove temporary spill directory")
+	})
+}
+
+func TestFetchBlobsFuncBoundsInFlightBytes(t *testing.T) {
+	blobs := make(map[string]string, 4)
+	files := make([]SkillFile, 4)
+	for i := range 4 {
+		txt := fmt.Sprintf("oversized-blob-%d-%s", i, strings.Repeat("x", 180))
+		sha := testBlobSHA1(txt)
+		blobs[sha] = txt
+		// Use .png so all 4 route directly to concurrent REST workers.
+		files[i] = SkillFile{Path: fmt.Sprintf("asset-%d.png", i), SHA: sha, Size: len(txt)}
+	}
+
+	var active atomic.Int32
+	var peak atomic.Int32
+
+	reg := &httpmock.Registry{}
+	defer reg.Verify(t)
+	for sha, txt := range blobs {
+		encoded := base64.StdEncoding.EncodeToString([]byte(txt))
+		reg.Register(
+			httpmock.REST("GET", fmt.Sprintf("repos/monalisa/skills-repo/git/blobs/%s", sha)),
+			func(req *http.Request) (*http.Response, error) {
+				cur := active.Add(1)
+				for {
+					prev := peak.Load()
+					if cur <= prev || peak.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				time.Sleep(15 * time.Millisecond)
+				active.Add(-1)
+				return httpmock.JSONResponse(map[string]any{
+					"sha": sha, "encoding": "base64", "content": encoded,
+				})(req)
+			},
+		)
+	}
+
+	client := api.NewClientFromHTTP(&http.Client{Transport: reg})
+	cache := NewBlobCache()
+
+	var mu sync.Mutex
+	delivered := make(map[string][]byte, len(blobs))
+	// Budget (100 bytes) is smaller than each blob (~196 bytes), so at most
+	// one oversized blob may be buffered in flight at any time.
+	fetchBlobsFuncWithBudget(client, "github.com", "monalisa", "skills-repo", files, cache, false, 100, func(sha string, data []byte, err error) {
+		require.NoError(t, err)
+		mu.Lock()
+		delivered[sha] = data
+		mu.Unlock()
+	})
+
+	assert.Equal(t, int32(1), peak.Load(), "oversized blobs should be serialized by byte budget")
+	assert.Len(t, delivered, len(blobs))
+	for sha, want := range blobs {
+		assert.Equal(t, []byte(want), delivered[sha])
+		_, cached := cache.Get(sha)
+		assert.False(t, cached, "cacheBlobs=false must not retain downloaded blobs in cache")
+	}
+}
+
+func TestFetchDescriptionsWithCache(t *testing.T) {
+	cachedContent := "---\nname: cached-skill\ndescription: From cache\n---\n# Cached\n"
+	cachedSHA := testBlobSHA1(cachedContent)
+
+	sharedContent := "---\nname: shared-skill\ndescription: Shared description\n---\n# Shared\n"
+	sharedSHA := testBlobSHA1(sharedContent)
+
+	uniqueContent := "---\nname: unique-skill\ndescription: Unique description\n---\n# Unique\n"
+	uniqueSHA := testBlobSHA1(uniqueContent)
+
+	t.Run("batches real SHAs over GraphQL, deduplicates shared SHAs, reuses cache, and reports progress", func(t *testing.T) {
+		cache := NewBlobCache()
+		cache.Set(cachedSHA, []byte(cachedContent))
+
+		skills := []Skill{
+			{Name: "preset", Description: "Already set", BlobSHA: uniqueSHA},
+			{Name: "from-cache", BlobSHA: cachedSHA},
+			{Name: "shared-a", BlobSHA: sharedSHA, BlobSize: len(sharedContent)},
+			{Name: "shared-b", BlobSHA: sharedSHA, BlobSize: len(sharedContent)},
+			{Name: "unique", BlobSHA: uniqueSHA, BlobSize: len(uniqueContent)},
+		}
+
+		var gotVars map[string]any
+		reg := &httpmock.Registry{}
+		defer reg.Verify(t)
+		reg.Register(
+			httpmock.GraphQL("query SkillFetchBlobs"),
+			func(req *http.Request) (*http.Response, error) {
+				var payload struct {
+					Variables map[string]any `json:"variables"`
+				}
+				bodyBytes, err := io.ReadAll(req.Body)
+				require.NoError(t, err)
+				require.NoError(t, json.Unmarshal(bodyBytes, &payload))
+				gotVars = payload.Variables
+
+				bySHA := map[string]string{
+					sharedSHA: sharedContent,
+					uniqueSHA: uniqueContent,
+				}
+				repoFields := make(map[string]any)
+				for k, v := range payload.Variables {
+					if !strings.HasPrefix(k, "o") || k == "owner" {
+						continue
+					}
+					sha := v.(string)
+					txt := bySHA[sha]
+					idx := strings.TrimPrefix(k, "o")
+					repoFields["b"+idx] = map[string]any{
+						"text":        txt,
+						"byteSize":    len(txt),
+						"isBinary":    false,
+						"isTruncated": false,
+					}
+				}
+				respBytes, err := json.Marshal(map[string]any{
+					"data": map[string]any{"repository": repoFields},
+				})
+				require.NoError(t, err)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(bytes.NewReader(respBytes)),
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Request:    req,
+				}, nil
+			},
+		)
+
+		var progressMu sync.Mutex
+		var lastDone, lastTotal int
+		client := api.NewClientFromHTTP(&http.Client{Transport: reg})
+
+		FetchDescriptionsWithCache(client, "github.com", "monalisa", "skills-repo", skills, cache, func(done, total int) {
+			progressMu.Lock()
+			if done > lastDone {
+				lastDone = done
+			}
+			lastTotal = total
+			progressMu.Unlock()
+		})
+
+		// Verify only the 2 uncached unique SHAs were requested over GraphQL.
+		require.NotNil(t, gotVars)
+		assert.Equal(t, "monalisa", gotVars["owner"])
+		assert.Equal(t, "skills-repo", gotVars["repo"])
+		assert.ElementsMatch(t, []any{sharedSHA, uniqueSHA}, []any{gotVars["o0"], gotVars["o1"]})
+		assert.NotContains(t, gotVars, "o2")
+
+		// Verify accurate description mapping across all 5 skills.
+		assert.Equal(t, "Already set", skills[0].Description)
+		assert.Equal(t, "From cache", skills[1].Description)
+		assert.Equal(t, "Shared description", skills[2].Description)
+		assert.Equal(t, "Shared description", skills[3].Description)
+		assert.Equal(t, "Unique description", skills[4].Description)
+
+		// Verify verified GraphQL blobs were cached for subsequent install reuse.
+		gotShared, ok := cache.Get(sharedSHA)
+		require.True(t, ok)
+		assert.Equal(t, sharedContent, string(gotShared))
+		gotUnique, ok := cache.Get(uniqueSHA)
+		require.True(t, ok)
+		assert.Equal(t, uniqueContent, string(gotUnique))
+
+		// Progress should reach 4/4 (preset skill was already populated).
+		assert.Equal(t, 4, lastDone)
+		assert.Equal(t, 4, lastTotal)
+	})
+
+	t.Run("falls back to REST when GraphQL truncates frontmatter before closing delimiter", func(t *testing.T) {
+		fullTruncatedFM := "---\nname: big-meta\ndescription: Recovered via REST\nmetadata:\n  pad: " + strings.Repeat("a", 64) + "\n---\n# Body\n"
+		truncFMSHA := testBlobSHA1(fullTruncatedFM)
+		// Truncated before the closing --- delimiter so GraphQL text cannot parse frontmatter.
+		partialFMText := "---\nname: big-meta\ndescription: Recovered via REST\nmetadata:\n  pad: " + strings.Repeat("a", 32)
+
+		fullTruncatedBody := "---\nname: big-body\ndescription: Parsed from leading frontmatter\n---\n" + strings.Repeat("b", 128)
+		truncBodySHA := testBlobSHA1(fullTruncatedBody)
+		partialBodyText := "---\nname: big-body\ndescription: Parsed from leading frontmatter\n---\n" + strings.Repeat("b", 16)
+
+		skills := []Skill{
+			{Name: "big-meta", BlobSHA: truncFMSHA},
+			{Name: "big-body", BlobSHA: truncBodySHA},
+		}
+
+		reg := &httpmock.Registry{}
+		defer reg.Verify(t)
+		reg.Register(
+			httpmock.GraphQL("query SkillFetchBlobs"),
+			httpmock.JSONResponse(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"b0": map[string]any{"text": partialFMText, "byteSize": len(fullTruncatedFM), "isBinary": false, "isTruncated": true},
+						"b1": map[string]any{"text": partialBodyText, "byteSize": len(fullTruncatedBody), "isBinary": false, "isTruncated": true},
+					},
+				},
+			}),
+		)
+		// Only big-meta needs REST fallback; big-body already yielded a description.
+		reg.Register(
+			httpmock.REST("GET", fmt.Sprintf("repos/monalisa/skills-repo/git/blobs/%s", truncFMSHA)),
+			httpmock.JSONResponse(map[string]any{
+				"sha": truncFMSHA, "encoding": "base64",
+				"content": base64.StdEncoding.EncodeToString([]byte(fullTruncatedFM)),
+			}),
+		)
+
+		cache := NewBlobCache()
+		var lastDone, lastTotal int
+		var mu sync.Mutex
+		client := api.NewClientFromHTTP(&http.Client{Transport: reg})
+
+		FetchDescriptionsWithCache(client, "github.com", "monalisa", "skills-repo", skills, cache, func(done, total int) {
+			mu.Lock()
+			if done > lastDone {
+				lastDone = done
+			}
+			lastTotal = total
+			mu.Unlock()
+		})
+
+		assert.Equal(t, "Recovered via REST", skills[0].Description)
+		assert.Equal(t, "Parsed from leading frontmatter", skills[1].Description)
+		assert.Equal(t, 2, lastDone)
+		assert.Equal(t, 2, lastTotal)
+
+		// REST fallback result should be cached; truncated GraphQL body should not be cached.
+		gotFull, ok := cache.Get(truncFMSHA)
+		require.True(t, ok)
+		assert.Equal(t, fullTruncatedFM, string(gotFull))
+		_, cachedTrunc := cache.Get(truncBodySHA)
+		assert.False(t, cachedTrunc)
+	})
+
+	t.Run("falls back to REST for all skills after GraphQL batch error", func(t *testing.T) {
+		skills := []Skill{
+			{Name: "skill-1", BlobSHA: sharedSHA},
+			{Name: "skill-2", BlobSHA: uniqueSHA},
+		}
+
+		reg := &httpmock.Registry{}
+		defer reg.Verify(t)
+		reg.Register(
+			httpmock.GraphQL("query SkillFetchBlobs"),
+			httpmock.StatusStringResponse(502, "bad gateway"),
+		)
+		reg.Register(
+			httpmock.REST("GET", fmt.Sprintf("repos/monalisa/skills-repo/git/blobs/%s", sharedSHA)),
+			httpmock.JSONResponse(map[string]any{
+				"sha": sharedSHA, "encoding": "base64",
+				"content": base64.StdEncoding.EncodeToString([]byte(sharedContent)),
+			}),
+		)
+		reg.Register(
+			httpmock.REST("GET", fmt.Sprintf("repos/monalisa/skills-repo/git/blobs/%s", uniqueSHA)),
+			httpmock.JSONResponse(map[string]any{
+				"sha": uniqueSHA, "encoding": "base64",
+				"content": base64.StdEncoding.EncodeToString([]byte(uniqueContent)),
+			}),
+		)
+
+		cache := NewBlobCache()
+		var lastDone, lastTotal int
+		var mu sync.Mutex
+		client := api.NewClientFromHTTP(&http.Client{Transport: reg})
+
+		FetchDescriptionsWithCache(client, "github.com", "monalisa", "skills-repo", skills, cache, func(done, total int) {
+			mu.Lock()
+			if done > lastDone {
+				lastDone = done
+			}
+			lastTotal = total
+			mu.Unlock()
+		})
+
+		assert.Equal(t, "Shared description", skills[0].Description)
+		assert.Equal(t, "Unique description", skills[1].Description)
+		assert.Equal(t, 2, lastDone)
+		assert.Equal(t, 2, lastTotal)
+		_, ok1 := cache.Get(sharedSHA)
+		_, ok2 := cache.Get(uniqueSHA)
+		assert.True(t, ok1)
+		assert.True(t, ok2)
 	})
 }

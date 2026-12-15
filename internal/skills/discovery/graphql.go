@@ -8,8 +8,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"maps"
+	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -44,6 +45,14 @@ const (
 
 	// restMaxConcurrency limits parallel REST blob requests over HTTP/2.
 	restMaxConcurrency = 16
+
+	// defaultBlobCacheMaxBytes bounds in-memory BlobCache retention so large
+	// installations cannot exhaust memory.
+	defaultBlobCacheMaxBytes = 16 * 1024 * 1024
+
+	// maxBufferedBlobBytes bounds total estimated in-flight blob bytes across
+	// concurrent download workers during streaming installs.
+	maxBufferedBlobBytes = 16 * 1024 * 1024
 )
 
 // knownBinaryExts are file extensions whose Git blobs are almost certainly
@@ -62,35 +71,190 @@ var knownBinaryExts = map[string]struct{}{
 // BlobCache stores SHA-verified raw Git blob bytes keyed by blob SHA so files
 // fetched during discovery, description loading, provenance checks, or
 // multi-host installation are downloaded at most once.
+//
+// In-memory retention is bounded by maxBytes. When disk spilling is enabled
+// via EnableDiskSpill, overflow entries are written to a private temporary
+// directory that is removed when Close is called.
 type BlobCache struct {
-	mu    sync.RWMutex
-	blobs map[string][]byte
+	mu         sync.RWMutex
+	maxBytes   int
+	usedBytes  int
+	blobs      map[string][]byte
+	diskSpill  bool
+	spillDir   string
+	spillPaths map[string]string
 }
 
-// NewBlobCache creates an empty BlobCache.
+// NewBlobCache creates an empty BlobCache with the default in-memory byte cap.
 func NewBlobCache() *BlobCache {
-	return &BlobCache{blobs: make(map[string][]byte)}
+	return NewBlobCacheWithLimit(defaultBlobCacheMaxBytes)
 }
 
-// Get returns the cached raw bytes for sha, if present.
+// NewBlobCacheWithLimit creates an empty BlobCache capped at maxBytes in RAM.
+func NewBlobCacheWithLimit(maxBytes int) *BlobCache {
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	return &BlobCache{
+		maxBytes: maxBytes,
+		blobs:    make(map[string][]byte),
+	}
+}
+
+// EnableDiskSpill allows entries that would exceed the in-memory cap to spill
+// to a temporary directory on disk, preserving cross-plan deduplication without
+// growing memory. Callers should defer Close to remove any spilled files.
+func (c *BlobCache) EnableDiskSpill() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.diskSpill = true
+	if c.spillPaths == nil {
+		c.spillPaths = make(map[string]string)
+	}
+	c.mu.Unlock()
+}
+
+// Close releases cached references and deletes any disk-spilled files.
+func (c *BlobCache) Close() error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	dir := c.spillDir
+	c.blobs = make(map[string][]byte)
+	c.usedBytes = 0
+	c.spillDir = ""
+	c.spillPaths = nil
+	c.diskSpill = false
+	c.mu.Unlock()
+
+	if dir != "" {
+		return os.RemoveAll(dir)
+	}
+	return nil
+}
+
+// Get returns the cached raw bytes for sha, if present in memory or on disk.
 func (c *BlobCache) Get(sha string) ([]byte, bool) {
 	if c == nil || sha == "" {
 		return nil, false
 	}
 	c.mu.RLock()
-	data, ok := c.blobs[sha]
+	if data, ok := c.blobs[sha]; ok {
+		c.mu.RUnlock()
+		return data, true
+	}
+	spillPath := c.spillPaths[sha]
 	c.mu.RUnlock()
-	return data, ok
+
+	if spillPath == "" {
+		return nil, false
+	}
+	data, err := os.ReadFile(spillPath)
+	if err != nil {
+		return nil, false
+	}
+	return data, true
 }
 
-// Set stores verified raw bytes for sha.
+// Set stores verified raw bytes for sha within the in-memory byte budget,
+// spilling to disk if EnableDiskSpill was called or skipping retention if full.
 func (c *BlobCache) Set(sha string, data []byte) {
 	if c == nil || sha == "" {
 		return
 	}
+
 	c.mu.Lock()
-	c.blobs[sha] = data
+	if _, ok := c.blobs[sha]; ok {
+		c.mu.Unlock()
+		return
+	}
+	if _, ok := c.spillPaths[sha]; ok {
+		c.mu.Unlock()
+		return
+	}
+	if len(data) <= c.maxBytes && c.usedBytes+len(data) <= c.maxBytes {
+		c.blobs[sha] = data
+		c.usedBytes += len(data)
+		c.mu.Unlock()
+		return
+	}
+	if !c.diskSpill {
+		c.mu.Unlock()
+		return
+	}
+	dir := c.spillDir
+	if dir == "" {
+		var err error
+		dir, err = os.MkdirTemp("", "gh-skill-blobs-")
+		if err != nil {
+			c.mu.Unlock()
+			return
+		}
+		c.spillDir = dir
+	}
 	c.mu.Unlock()
+
+	// Hash the cache key to produce a safe fixed-length filename regardless of
+	// key format (for example, non-hex test SHAs).
+	keyHash := sha256.Sum256([]byte(sha))
+	target := filepath.Join(dir, hex.EncodeToString(keyHash[:]))
+	if err := os.WriteFile(target, data, 0o600); err != nil {
+		return
+	}
+
+	c.mu.Lock()
+	if c.spillDir == dir && c.spillPaths != nil {
+		c.spillPaths[sha] = target
+	} else {
+		_ = os.Remove(target)
+	}
+	c.mu.Unlock()
+}
+
+// byteBudget bounds total estimated in-flight blob bytes across concurrent
+// download workers. Requests larger than capacity are clamped to capacity so
+// oversized files run one at a time without deadlocking.
+type byteBudget struct {
+	mu       sync.Mutex
+	cond     *sync.Cond
+	capacity int
+	used     int
+}
+
+func newByteBudget(capacity int) *byteBudget {
+	b := &byteBudget{capacity: max(capacity, 1)}
+	b.cond = sync.NewCond(&b.mu)
+	return b
+}
+
+func (b *byteBudget) acquire(bytes int) int {
+	cost := bytes
+	if cost <= 0 {
+		cost = defaultBlobSizeEstimate
+	}
+	if cost > b.capacity {
+		cost = b.capacity
+	}
+	b.mu.Lock()
+	for b.used+cost > b.capacity {
+		b.cond.Wait()
+	}
+	b.used += cost
+	b.mu.Unlock()
+	return cost
+}
+
+func (b *byteBudget) release(cost int) {
+	b.mu.Lock()
+	b.used -= cost
+	if b.used < 0 {
+		b.used = 0
+	}
+	b.cond.Broadcast()
+	b.mu.Unlock()
 }
 
 // RepoLookupError reports a failure to fetch repository metadata itself, as
@@ -631,8 +795,37 @@ type blobReq struct {
 func FetchBlobs(client *api.Client, host, owner, repo string, files []SkillFile, cache *BlobCache) (map[string][]byte, map[string]error) {
 	results := make(map[string][]byte, len(files))
 	errs := make(map[string]error)
-	if len(files) == 0 {
-		return results, errs
+	var mu sync.Mutex
+	FetchBlobsFunc(client, host, owner, repo, files, cache, true, func(sha string, data []byte, err error) {
+		mu.Lock()
+		if err != nil {
+			errs[sha] = err
+		} else {
+			results[sha] = data
+		}
+		mu.Unlock()
+	})
+	return results, errs
+}
+
+// FetchBlobsFunc streams the exact raw bytes for all requested files,
+// deduplicated by SHA, invoking onBlob once per unique non-empty SHA as each
+// blob becomes available. In-flight buffered bytes are capped to avoid memory
+// exhaustion on large installations.
+//
+// Blobs already present in cache are delivered without a network call. When
+// cacheBlobs is true, newly downloaded blobs are stored in cache (subject to
+// its memory budget and optional disk spill); when false, bytes are passed to
+// onBlob and not retained in cache.
+//
+// onBlob may be called concurrently from multiple worker goroutines.
+func FetchBlobsFunc(client *api.Client, host, owner, repo string, files []SkillFile, cache *BlobCache, cacheBlobs bool, onBlob func(sha string, data []byte, err error)) {
+	fetchBlobsFuncWithBudget(client, host, owner, repo, files, cache, cacheBlobs, maxBufferedBlobBytes, onBlob)
+}
+
+func fetchBlobsFuncWithBudget(client *api.Client, host, owner, repo string, files []SkillFile, cache *BlobCache, cacheBlobs bool, maxBufferedBytes int, onBlob func(sha string, data []byte, err error)) {
+	if len(files) == 0 || onBlob == nil {
+		return
 	}
 
 	seen := make(map[string]int, len(files))
@@ -648,8 +841,8 @@ func FetchBlobs(client *api.Client, host, owner, repo string, files []SkillFile,
 			continue
 		}
 		if data, ok := cache.Get(f.SHA); ok {
-			results[f.SHA] = data
 			seen[f.SHA] = -1
+			onBlob(f.SHA, data, nil)
 			continue
 		}
 		seen[f.SHA] = len(unique)
@@ -657,7 +850,7 @@ func FetchBlobs(client *api.Client, host, owner, repo string, files []SkillFile,
 	}
 
 	if len(unique) == 0 {
-		return results, errs
+		return
 	}
 
 	var gqlEligible []blobReq
@@ -677,12 +870,12 @@ func FetchBlobs(client *api.Client, host, owner, repo string, files []SkillFile,
 		gqlEligible = nil
 	}
 
-	var mu sync.Mutex
+	budget := newByteBudget(maxBufferedBytes)
 
 	// Start a shared REST worker pool so REST-direct blobs (large/binary) and
 	// any blobs discovered to need REST fallback by completed GraphQL batches
 	// stream immediately without waiting for all GraphQL waves to finish.
-	restJobs := make(chan string, len(unique))
+	restJobs := make(chan blobReq, len(unique))
 	var restWG sync.WaitGroup
 	var restStarted sync.Once
 	startRESTWorkers := func() {
@@ -690,16 +883,14 @@ func FetchBlobs(client *api.Client, host, owner, repo string, files []SkillFile,
 			workers := min(restMaxConcurrency, len(unique))
 			for range workers {
 				restWG.Go(func() {
-					for sha := range restJobs {
-						raw, err := fetchBlobRaw(client, host, owner, repo, sha)
-						mu.Lock()
-						if err != nil {
-							errs[sha] = err
-						} else {
-							results[sha] = raw
-							cache.Set(sha, raw)
+					for req := range restJobs {
+						cost := budget.acquire(req.size)
+						raw, err := fetchBlobRaw(client, host, owner, repo, req.sha)
+						if err == nil && cacheBlobs {
+							cache.Set(req.sha, raw)
 						}
-						mu.Unlock()
+						onBlob(req.sha, raw, err)
+						budget.release(cost)
 					}
 				})
 			}
@@ -709,7 +900,7 @@ func FetchBlobs(client *api.Client, host, owner, repo string, files []SkillFile,
 	if len(restDirect) > 0 {
 		startRESTWorkers()
 		for _, r := range restDirect {
-			restJobs <- r.sha
+			restJobs <- r
 		}
 	}
 
@@ -726,16 +917,21 @@ func FetchBlobs(client *api.Client, host, owner, repo string, files []SkillFile,
 		for range workers {
 			gqlWG.Go(func() {
 				for batch := range jobs {
-					batchRes, needFallback := fetchBlobBatchGraphQL(client, host, owner, repo, batch, cache)
-					if len(batchRes) > 0 {
-						mu.Lock()
-						maps.Copy(results, batchRes)
-						mu.Unlock()
+					batchSize := 0
+					for _, item := range batch {
+						if item.size > 0 {
+							batchSize += item.size
+						} else {
+							batchSize += defaultBlobSizeEstimate
+						}
 					}
+					cost := budget.acquire(batchSize)
+					needFallback := streamBlobBatchGraphQL(client, host, owner, repo, batch, cache, cacheBlobs, onBlob)
+					budget.release(cost)
 					if len(needFallback) > 0 {
 						startRESTWorkers()
-						for _, sha := range needFallback {
-							restJobs <- sha
+						for _, req := range needFallback {
+							restJobs <- req
 						}
 					}
 				}
@@ -746,8 +942,6 @@ func FetchBlobs(client *api.Client, host, owner, repo string, files []SkillFile,
 	gqlWG.Wait()
 	close(restJobs)
 	restWG.Wait()
-
-	return results, errs
 }
 
 func buildBlobBatches(items []blobReq) [][]blobReq {
@@ -803,7 +997,7 @@ func buildBlobBatches(items []blobReq) [][]blobReq {
 	return batches
 }
 
-func fetchBlobBatchGraphQL(client *api.Client, host, owner, repo string, batch []blobReq, cache *BlobCache) (map[string][]byte, []string) {
+func streamBlobBatchGraphQL(client *api.Client, host, owner, repo string, batch []blobReq, cache *BlobCache, cacheBlobs bool, onBlob func(sha string, data []byte, err error)) []blobReq {
 	shas := make([]string, len(batch))
 	for i, item := range batch {
 		shas[i] = item.sha
@@ -811,21 +1005,24 @@ func fetchBlobBatchGraphQL(client *api.Client, host, owner, repo string, batch [
 
 	rawBlobs, err := queryBlobsGraphQL(client, host, owner, repo, shas)
 	if err != nil {
-		return nil, shas
+		return batch
 	}
 
-	res := make(map[string][]byte, len(shas))
-	var fallback []string
-	for i, sha := range shas {
-		blob := rawBlobs[fmt.Sprintf("b%d", i)]
-		if raw, ok := validGraphQLBlob(blob, sha); ok {
-			res[sha] = raw
-			cache.Set(sha, raw)
+	var fallback []blobReq
+	for i, item := range batch {
+		alias := "b" + strconv.Itoa(i)
+		blob := rawBlobs[alias]
+		delete(rawBlobs, alias)
+		if raw, ok := validGraphQLBlob(blob, item.sha); ok {
+			if cacheBlobs {
+				cache.Set(item.sha, raw)
+			}
+			onBlob(item.sha, raw, nil)
 		} else {
-			fallback = append(fallback, sha)
+			fallback = append(fallback, item)
 		}
 	}
-	return res, fallback
+	return fallback
 }
 
 func queryBlobsGraphQL(client *api.Client, host, owner, repo string, shas []string) (map[string]*gqlBlob, error) {
@@ -979,6 +1176,8 @@ func FetchDescriptionsWithCache(client *api.Client, host, owner, repo string, sk
 		gqlGroups = nil
 	}
 
+	budget := newByteBudget(maxBufferedBlobBytes)
+
 	restJobs := make(chan descGroup, len(groups))
 	var restWG sync.WaitGroup
 	var restStarted sync.Once
@@ -988,15 +1187,16 @@ func FetchDescriptionsWithCache(client *api.Client, host, owner, repo string, sk
 			for range workers {
 				restWG.Go(func() {
 					for g := range restJobs {
-						content, err := FetchBlob(client, host, owner, repo, g.sha)
+						cost := budget.acquire(g.size)
+						raw, err := fetchBlobRaw(client, host, owner, repo, g.sha)
 						if err == nil {
-							raw := content.Raw()
-							cache.Set(g.sha, []byte(raw))
-							desc := parseDescriptionString(raw)
+							cache.Set(g.sha, raw)
+							desc := parseDescriptionBytes(raw)
 							for _, idx := range g.indices {
 								skills[idx].Description = desc
 							}
 						}
+						budget.release(cost)
 						markDone(len(g.indices))
 					}
 				})
@@ -1013,10 +1213,10 @@ func FetchDescriptionsWithCache(client *api.Client, host, owner, repo string, sk
 
 	var gqlWG sync.WaitGroup
 	if len(gqlGroups) > 0 {
-		// Build size-budgeted batches for descriptions. Even truncated SKILL.md
-		// blobs (>500KB) still have YAML frontmatter in their leading text, so
-		// we can extract Description without a REST round trip while only
-		// caching exact SHA-verified bytes.
+		// Build size-budgeted batches for descriptions. Most truncated SKILL.md
+		// blobs (>512 KB) still contain their YAML frontmatter in the leading
+		// text, so we can extract Description without a REST round trip while
+		// falling back to REST if truncated text cannot yield a description.
 		var batches [][]descGroup
 		var cur []descGroup
 		curBytes := 0
@@ -1050,33 +1250,55 @@ func FetchDescriptionsWithCache(client *api.Client, host, owner, repo string, sk
 		for range workers {
 			gqlWG.Go(func() {
 				for batch := range jobs {
+					batchSize := 0
 					shas := make([]string, len(batch))
 					for i, g := range batch {
 						shas[i] = g.sha
+						if g.size > 0 {
+							batchSize += min(g.size, gqlMaxBlobSize)
+						} else {
+							batchSize += defaultBlobSizeEstimate
+						}
 					}
+					cost := budget.acquire(batchSize)
 					rawBlobs, err := queryBlobsGraphQL(client, host, owner, repo, shas)
 					if err != nil {
+						budget.release(cost)
 						startRESTWorkers()
 						for _, g := range batch {
 							restJobs <- g
 						}
 						continue
 					}
+					var fallback []descGroup
 					for i, g := range batch {
 						blob := rawBlobs[fmt.Sprintf("b%d", i)]
 						if blob == nil || blob.Text == nil {
-							startRESTWorkers()
-							restJobs <- g
+							fallback = append(fallback, g)
 							continue
 						}
 						if raw, ok := validGraphQLBlob(blob, g.sha); ok {
 							cache.Set(g.sha, raw)
 						}
 						desc := parseDescriptionString(*blob.Text)
+						// If GraphQL truncated SKILL.md before the closing frontmatter
+						// delimiter (or mid-frontmatter), fall back to REST so the
+						// complete blob can be parsed instead of losing the description.
+						if blob.IsTruncated && desc == "" {
+							fallback = append(fallback, g)
+							continue
+						}
 						for _, idx := range g.indices {
 							skills[idx].Description = desc
 						}
 						markDone(len(g.indices))
+					}
+					budget.release(cost)
+					if len(fallback) > 0 {
+						startRESTWorkers()
+						for _, g := range fallback {
+							restJobs <- g
+						}
 					}
 				}
 			})
