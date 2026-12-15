@@ -42,6 +42,9 @@ const (
 	refreshOutcomePersistFailed = "persist_failed"
 	// refreshOutcomeSkipped means gh did not attempt the exchange because the lock file was inaccessible.
 	refreshOutcomeSkipped = "skipped"
+	// refreshOutcomeLockTimeoutSkipped means gh timed out waiting for the refresh lock and did not attempt the exchange,
+	// because the access token was still valid beyond lockTimeoutRefreshLeeway.
+	refreshOutcomeLockTimeoutSkipped = "lock_timeout_skipped"
 	// refreshOutcomeStorageUnwritable means gh did not attempt the exchange because a write check on the storage that
 	// holds the credential failed, so a renewed credential could most likely not be stored.
 	refreshOutcomeStorageUnwritable = "storage_unwritable"

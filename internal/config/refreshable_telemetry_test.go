@@ -97,6 +97,19 @@ func TestRefreshTelemetry(t *testing.T) {
 			wantStorage: "keyring",
 		},
 		{
+			name:    "kept a token that is not about to expire after a lock timeout",
+			secure:  true,
+			lockErr: flock.ErrTimeout,
+			whileLock: func(t *testing.T) {
+				soon := time.Now().Add(5 * time.Minute)
+				setRefreshableKeyring(t, host, user, gh.Credential{Token: "old-access", RefreshToken: "old-refresh", ExpiresAt: &soon})
+			},
+			refresher:   func(*testing.T) gh.TokenRefresher { return renewingRefresher() },
+			wantOutcome: "lock_timeout_skipped",
+			wantLock:    "timeout",
+			wantStorage: "keyring",
+		},
+		{
 			name:   "rejected and adopted the peer's credential",
 			secure: true,
 			refresher: func(t *testing.T) gh.TokenRefresher {

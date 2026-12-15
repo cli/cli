@@ -1374,6 +1374,41 @@ func TestActiveTokenWithRefresh(t *testing.T) {
 		}
 	})
 
+	t.Run("after a lock timeout, keeps a token that is not about to expire", func(t *testing.T) {
+		authCfg := newTestAuthConfig(t)
+		authCfg.acquireRefreshLock = func(ctx context.Context, path string) (func(), error) {
+			return nil, flock.ErrTimeout
+		}
+		refresher := renewingRefresher()
+		authCfg.SetTokenRefresher(refresher)
+		loginRefreshableWithExpiry(t, authCfg, host, user, "old-access", "old-refresh", time.Now().Add(5*time.Minute), false)
+
+		credential, status, err := authCfg.ActiveTokenWithRefresh(host)
+
+		require.NoError(t, err)
+		require.Equal(t, gh.RefreshStatusUnnecessary, status)
+		require.Equal(t, "old-access", credential.Token)
+		require.Empty(t, refresher.RefreshCalls())
+		require.Empty(t, authCfg.Warnings())
+	})
+
+	t.Run("after a lock timeout, refreshes a token that is about to expire", func(t *testing.T) {
+		authCfg := newTestAuthConfig(t)
+		authCfg.acquireRefreshLock = func(ctx context.Context, path string) (func(), error) {
+			return nil, flock.ErrTimeout
+		}
+		refresher := renewingRefresher()
+		authCfg.SetTokenRefresher(refresher)
+		loginRefreshableWithExpiry(t, authCfg, host, user, "old-access", "old-refresh", time.Now().Add(time.Minute), false)
+
+		credential, status, err := authCfg.ActiveTokenWithRefresh(host)
+
+		require.NoError(t, err)
+		require.Equal(t, gh.RefreshStatusDone, status)
+		require.Equal(t, "new-access", credential.Token)
+		require.Len(t, refresher.RefreshCalls(), 1)
+	})
+
 	t.Run("cannot refresh when no refresher is configured", func(t *testing.T) {
 		authCfg := newTestAuthConfig(t)
 		loginRefreshableWithExpiry(t, authCfg, host, user, "old-access", "old-refresh", time.Now().Add(-time.Hour), false)

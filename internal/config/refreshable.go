@@ -383,10 +383,22 @@ func (c *AuthConfig) setRefreshableInConfig(hostname, username string, credentia
 // on the verge of expiring is renewed before it can fail an in-flight request.
 const refreshExpiryLeeway = 10 * time.Minute
 
+// lockTimeoutRefreshLeeway is how close to expiry an access token must be for gh to refresh it after timing out on the
+// refresh lock. A lock held that long most likely belongs to a process stuck in its own exchange of the same refresh
+// token, so a token that is still valid for longer is used as is rather than spending the refresh token a second time.
+// A token closer to expiry is still refreshed, so gh keeps working when the lock holder never finishes.
+const lockTimeoutRefreshLeeway = 2 * time.Minute
+
 // accessTokenNeedsRefresh reports whether the credential's access token has expired or falls within refreshExpiryLeeway
 // of expiring as of now. A credential with no recorded expiry is treated as needing a refresh, since gh cannot prove
 // the token is still valid. A debug lifetime override is anchored at the token's original issuance.
 func accessTokenNeedsRefresh(credential gh.Credential, now time.Time) bool {
+	return accessTokenExpiresWithin(credential, now, refreshExpiryLeeway)
+}
+
+// accessTokenExpiresWithin reports whether the credential's access token has expired or expires within leeway of now,
+// following the rules of accessTokenNeedsRefresh.
+func accessTokenExpiresWithin(credential gh.Credential, now time.Time, leeway time.Duration) bool {
 	if credential.ExpiresAt == nil {
 		return true
 	}
@@ -395,7 +407,7 @@ func accessTokenNeedsRefresh(credential gh.Credential, now time.Time) bool {
 		issuedAt := credential.ExpiresAt.Add(-time.Duration(credential.ExpiresIn) * time.Second)
 		expiresAt = issuedAt.Add(lifetime)
 	}
-	return !now.Add(refreshExpiryLeeway).Before(expiresAt)
+	return !now.Add(leeway).Before(expiresAt)
 }
 
 // simulateRefreshTokenExpired simulates refresh token expiry when a debug lifetime override is set.
@@ -426,8 +438,9 @@ func credentialFromRefreshable(renewed gh.RefreshableCredential, source string) 
 
 // refreshCredentialForUser renews the given refreshable credential when its access token is expiring and persists the
 // renewal to the same storage the credential already lives in. The caller supplies the already-resolved credential. It
-// returns the credential to use and the outcome: RefreshStatusUnnecessary when the token is still valid or another
-// process replaced the stored credential (see credentialRotatedByPeer), RefreshStatusInapplicable when no refresher is
+// returns the credential to use and the outcome: RefreshStatusUnnecessary when the token is still valid, another
+// process replaced the stored credential (see credentialRotatedByPeer), or the refresh lock timed out while the token
+// remains valid beyond lockTimeoutRefreshLeeway, RefreshStatusInapplicable when no refresher is
 // configured, RefreshStatusExpired when the server rejected the refresh token and no replacement was stored (in which
 // case the user's stored credential is removed so re-authentication is required), RefreshStatusFailed
 // when the exchange or persistence fails for a transient reason, RefreshStatusSkipped when the refresh lock file is
@@ -486,6 +499,15 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 		attempt.storage = refreshStorageType(secure)
 		if !accessTokenNeedsRefresh(current, timeNow()) {
 			attempt.outcome = refreshOutcomeAlreadyFresh
+			result = current
+			status = gh.RefreshStatusUnnecessary
+			return nil
+		}
+		// A lock held past refreshLockTimeout most likely belongs to a process stuck in its own exchange of this refresh
+		// token. Spending it again could only race that process, so keep presenting a token that is still valid for a
+		// while. See lockTimeoutRefreshLeeway.
+		if errors.Is(lockErr, flock.ErrTimeout) && !accessTokenExpiresWithin(current, timeNow(), lockTimeoutRefreshLeeway) {
+			attempt.outcome = refreshOutcomeLockTimeoutSkipped
 			result = current
 			status = gh.RefreshStatusUnnecessary
 			return nil
