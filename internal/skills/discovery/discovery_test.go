@@ -1080,6 +1080,32 @@ func TestDiscoverSkillsWithOptions(t *testing.T) {
 			assert.Equal(t, tt.wantSkills, names)
 		})
 	}
+
+	t.Run("IncludeFiles populates nested skill files from recursive tree", func(t *testing.T) {
+		reg := &httpmock.Registry{}
+		defer reg.Verify(t)
+		reg.Register(
+			httpmock.REST("GET", "repos/monalisa/octocat-skills/git/trees/abc123"),
+			httpmock.JSONResponse(map[string]any{
+				"sha": "abc123", "truncated": false,
+				"tree": []map[string]any{
+					{"path": "skills/code-review", "type": "tree", "sha": "tree-1"},
+					{"path": "skills/code-review/SKILL.md", "type": "blob", "sha": "blob-md", "size": 42},
+					{"path": "skills/code-review/scripts/check.sh", "type": "blob", "sha": "blob-sh", "size": 15},
+					{"path": "README.md", "type": "blob", "sha": "blob-readme", "size": 10},
+				},
+			}))
+		client := api.NewClientFromHTTP(&http.Client{Transport: reg})
+
+		skills, err := DiscoverSkillsWithOptions(client, "github.com", "monalisa", "octocat-skills", "abc123", DiscoverOptions{IncludeFiles: true})
+		require.NoError(t, err)
+		require.Len(t, skills, 1)
+		assert.Equal(t, 42, skills[0].BlobSize)
+		assert.Equal(t, []SkillFile{
+			{Path: "skills/code-review/SKILL.md", SHA: "blob-md", Size: 42},
+			{Path: "skills/code-review/scripts/check.sh", SHA: "blob-sh", Size: 15},
+		}, skills[0].Files)
+	})
 }
 
 func TestDiscoverSkillByPath(t *testing.T) {
@@ -1490,6 +1516,20 @@ func TestDiscoverLocalSkillsWithOptions(t *testing.T) {
 				require.NoError(t, os.WriteFile(filepath.Join(deepDir, "SKILL.md"), []byte("# deep-hidden"), 0o644))
 			},
 			wantSkills: []string{"deep-hidden", "hidden"},
+		},
+		{
+			name: "skips .git directory",
+			setup: func(t *testing.T, dir string) {
+				t.Helper()
+				gitSkillDir := filepath.Join(dir, ".git", "skills", "ignored")
+				require.NoError(t, os.MkdirAll(gitSkillDir, 0o755))
+				require.NoError(t, os.WriteFile(filepath.Join(gitSkillDir, "SKILL.md"), []byte("# ignored"), 0o644))
+
+				realDir := filepath.Join(dir, "skills", "real-skill")
+				require.NoError(t, os.MkdirAll(realDir, 0o755))
+				require.NoError(t, os.WriteFile(filepath.Join(realDir, "SKILL.md"), []byte("# real-skill"), 0o644))
+			},
+			wantSkills: []string{"real-skill"},
 		},
 		{
 			name:    "no skills at all",

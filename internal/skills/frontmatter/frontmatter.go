@@ -27,33 +27,48 @@ type ParseResult struct {
 	RawYAML  map[string]any
 }
 
-// Parse extracts YAML frontmatter from a SKILL.md file.
-// Frontmatter is delimited by --- on its own lines.
-func Parse(content string) (*ParseResult, error) {
+// extractFrontmatter splits SKILL.md content into the raw YAML frontmatter
+// section, the remaining body, and whether a valid frontmatter block was found.
+func extractFrontmatter(content string) (yamlContent, body string, found bool) {
 	trimmed := strings.TrimLeft(content, "\r\n")
 	if !strings.HasPrefix(trimmed, delimiter) {
-		return &ParseResult{Body: content}, nil
+		return "", content, false
 	}
 
 	rest := trimmed[len(delimiter):]
 	rest = strings.TrimLeft(rest, "\r\n")
 	before, after, ok := strings.Cut(rest, "\n"+delimiter)
 	if !ok {
+		return "", content, false
+	}
+
+	return before, strings.TrimLeft(after, "\r\n"), true
+}
+
+// Parse extracts YAML frontmatter from a SKILL.md file.
+// Frontmatter is delimited by --- on its own lines.
+func Parse(content string) (*ParseResult, error) {
+	yamlContent, body, ok := extractFrontmatter(content)
+	if !ok {
 		return &ParseResult{Body: content}, nil
 	}
 
-	yamlContent := before
-	body := after
-	body = strings.TrimLeft(body, "\r\n")
-
-	var rawYAML map[string]any
-	if err := yaml.Unmarshal([]byte(yamlContent), &rawYAML); err != nil {
+	// Parse YAML once into an AST, then decode both the raw map and typed
+	// Metadata from the same node to avoid parsing the YAML text twice.
+	var node yaml.Node
+	if err := yaml.Unmarshal([]byte(yamlContent), &node); err != nil {
 		return nil, fmt.Errorf("invalid frontmatter YAML: %w", err)
 	}
 
+	var rawYAML map[string]any
 	var meta Metadata
-	if err := yaml.Unmarshal([]byte(yamlContent), &meta); err != nil {
-		return nil, fmt.Errorf("invalid frontmatter YAML: %w", err)
+	if node.Kind != 0 {
+		if err := node.Decode(&rawYAML); err != nil {
+			return nil, fmt.Errorf("invalid frontmatter YAML: %w", err)
+		}
+		if err := node.Decode(&meta); err != nil {
+			return nil, fmt.Errorf("invalid frontmatter YAML: %w", err)
+		}
 	}
 
 	return &ParseResult{
@@ -61,6 +76,22 @@ func Parse(content string) (*ParseResult, error) {
 		Body:     body,
 		RawYAML:  rawYAML,
 	}, nil
+}
+
+// ParseMetadata extracts only the typed frontmatter Metadata from a SKILL.md
+// file, avoiding the extra map allocation of Parse when callers do not need
+// RawYAML or Body.
+func ParseMetadata(content string) (Metadata, error) {
+	yamlContent, _, ok := extractFrontmatter(content)
+	if !ok {
+		return Metadata{}, nil
+	}
+
+	var meta Metadata
+	if err := yaml.Unmarshal([]byte(yamlContent), &meta); err != nil {
+		return Metadata{}, fmt.Errorf("invalid frontmatter YAML: %w", err)
+	}
+	return meta, nil
 }
 
 // InjectGitHubMetadata adds GitHub tracking metadata to the spec-defined

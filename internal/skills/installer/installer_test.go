@@ -447,6 +447,41 @@ func TestInstall(t *testing.T) {
 			}
 		})
 	}
+	t.Run("uses pre-populated Files and BlobCache without issuing HTTP calls", func(t *testing.T) {
+		homeDir := t.TempDir()
+		t.Setenv("HOME", homeDir)
+		t.Setenv("USERPROFILE", homeDir)
+
+		destDir := t.TempDir()
+		reg := &httpmock.Registry{}
+		defer reg.Verify(t)
+		client := api.NewClientFromHTTP(&http.Client{Transport: reg})
+
+		cache := discovery.NewBlobCache()
+		cache.Set("cached-blob", []byte("# Cached Skill\n"))
+
+		res, err := Install(&Options{
+			Host:   "github.com",
+			Owner:  "monalisa",
+			Repo:   "octocat-skills",
+			Ref:    "refs/heads/main",
+			SHA:    "commit123",
+			Client: client,
+			Skills: []discovery.Skill{{
+				Name:    "code-review",
+				Path:    "skills/code-review",
+				TreeSHA: "tree-cr",
+				Files:   []discovery.SkillFile{{Path: "skills/code-review/SKILL.md", SHA: "cached-blob", Size: 15}},
+			}},
+			Dir:       destDir,
+			BlobCache: cache,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"code-review"}, res.Installed)
+		content, err := os.ReadFile(filepath.Join(destDir, "code-review", "SKILL.md"))
+		require.NoError(t, err)
+		assert.Contains(t, string(content), "# Cached Skill")
+	})
 }
 
 func TestInstallSingleSkillFailureStillCompletesProgress(t *testing.T) {

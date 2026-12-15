@@ -4,7 +4,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"path"
@@ -13,8 +12,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync"
-	"sync/atomic"
 
 	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/internal/safeurl"
@@ -47,10 +44,12 @@ type Skill struct {
 	Name        string
 	Namespace   string // author/scope prefix for namespaced skills
 	Description string
-	Path        string // path within the repo, e.g. "skills/git-commit"
-	BlobSHA     string // SHA of the SKILL.md blob
-	TreeSHA     string // SHA of the skill directory tree
-	Convention  string // which directory convention matched
+	Path        string      // path within the repo, e.g. "skills/git-commit"
+	BlobSHA     string      // SHA of the SKILL.md blob
+	BlobSize    int         // size in bytes of the SKILL.md blob (0 if unknown)
+	TreeSHA     string      // SHA of the skill directory tree
+	Convention  string      // which directory convention matched
+	Files       []SkillFile // complete file list when already enumerated during discovery
 }
 
 // DisplayName returns the skill name, prefixed with namespace if present
@@ -571,6 +570,10 @@ func matchHiddenDirConventions(entry treeEntry) *skillMatch {
 
 // DiscoverOptions controls optional discovery behaviors.
 type DiscoverOptions struct {
+	// IncludeFiles populates each discovered Skill's Files slice from the
+	// already-fetched recursive repository tree so installers do not need
+	// to issue a separate subtree API request per skill.
+	IncludeFiles bool
 }
 
 // DiscoverSkills finds all non-hidden-dir skills in a repository at the given
@@ -661,6 +664,7 @@ func DiscoverSkillsWithOptions(client *api.Client, host, owner, repo, commitSHA 
 			Namespace:  m.namespace,
 			Path:       m.skillDir,
 			BlobSHA:    m.entry.SHA,
+			BlobSize:   m.entry.Size,
 			TreeSHA:    treeSHAs[m.skillDir],
 			Convention: m.convention,
 		})
@@ -669,6 +673,27 @@ func DiscoverSkillsWithOptions(client *api.Client, host, owner, repo, commitSHA 
 	sort.SliceStable(skills, func(i, j int) bool {
 		return skills[i].DisplayName() < skills[j].DisplayName()
 	})
+
+	if opts.IncludeFiles {
+		skillIdxByDir := make(map[string]int, len(skills))
+		for i := range skills {
+			skillIdxByDir[skills[i].Path] = i
+		}
+		for _, entry := range tree.Tree {
+			if entry.Type != "blob" {
+				continue
+			}
+			for d := path.Dir(entry.Path); d != "." && d != "/"; d = path.Dir(d) {
+				if idx, ok := skillIdxByDir[d]; ok {
+					skills[idx].Files = append(skills[idx].Files, SkillFile{
+						Path: entry.Path,
+						SHA:  entry.SHA,
+						Size: entry.Size,
+					})
+				}
+			}
+		}
+	}
 
 	return skills, nil
 }
@@ -682,52 +707,16 @@ func fetchDescription(client *api.Client, host, owner, repo string, skill *Skill
 	if err != nil {
 		return ""
 	}
-	result, err := frontmatter.Parse(content.Raw())
+	meta, err := frontmatter.ParseMetadata(content.Raw())
 	if err != nil {
 		return ""
 	}
-	return result.Metadata.Description
+	return meta.Description
 }
 
 // FetchDescriptionsConcurrent fetches descriptions with bounded concurrency.
 func FetchDescriptionsConcurrent(client *api.Client, host, owner, repo string, skills []Skill, onProgress func(done, total int)) {
-	total := 0
-	for _, s := range skills {
-		if s.Description == "" {
-			total++
-		}
-	}
-	if total == 0 {
-		return
-	}
-
-	const maxWorkers = 10
-	var wg sync.WaitGroup
-	var done atomic.Int32
-
-	jobs := make(chan *Skill)
-
-	workers := min(maxWorkers, total)
-	for range workers {
-		wg.Go(func() {
-			for s := range jobs {
-				s.Description = fetchDescription(client, host, owner, repo, s)
-
-				d := int(done.Add(1))
-				if onProgress != nil {
-					onProgress(d, total)
-				}
-			}
-		})
-	}
-
-	for i := range skills {
-		if skills[i].Description == "" {
-			jobs <- &skills[i]
-		}
-	}
-	close(jobs)
-	wg.Wait()
+	FetchDescriptionsWithCache(client, host, owner, repo, skills, nil, onProgress)
 }
 
 // DiscoverSkillByPathOptions controls optional behavior for DiscoverSkillByPathWithOptions.
@@ -799,27 +788,7 @@ func DiscoverSkillByPathWithOptions(client *api.Client, host, owner, repo, commi
 		return nil, fmt.Errorf("no SKILL.md found in %s", skillPath)
 	}
 
-	var namespace, convention string
-	parts := strings.Split(skillPath, "/")
-	for i, p := range parts {
-		if p != "skills" {
-			continue
-		}
-
-		// Plugin convention: .../plugins/<ns>/skills/<name>
-		if i >= 2 && parts[i-2] == "plugins" {
-			namespace = parts[i-1]
-			convention = "plugins"
-			break
-		}
-
-		// Namespaced skill convention: .../skills/<ns>/<name>
-		afterSkills := parts[i+1:]
-		if len(afterSkills) >= 2 {
-			namespace = afterSkills[0]
-		}
-		break
-	}
+	namespace, convention := parseSkillPathMeta(skillPath)
 
 	skill := &Skill{
 		Name:       skillName,
@@ -962,9 +931,9 @@ func FetchBlob(client *api.Client, host, owner, repo, sha string) (iostreams.Unt
 		return iostreams.Untrusted{}, fmt.Errorf("unexpected blob encoding: %s", resp.Encoding)
 	}
 
-	// GitHub API returns base64 with embedded newlines; use the StdEncoding
-	// decoder via a reader to handle them transparently.
-	decoded, err := io.ReadAll(base64.NewDecoder(base64.StdEncoding, strings.NewReader(resp.Content)))
+	// GitHub API returns base64 with embedded newlines; DecodeString ignores
+	// \r and \n and allocates a single output buffer.
+	decoded, err := base64.StdEncoding.DecodeString(resp.Content)
 	if err != nil {
 		return iostreams.Untrusted{}, fmt.Errorf("could not decode blob content: %w", err)
 	}
@@ -1026,15 +995,22 @@ func DiscoverLocalSkillsWithOptions(dir string, opts DiscoverOptions) ([]Skill, 
 	var skills []Skill
 	seen := make(map[string]bool)
 
-	err = filepath.Walk(absDir, func(p string, info os.FileInfo, walkErr error) error {
+	err = filepath.WalkDir(absDir, func(p string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
 		// Skip symlinks to avoid following links outside the source tree.
-		if info.Mode()&os.ModeSymlink != 0 {
+		if d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
-		if info.IsDir() || info.Name() != "SKILL.md" {
+		if d.IsDir() {
+			// Never descend into Git metadata directories.
+			if d.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Name() != "SKILL.md" {
 			return nil
 		}
 
@@ -1095,12 +1071,12 @@ func localSkillFromDir(dir string) (*Skill, error) {
 	name := filepath.Base(dir)
 	var description string
 
-	result, parseErr := frontmatter.Parse(string(data))
+	meta, parseErr := frontmatter.ParseMetadata(string(data))
 	if parseErr == nil {
-		if result.Metadata.Name != "" {
-			name = result.Metadata.Name
+		if meta.Name != "" {
+			name = meta.Name
 		}
-		description = result.Metadata.Description
+		description = meta.Description
 	}
 
 	if !validateName(name) {

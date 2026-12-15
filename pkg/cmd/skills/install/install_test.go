@@ -2,10 +2,11 @@ package install
 
 import (
 	"bytes"
+	"crypto/sha1" //nolint:gosec // Git blob SHA-1 test helper.
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -220,27 +221,65 @@ func TestNewCmdInstall(t *testing.T) {
 
 // --- HTTP stub helpers ---
 
-// stubResolveVersion registers API stubs for the repository lookup and
-// latest release + tag resolution.
+// testGitBlobSHA1 returns the real Git blob SHA-1 hex digest for content.
+func testGitBlobSHA1(content string) string {
+	h := sha1.New() //nolint:gosec // Git blob SHA-1 test helper.
+	_, _ = fmt.Fprintf(h, "blob %d\x00%s", len(content), content)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// stubResolveVersion registers the GraphQL stub for repository lookup and
+// latest release tag resolution.
 func stubResolveVersion(reg *httpmock.Registry, owner, repo, tag, sha string) {
-	stubRepository(reg, owner, repo, httpmock.StringResponse(`{"id": 1}`))
-	stubResolveLatestTag(reg, owner, repo, tag, sha)
+	stubResolveVersionWithRepo(reg, owner, repo, 1, "", tag, sha)
 }
 
-// stubRepository registers the repository lookup made on every remote install.
-func stubRepository(reg *httpmock.Registry, owner, repo string, resp httpmock.Responder) {
-	reg.Register(httpmock.REST("GET", fmt.Sprintf("repos/%s/%s", owner, repo)), resp)
-}
-
-// stubResolveLatestTag registers API stubs for latest release + tag resolution.
-func stubResolveLatestTag(reg *httpmock.Registry, owner, repo, tag, sha string) {
+// stubResolveVersionWithRepo registers the GraphQL stub for repository lookup
+// (with custom ID and visibility) and latest release tag resolution.
+func stubResolveVersionWithRepo(reg *httpmock.Registry, owner, repo string, id int64, visibility, tag, sha string) {
 	reg.Register(
-		httpmock.REST("GET", fmt.Sprintf("repos/%s/%s/releases/latest", owner, repo)),
-		httpmock.StringResponse(fmt.Sprintf(`{"tag_name": %q}`, tag)),
+		httpmock.GraphQL("query SkillResolveLatest"),
+		httpmock.JSONResponse(map[string]any{
+			"data": map[string]any{
+				"repository": map[string]any{
+					"databaseId": id,
+					"visibility": strings.ToUpper(visibility),
+					"latestRelease": map[string]any{
+						"tagName": tag,
+						"tagCommit": map[string]any{
+							"oid": sha,
+						},
+					},
+					"defaultBranchRef": map[string]any{
+						"name":   "main",
+						"target": map[string]any{"oid": "default-branch-oid"},
+					},
+				},
+			},
+		}),
 	)
+}
+
+// stubResolveExplicitTag registers the GraphQL stub for an explicit tag ref.
+func stubResolveExplicitTag(reg *httpmock.Registry, owner, repo, sha string) {
 	reg.Register(
-		httpmock.REST("GET", fmt.Sprintf("repos/%s/%s/git/ref/tags%%2F%s", owner, repo, tag)),
-		httpmock.StringResponse(fmt.Sprintf(`{"object": {"sha": %q, "type": "commit"}}`, sha)),
+		httpmock.GraphQL("query SkillResolveRef"),
+		httpmock.JSONResponse(map[string]any{
+			"data": map[string]any{
+				"repository": map[string]any{
+					"databaseId": 1,
+					"visibility": "",
+					"branch":     nil,
+					"tag": map[string]any{
+						"target": map[string]any{
+							"__typename": "Commit",
+							"oid":        sha,
+						},
+					},
+					"commit": nil,
+				},
+			},
+		}),
 	)
 }
 
@@ -252,28 +291,48 @@ func stubDiscoverTree(reg *httpmock.Registry, owner, repo, sha, treeJSON string)
 	)
 }
 
-// stubInstallFiles registers subtree + blob stubs for installer.Install (one skill).
-func stubInstallFiles(reg *httpmock.Registry, owner, repo, treeSHA, blobSHA, content string) {
+// stubInstallFiles registers the blob stub for installer.Install (one skill).
+// Skill file lists are already populated from the recursive discovery tree, so
+// no subtree API call is needed.
+func stubInstallFiles(reg *httpmock.Registry, owner, repo, _, blobSHA, content string) {
 	encoded := base64.StdEncoding.EncodeToString([]byte(content))
-	reg.Register(
-		httpmock.REST("GET", fmt.Sprintf("repos/%s/%s/git/trees/%s", owner, repo, treeSHA)),
-		httpmock.StringResponse(fmt.Sprintf(`{"tree": [{"path": "SKILL.md", "type": "blob", "sha": %q, "size": 50}]}`, blobSHA)),
-	)
 	reg.Register(
 		httpmock.REST("GET", fmt.Sprintf("repos/%s/%s/git/blobs/%s", owner, repo, blobSHA)),
 		httpmock.StringResponse(fmt.Sprintf(`{"sha": %q, "content": %q, "encoding": "base64"}`, blobSHA, encoded)),
 	)
 }
 
-// stubSkillByPath registers stubs for DiscoverSkillByPath (contents API + tree).
-func stubSkillByPath(reg *httpmock.Registry, owner, repo, sha, skillPath, skillName, treeSHA string) {
-	parentPath := skillPath
-	if idx := strings.LastIndex(skillPath, "/"); idx >= 0 {
-		parentPath = skillPath[:idx]
-	}
+// stubSkillByPath registers the GraphQL stub for DiscoverSkillByPathGraphQL.
+func stubSkillByPath(reg *httpmock.Registry, _, _, _, skillPath, _, treeSHA, content string) {
+	blobSHA := testGitBlobSHA1(content)
 	reg.Register(
-		httpmock.REST("GET", fmt.Sprintf("repos/%s/%s/contents/%s", owner, repo, url.PathEscape(parentPath))),
-		httpmock.StringResponse(fmt.Sprintf(`[{"name": %q, "path": %q, "sha": %q, "type": "dir"}]`, skillName, skillPath, treeSHA)),
+		httpmock.GraphQL("query SkillByPath"),
+		httpmock.JSONResponse(map[string]any{
+			"data": map[string]any{
+				"repository": map[string]any{
+					"skillObj": map[string]any{
+						"__typename": "Tree",
+						"oid":        treeSHA,
+						"entries": []map[string]any{
+							{
+								"name": "SKILL.md",
+								"path": skillPath + "/SKILL.md",
+								"type": "blob",
+								"oid":  blobSHA,
+								"size": len(content),
+							},
+						},
+					},
+					"skillMD": map[string]any{
+						"oid":         blobSHA,
+						"text":        content,
+						"byteSize":    len(content),
+						"isBinary":    false,
+						"isTruncated": false,
+					},
+				},
+			},
+		}),
 	)
 }
 
@@ -673,14 +732,7 @@ func TestInstallRun(t *testing.T) {
 			name:  "remote install with pin flag resolves version",
 			isTTY: true,
 			stubs: func(reg *httpmock.Registry) {
-				stubRepository(reg, "monalisa", "skills-repo", httpmock.StringResponse(`{"id": 1}`))
-				reg.Register(
-					httpmock.REST("GET", "repos/monalisa/skills-repo/git/ref/heads%2Fv2.0.0"),
-					httpmock.StatusStringResponse(404, "not found"))
-				reg.Register(
-					httpmock.REST("GET", "repos/monalisa/skills-repo/git/ref/tags%2Fv2.0.0"),
-					httpmock.StringResponse(`{"object": {"sha": "def456", "type": "commit"}}`),
-				)
+				stubResolveExplicitTag(reg, "monalisa", "skills-repo", "def456")
 				stubDiscoverTree(reg, "monalisa", "skills-repo", "def456",
 					singleSkillTreeJSON("git-commit", "treeSHA", "blobSHA"))
 				stubInstallFiles(reg, "monalisa", "skills-repo", "treeSHA", "blobSHA", gitCommitContent)
@@ -784,14 +836,7 @@ func TestInstallRun(t *testing.T) {
 			name:  "remote install with inline version parses name and version",
 			isTTY: true,
 			stubs: func(reg *httpmock.Registry) {
-				stubRepository(reg, "monalisa", "skills-repo", httpmock.StringResponse(`{"id": 1}`))
-				reg.Register(
-					httpmock.REST("GET", "repos/monalisa/skills-repo/git/ref/heads%2Fv1.2.0"),
-					httpmock.StatusStringResponse(404, "not found"))
-				reg.Register(
-					httpmock.REST("GET", "repos/monalisa/skills-repo/git/ref/tags%2Fv1.2.0"),
-					httpmock.StringResponse(`{"object": {"sha": "abc123", "type": "commit"}}`),
-				)
+				stubResolveExplicitTag(reg, "monalisa", "skills-repo", "abc123")
 				stubDiscoverTree(reg, "monalisa", "skills-repo", "abc123",
 					singleSkillTreeJSON("git-commit", "treeSHA", "blobSHA"))
 				stubInstallFiles(reg, "monalisa", "skills-repo", "treeSHA", "blobSHA", gitCommitContent)
@@ -818,11 +863,7 @@ func TestInstallRun(t *testing.T) {
 			isTTY: true,
 			stubs: func(reg *httpmock.Registry) {
 				stubResolveVersion(reg, "monalisa", "skills-repo", "v1.0.0", "abc123")
-				stubSkillByPath(reg, "monalisa", "skills-repo", "abc123", "skills/git-commit", "git-commit", "treeSHA")
-				// DiscoverSkillByPath: tree + blob (for fetchDescription)
-				stubInstallFiles(reg, "monalisa", "skills-repo", "treeSHA", "blobSHA", gitCommitContent)
-				// installer.Install: tree + blob (again, for writing files)
-				stubInstallFiles(reg, "monalisa", "skills-repo", "treeSHA", "blobSHA", gitCommitContent)
+				stubSkillByPath(reg, "monalisa", "skills-repo", "abc123", "skills/git-commit", "git-commit", "treeSHA", gitCommitContent)
 			},
 			opts: func(ios *iostreams.IOStreams, reg *httpmock.Registry) *InstallOptions {
 				t.Helper()
@@ -846,11 +887,7 @@ func TestInstallRun(t *testing.T) {
 			stubs: func(reg *httpmock.Registry) {
 				stubResolveVersion(reg, "monalisa", "skills-repo", "v1.0.0", "abc123")
 				stubSkillByPath(reg, "monalisa", "skills-repo", "abc123",
-					"terraform/code-generation/skills/terraform-style-guide", "terraform-style-guide", "treeSHA")
-				// DiscoverSkillByPath: tree + blob (for fetchDescription)
-				stubInstallFiles(reg, "monalisa", "skills-repo", "treeSHA", "blobSHA", gitCommitContent)
-				// installer.Install: tree + blob (again, for writing files)
-				stubInstallFiles(reg, "monalisa", "skills-repo", "treeSHA", "blobSHA", gitCommitContent)
+					"terraform/code-generation/skills/terraform-style-guide", "terraform-style-guide", "treeSHA", gitCommitContent)
 			},
 			opts: func(ios *iostreams.IOStreams, reg *httpmock.Registry) *InstallOptions {
 				t.Helper()
@@ -874,11 +911,7 @@ func TestInstallRun(t *testing.T) {
 			stubs: func(reg *httpmock.Registry) {
 				stubResolveVersion(reg, "monalisa", "skills-repo", "v1.0.0", "abc123")
 				stubSkillByPath(reg, "monalisa", "skills-repo", "abc123",
-					"packages/agent-skills/code-review", "code-review", "treeSHA")
-				// DiscoverSkillByPath: tree + blob (for fetchDescription)
-				stubInstallFiles(reg, "monalisa", "skills-repo", "treeSHA", "blobSHA", gitCommitContent)
-				// installer.Install: tree + blob (again, for writing files)
-				stubInstallFiles(reg, "monalisa", "skills-repo", "treeSHA", "blobSHA", gitCommitContent)
+					"packages/agent-skills/code-review", "code-review", "treeSHA", gitCommitContent)
 			},
 			opts: func(ios *iostreams.IOStreams, reg *httpmock.Registry) *InstallOptions {
 				t.Helper()
@@ -1052,9 +1085,7 @@ func TestInstallRun(t *testing.T) {
 						httpmock.REST("GET", fmt.Sprintf("repos/monalisa/octocat-skills/git/blobs/%s", blobSHA)),
 						httpmock.StringResponse(fmt.Sprintf(`{"sha": %q, "content": %q, "encoding": "base64"}`, blobSHA, encoded)))
 				}
-				// Install stubs for the selected skill (skill-01)
-				stubInstallFiles(reg, "monalisa", "octocat-skills", "tree-skill-01", "blob-skill-01",
-					"---\nname: skill-01\ndescription: Does skill-01 things\n---\n# Skill\n")
+				// Selected skill-01 blob is already cached from description fetch; no duplicate stub needed.
 			},
 			opts: func(ios *iostreams.IOStreams, reg *httpmock.Registry) *InstallOptions {
 				t.Helper()
@@ -1280,12 +1311,11 @@ func TestInstallRun(t *testing.T) {
 				stubResolveVersion(reg, "monalisa", "octocat-skills", "v1.0.0", "abc123")
 				stubDiscoverTree(reg, "monalisa", "octocat-skills", "abc123",
 					singleSkillTreeJSON("git-commit", "tree-gc", "blob-gc"))
-				// Blob stub for FetchDescriptionsConcurrent
+				// Blob stub for FetchDescriptionsWithCache (reused by provenance check and installer).
 				encoded := base64.StdEncoding.EncodeToString([]byte(gitCommitContent))
 				reg.Register(
 					httpmock.REST("GET", "repos/monalisa/octocat-skills/git/blobs/blob-gc"),
 					httpmock.StringResponse(fmt.Sprintf(`{"sha": "blob-gc", "content": %q, "encoding": "base64"}`, encoded)))
-				stubInstallFiles(reg, "monalisa", "octocat-skills", "tree-gc", "blob-gc", gitCommitContent)
 			},
 			opts: func(ios *iostreams.IOStreams, reg *httpmock.Registry) *InstallOptions {
 				t.Helper()
@@ -1447,8 +1477,7 @@ func TestInstallRun(t *testing.T) {
 				stubResolveVersion(reg, "monalisa", "octocat-skills", "v1.0.0", "abc123")
 				stubDiscoverTree(reg, "monalisa", "octocat-skills", "abc123",
 					singleSkillTreeJSON("git-commit", "tree-gc", "blob-gc"))
-				// Two install rounds (one per host)
-				stubInstallFiles(reg, "monalisa", "octocat-skills", "tree-gc", "blob-gc", gitCommitContent)
+				// Blob is downloaded once and shared across both host target directories.
 				stubInstallFiles(reg, "monalisa", "octocat-skills", "tree-gc", "blob-gc", gitCommitContent)
 			},
 			opts: func(ios *iostreams.IOStreams, reg *httpmock.Registry) *InstallOptions {
@@ -1640,6 +1669,201 @@ func TestInstallRun(t *testing.T) {
 			},
 			wantStdout: "Installed git-commit",
 		},
+		{
+			name:  "remote install by path prefetched in single GraphQL request",
+			isTTY: true,
+			stubs: func(reg *httpmock.Registry) {
+				skillSHA := testGitBlobSHA1(gitCommitContent)
+				reg.Register(
+					httpmock.GraphQL("query SkillResolveLatest"),
+					httpmock.JSONResponse(map[string]any{
+						"data": map[string]any{
+							"repository": map[string]any{
+								"databaseId":    42,
+								"visibility":    "PUBLIC",
+								"latestRelease": nil,
+								"defaultBranchRef": map[string]any{
+									"name":   "main",
+									"target": map[string]any{"oid": "head-sha-123"},
+								},
+								"prefetched": map[string]any{
+									"__typename": "Tree",
+									"oid":        "tree-prefetched",
+									"entries": []map[string]any{
+										{
+											"name": "SKILL.md",
+											"path": "skills/git-commit/SKILL.md",
+											"type": "blob",
+											"oid":  skillSHA,
+											"size": len(gitCommitContent),
+										},
+									},
+								},
+								"prefetchedSkillMD": map[string]any{
+									"oid":         skillSHA,
+									"text":        gitCommitContent,
+									"byteSize":    len(gitCommitContent),
+									"isBinary":    false,
+									"isTruncated": false,
+								},
+							},
+						},
+					}),
+				)
+			},
+			opts: func(ios *iostreams.IOStreams, reg *httpmock.Registry) *InstallOptions {
+				t.Helper()
+				targetDir := t.TempDir()
+				t.Setenv("TEST_PREFETCH_DIR", targetDir)
+				return &InstallOptions{
+					IO:           ios,
+					HttpClient:   func() (*http.Client, error) { return &http.Client{Transport: reg}, nil },
+					GitClient:    &git.Client{RepoDir: t.TempDir()},
+					SkillSource:  "monalisa/skills-repo",
+					SkillName:    "skills/git-commit",
+					Agent:        "github-copilot",
+					Scope:        "project",
+					ScopeChanged: true,
+					Dir:          targetDir,
+				}
+			},
+			assert: func(t *testing.T) {
+				dir := os.Getenv("TEST_PREFETCH_DIR")
+				mdData, err := os.ReadFile(filepath.Join(dir, "git-commit", "SKILL.md"))
+				require.NoError(t, err)
+				assert.Contains(t, string(mdData), "# Git Commit")
+			},
+			wantStdout: "Installed git-commit",
+		},
+		{
+			name:  "remote install batches text blobs via GraphQL and falls back to REST for binary and SHA mismatch",
+			isTTY: false,
+			stubs: func(reg *httpmock.Registry) {
+				skillSHA := testGitBlobSHA1(gitCommitContent)
+				refText := "reference text\n"
+				refSHA := testGitBlobSHA1(refText)
+				alteredRaw := "raw bytes with \x00 control\n"
+				alteredSHA := testGitBlobSHA1(alteredRaw)
+				pngBytes := "\x89PNG\r\n\x1a\n"
+				pngSHA := testGitBlobSHA1(pngBytes)
+
+				stubResolveVersion(reg, "monalisa", "skills-repo", "v1.0.0", "abc123")
+				treeJSON := fmt.Sprintf(
+					`{"path": "skills/git-commit", "type": "tree", "sha": "treeSHA"}, `+
+						`{"path": "skills/git-commit/SKILL.md", "type": "blob", "sha": %q, "size": %d}, `+
+						`{"path": "skills/git-commit/references/guide.md", "type": "blob", "sha": %q, "size": %d}, `+
+						`{"path": "skills/git-commit/references/raw.txt", "type": "blob", "sha": %q, "size": %d}, `+
+						`{"path": "skills/git-commit/assets/icon.png", "type": "blob", "sha": %q, "size": %d}`,
+					skillSHA, len(gitCommitContent),
+					refSHA, len(refText),
+					alteredSHA, len(alteredRaw),
+					pngSHA, len(pngBytes),
+				)
+				stubDiscoverTree(reg, "monalisa", "skills-repo", "abc123", treeJSON)
+				// checkUpstreamProvenance fetches SKILL.md once and caches it.
+				stubInstallFiles(reg, "monalisa", "skills-repo", "treeSHA", skillSHA, gitCommitContent)
+				// GraphQL batch returns refText cleanly and a mangled version of raw.txt
+				// (which must fail SHA-1 verification and fall back to REST).
+				reg.Register(
+					httpmock.GraphQL("query SkillFetchBlobs"),
+					httpmock.JSONResponse(map[string]any{
+						"data": map[string]any{
+							"repository": map[string]any{
+								"b0": map[string]any{"text": refText, "byteSize": len(refText), "isBinary": false, "isTruncated": false},
+								"b1": map[string]any{"text": "raw bytes with ^@ control\n", "byteSize": len(alteredRaw), "isBinary": false, "isTruncated": false},
+							},
+						},
+					}),
+				)
+				// REST fallback for SHA-mismatched raw.txt and direct REST for binary icon.png.
+				stubInstallFiles(reg, "monalisa", "skills-repo", "treeSHA", alteredSHA, alteredRaw)
+				stubInstallFiles(reg, "monalisa", "skills-repo", "treeSHA", pngSHA, pngBytes)
+			},
+			opts: func(ios *iostreams.IOStreams, reg *httpmock.Registry) *InstallOptions {
+				t.Helper()
+				targetDir := t.TempDir()
+				t.Setenv("TEST_BATCH_DIR", targetDir)
+				return &InstallOptions{
+					IO:           ios,
+					HttpClient:   func() (*http.Client, error) { return &http.Client{Transport: reg}, nil },
+					GitClient:    &git.Client{RepoDir: t.TempDir()},
+					SkillSource:  "monalisa/skills-repo",
+					SkillName:    "git-commit",
+					Agent:        "github-copilot",
+					Scope:        "project",
+					ScopeChanged: true,
+					Dir:          targetDir,
+				}
+			},
+			assert: func(t *testing.T) {
+				dir := os.Getenv("TEST_BATCH_DIR")
+				gotRef, err := os.ReadFile(filepath.Join(dir, "git-commit", "references", "guide.md"))
+				require.NoError(t, err)
+				assert.Equal(t, "reference text\n", string(gotRef))
+
+				gotRaw, err := os.ReadFile(filepath.Join(dir, "git-commit", "references", "raw.txt"))
+				require.NoError(t, err)
+				assert.Equal(t, "raw bytes with \x00 control\n", string(gotRaw))
+
+				gotPNG, err := os.ReadFile(filepath.Join(dir, "git-commit", "assets", "icon.png"))
+				require.NoError(t, err)
+				assert.Equal(t, "\x89PNG\r\n\x1a\n", string(gotPNG))
+			},
+			wantStdout: "Installed git-commit",
+		},
+		{
+			name:  "remote install from tenancy host targets tenancy API host",
+			isTTY: false,
+			stubs: func(reg *httpmock.Registry) {
+				reg.Register(
+					func(req *http.Request) bool {
+						return req.URL.Host == "api.mycompany.ghe.com" && httpmock.GraphQL("query SkillResolveLatest")(req)
+					},
+					httpmock.JSONResponse(map[string]any{
+						"data": map[string]any{
+							"repository": map[string]any{
+								"databaseId": 7,
+								"visibility": "INTERNAL",
+								"latestRelease": map[string]any{
+									"tagName":   "v1.0.0",
+									"tagCommit": map[string]any{"oid": "abc123"},
+								},
+							},
+						},
+					}),
+				)
+				reg.Register(
+					func(req *http.Request) bool {
+						return req.URL.Host == "api.mycompany.ghe.com" &&
+							httpmock.REST("GET", "repos/monalisa/skills-repo/git/trees/abc123")(req)
+					},
+					httpmock.StringResponse(fmt.Sprintf(`{"sha": "abc123", "tree": [%s]}`, singleSkillTreeJSON("git-commit", "treeSHA", "blobSHA"))),
+				)
+				encoded := base64.StdEncoding.EncodeToString([]byte(gitCommitContent))
+				reg.Register(
+					func(req *http.Request) bool {
+						return req.URL.Host == "api.mycompany.ghe.com" &&
+							httpmock.REST("GET", "repos/monalisa/skills-repo/git/blobs/blobSHA")(req)
+					},
+					httpmock.StringResponse(fmt.Sprintf(`{"sha": "blobSHA", "content": %q, "encoding": "base64"}`, encoded)),
+				)
+			},
+			opts: func(ios *iostreams.IOStreams, reg *httpmock.Registry) *InstallOptions {
+				t.Helper()
+				return &InstallOptions{
+					IO:           ios,
+					HttpClient:   func() (*http.Client, error) { return &http.Client{Transport: reg}, nil },
+					GitClient:    &git.Client{RepoDir: t.TempDir()},
+					SkillSource:  "mycompany.ghe.com/monalisa/skills-repo",
+					SkillName:    "git-commit",
+					Agent:        "github-copilot",
+					Scope:        "project",
+					ScopeChanged: true,
+					Dir:          t.TempDir(),
+				}
+			},
+			wantStdout: "Installed git-commit",
+		},
 	}
 
 	for _, tt := range tests {
@@ -1739,8 +1963,19 @@ func TestInstallRun_RepositoryID(t *testing.T) {
 		wantMeta string
 	}{
 		{
-			name:     "records the repository ID",
-			repoResp: httpmock.StringResponse(`{"id": 1296269}`),
+			name: "records the repository ID",
+			repoResp: httpmock.JSONResponse(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"databaseId": 1296269,
+						"visibility": "",
+						"latestRelease": map[string]any{
+							"tagName":   "v1.0.0",
+							"tagCommit": map[string]any{"oid": "abc123"},
+						},
+					},
+				},
+			}),
 			wantMeta: `github-repo-id: "1296269"`,
 		},
 		{
@@ -1759,8 +1994,7 @@ func TestInstallRun_RepositoryID(t *testing.T) {
 			reg := &httpmock.Registry{}
 			defer reg.Verify(t)
 
-			stubRepository(reg, "monalisa", "skills-repo", tt.repoResp)
-			stubResolveLatestTag(reg, "monalisa", "skills-repo", "v1.0.0", "abc123")
+			reg.Register(httpmock.GraphQL("query SkillResolveLatest"), tt.repoResp)
 			if tt.wantErr == "" {
 				stubDiscoverTree(reg, "monalisa", "skills-repo", "abc123",
 					singleSkillTreeJSON("git-commit", "treeSHA", "blobSHA"))
@@ -2726,11 +2960,7 @@ func TestInstallRun_TelemetryVisibility(t *testing.T) {
 			reg := &httpmock.Registry{}
 			defer reg.Verify(t)
 
-			stubRepository(reg, "monalisa", "octocat-skills", httpmock.JSONResponse(map[string]any{
-				"id":         1,
-				"visibility": tt.visibility,
-			}))
-			stubResolveLatestTag(reg, "monalisa", "octocat-skills", "v1.0.0", "abc123")
+			stubResolveVersionWithRepo(reg, "monalisa", "octocat-skills", 1, tt.visibility, "v1.0.0", "abc123")
 			stubDiscoverTree(reg, "monalisa", "octocat-skills", "abc123",
 				singleSkillTreeJSON("git-commit", "treeSHA", "blobSHA"))
 			stubInstallFiles(reg, "monalisa", "octocat-skills", "treeSHA", "blobSHA", gitCommitContent)
@@ -2801,18 +3031,14 @@ func TestInstallRun_TelemetryMultipleSkills(t *testing.T) {
 	reg := &httpmock.Registry{}
 	defer reg.Verify(t)
 
-	stubRepository(reg, "monalisa", "octocat-skills", httpmock.JSONResponse(map[string]any{
-		"id":         1,
-		"visibility": "public",
-	}))
-	stubResolveLatestTag(reg, "monalisa", "octocat-skills", "v1.0.0", "abc123")
+	stubResolveVersionWithRepo(reg, "monalisa", "octocat-skills", 1, "public", "v1.0.0", "abc123")
 	treeJSON := `{"path": "skills/git-commit", "type": "tree", "sha": "treeGC"}, ` +
 		`{"path": "skills/git-commit/SKILL.md", "type": "blob", "sha": "blobGC"}, ` +
 		`{"path": "skills/code-review", "type": "tree", "sha": "treeCR"}, ` +
 		`{"path": "skills/code-review/SKILL.md", "type": "blob", "sha": "blobCR"}`
 	stubDiscoverTree(reg, "monalisa", "octocat-skills", "abc123", treeJSON)
 
-	// Blob stubs for FetchDescriptionsConcurrent during interactive selection
+	// Blob stubs for FetchDescriptionsWithCache (reused by installer.Install without re-fetching).
 	encGC := base64.StdEncoding.EncodeToString([]byte(gitCommitContent))
 	encCR := base64.StdEncoding.EncodeToString([]byte(codeReviewContent))
 	reg.Register(
@@ -2821,9 +3047,6 @@ func TestInstallRun_TelemetryMultipleSkills(t *testing.T) {
 	reg.Register(
 		httpmock.REST("GET", "repos/monalisa/octocat-skills/git/blobs/blobCR"),
 		httpmock.StringResponse(fmt.Sprintf(`{"sha": "blobCR", "content": %q, "encoding": "base64"}`, encCR)))
-
-	stubInstallFiles(reg, "monalisa", "octocat-skills", "treeGC", "blobGC", gitCommitContent)
-	stubInstallFiles(reg, "monalisa", "octocat-skills", "treeCR", "blobCR", codeReviewContent)
 
 	ios, _, _, _ := iostreams.Test()
 	ios.SetStdoutTTY(true)
@@ -2876,14 +3099,6 @@ var republishedContent = heredoc.Doc(`
 	# Git Commit
 `)
 
-func stubContentsAPI(reg *httpmock.Registry, owner, repo, path, content string) {
-	encoded := base64.StdEncoding.EncodeToString([]byte(content))
-	reg.Register(
-		httpmock.REST("GET", fmt.Sprintf("repos/%s/%s/contents/%s", owner, repo, url.PathEscape(path))),
-		httpmock.StringResponse(fmt.Sprintf(`{"content": %q, "encoding": "base64"}`, encoded)),
-	)
-}
-
 func TestInstallRun_UpstreamDetection(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -2901,8 +3116,6 @@ func TestInstallRun_UpstreamDetection(t *testing.T) {
 				stubResolveVersion(reg, "monalisa", "skills-repo", "v1.0.0", "abc123")
 				stubDiscoverTree(reg, "monalisa", "skills-repo", "abc123",
 					singleSkillTreeJSON("git-commit", "treeSHA", "blobSHA"))
-				stubContentsAPI(reg, "monalisa", "skills-repo",
-					"skills/git-commit/SKILL.md", republishedContent)
 				stubInstallFiles(reg, "monalisa", "skills-repo",
 					"treeSHA", "blobSHA", republishedContent)
 			},
@@ -2938,13 +3151,11 @@ func TestInstallRun_UpstreamDetection(t *testing.T) {
 				stubResolveVersion(reg, "monalisa", "skills-repo", "v1.0.0", "abc123")
 				stubDiscoverTree(reg, "monalisa", "skills-repo", "abc123",
 					singleSkillTreeJSON("git-commit", "treeSHA", "blobSHA"))
-				stubContentsAPI(reg, "monalisa", "skills-repo",
-					"skills/git-commit/SKILL.md", republishedContent)
+				stubInstallFiles(reg, "monalisa", "skills-repo",
+					"treeSHA", "blobSHA", republishedContent)
 				stubResolveVersion(reg, "monalisa", "original-skills", "v2.0.0", "upstream456")
 				stubDiscoverTree(reg, "monalisa", "original-skills", "upstream456",
 					singleSkillTreeJSON("git-commit", "upTreeSHA", "upBlobSHA"))
-				stubContentsAPI(reg, "monalisa", "original-skills",
-					"skills/git-commit/SKILL.md", gitCommitContent)
 				stubInstallFiles(reg, "monalisa", "original-skills",
 					"upTreeSHA", "upBlobSHA", gitCommitContent)
 			},
@@ -2980,8 +3191,6 @@ func TestInstallRun_UpstreamDetection(t *testing.T) {
 				stubResolveVersion(reg, "monalisa", "skills-repo", "v1.0.0", "abc123")
 				stubDiscoverTree(reg, "monalisa", "skills-repo", "abc123",
 					singleSkillTreeJSON("git-commit", "treeSHA", "blobSHA"))
-				stubContentsAPI(reg, "monalisa", "skills-repo",
-					"skills/git-commit/SKILL.md", republishedContent)
 				stubInstallFiles(reg, "monalisa", "skills-repo",
 					"treeSHA", "blobSHA", republishedContent)
 			},
@@ -3009,13 +3218,11 @@ func TestInstallRun_UpstreamDetection(t *testing.T) {
 				stubResolveVersion(reg, "monalisa", "skills-repo", "v1.0.0", "abc123")
 				stubDiscoverTree(reg, "monalisa", "skills-repo", "abc123",
 					singleSkillTreeJSON("git-commit", "treeSHA", "blobSHA"))
-				stubContentsAPI(reg, "monalisa", "skills-repo",
-					"skills/git-commit/SKILL.md", republishedContent)
+				stubInstallFiles(reg, "monalisa", "skills-repo",
+					"treeSHA", "blobSHA", republishedContent)
 				stubResolveVersion(reg, "monalisa", "original-skills", "v2.0.0", "upstream456")
 				stubDiscoverTree(reg, "monalisa", "original-skills", "upstream456",
 					singleSkillTreeJSON("git-commit", "upTreeSHA", "upBlobSHA"))
-				stubContentsAPI(reg, "monalisa", "original-skills",
-					"skills/git-commit/SKILL.md", gitCommitContent)
 				stubInstallFiles(reg, "monalisa", "original-skills",
 					"upTreeSHA", "upBlobSHA", gitCommitContent)
 			},
@@ -3127,7 +3334,6 @@ func TestInstallRun_UpstreamDetectionEscapesRepoControlCharacters(t *testing.T) 
 	stubResolveVersion(reg, "monalisa", "skills-repo", "v1.0.0", "abc123")
 	stubDiscoverTree(reg, "monalisa", "skills-repo", "abc123",
 		singleSkillTreeJSON("git-commit", "treeSHA", "blobSHA"))
-	stubContentsAPI(reg, "monalisa", "skills-repo", "skills/git-commit/SKILL.md", content)
 	stubInstallFiles(reg, "monalisa", "skills-repo", "treeSHA", "blobSHA", content)
 	homeDir := t.TempDir()
 	t.Setenv("HOME", homeDir)

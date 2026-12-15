@@ -19,8 +19,14 @@ import (
 	"github.com/cli/cli/v2/internal/skills/registry"
 )
 
-// maxConcurrency limits parallel API requests to avoid rate limiting.
-const maxConcurrency = 5
+const (
+	// maxTreeConcurrency limits parallel subtree requests when skill file lists
+	// were not already populated during discovery.
+	maxTreeConcurrency = 10
+
+	// maxWriteConcurrency limits parallel local filesystem writes.
+	maxWriteConcurrency = 16
+)
 
 // Options configures an installation.
 type Options struct {
@@ -38,6 +44,7 @@ type Options struct {
 	GitRoot    string // git repository root (for project scope)
 	HomeDir    string // user home directory (for user scope)
 	Client     *api.Client
+	BlobCache  *discovery.BlobCache  // optional shared cache of verified raw blobs
 	OnProgress func(done, total int) // called after each skill is installed
 }
 
@@ -67,13 +74,87 @@ func Install(opts *Options) (*Result, error) {
 		}
 	}
 
-	if len(opts.Skills) == 1 {
-		skill := opts.Skills[0]
+	total := len(opts.Skills)
+	if total == 0 {
+		return &Result{Dir: targetDir}, nil
+	}
+
+	cache := opts.BlobCache
+	if cache == nil {
+		cache = discovery.NewBlobCache()
+	}
+
+	if opts.OnProgress != nil {
+		opts.OnProgress(0, total)
+	}
+
+	// Phase 1: Ensure every skill's file list is populated. Skills discovered
+	// via recursive repository tree or 2-level GraphQL path lookup already carry
+	// Files and require zero additional tree requests.
+	skillFiles := make([][]discovery.SkillFile, total)
+	skillErrs := make([]error, total)
+	var needTree []int
+	for i, skill := range opts.Skills {
+		if len(skill.Files) > 0 {
+			skillFiles[i] = skill.Files
+		} else {
+			needTree = append(needTree, i)
+		}
+	}
+
+	if len(needTree) == 1 {
+		i := needTree[0]
+		files, err := discovery.DiscoverSkillFiles(opts.Client, opts.Host, opts.Owner, opts.Repo, opts.Skills[i].TreeSHA, opts.Skills[i].Path)
+		if err != nil {
+			skillErrs[i] = fmt.Errorf("could not list skill files: %w", err)
+		} else {
+			skillFiles[i] = files
+		}
+	} else if len(needTree) > 1 {
+		treeJobs := make(chan int, len(needTree))
+		for _, idx := range needTree {
+			treeJobs <- idx
+		}
+		close(treeJobs)
+
+		var treeWG sync.WaitGroup
+		workers := min(maxTreeConcurrency, len(needTree))
+		for range workers {
+			treeWG.Go(func() {
+				for i := range treeJobs {
+					s := opts.Skills[i]
+					files, err := discovery.DiscoverSkillFiles(opts.Client, opts.Host, opts.Owner, opts.Repo, s.TreeSHA, s.Path)
+					if err != nil {
+						skillErrs[i] = fmt.Errorf("could not list skill files: %w", err)
+					} else {
+						skillFiles[i] = files
+					}
+				}
+			})
+		}
+		treeWG.Wait()
+	}
+
+	// Phase 2: Batch-fetch all unique blobs across all skills in one pass.
+	var allFiles []discovery.SkillFile
+	for i, files := range skillFiles {
+		if skillErrs[i] == nil {
+			allFiles = append(allFiles, files...)
+		}
+	}
+	blobs, blobErrs := discovery.FetchBlobs(opts.Client, opts.Host, opts.Owner, opts.Repo, allFiles, cache)
+
+	// Phase 3: Write skill files to disk.
+	if total == 1 {
 		if opts.OnProgress != nil {
-			opts.OnProgress(0, 1)
 			defer opts.OnProgress(1, 1)
 		}
-		if err := installSkill(opts, skill, targetDir); err != nil {
+		skill := opts.Skills[0]
+		err := skillErrs[0]
+		if err == nil {
+			err = writeSkillFiles(opts, skill, skillFiles[0], blobs, blobErrs, targetDir)
+		}
+		if err != nil {
 			return nil, fmt.Errorf("failed to install skill %q: %w", skill.InstallName(), err)
 		}
 		var warnings []string
@@ -83,42 +164,35 @@ func Install(opts *Options) (*Result, error) {
 		return &Result{Installed: []string{skill.InstallName()}, Dir: targetDir, Warnings: warnings}, nil
 	}
 
-	total := len(opts.Skills)
-	if opts.OnProgress != nil {
-		opts.OnProgress(0, total)
-	}
-
-	type job struct {
-		idx   int
-		skill discovery.Skill
-	}
-	jobs := make(chan job)
-
 	results := make([]skillResult, total)
-	var wg sync.WaitGroup
+	writeJobs := make(chan int, total)
+	for i := range total {
+		writeJobs <- i
+	}
+	close(writeJobs)
+
+	var writeWG sync.WaitGroup
 	var done atomic.Int32
-
-	workers := min(maxConcurrency, total)
+	workers := min(maxWriteConcurrency, total)
 	for range workers {
-		wg.Go(func() {
-			for j := range jobs {
-				err := installSkill(opts, j.skill, targetDir)
-				results[j.idx] = skillResult{name: j.skill.InstallName(), err: err}
-
+		writeWG.Go(func() {
+			for i := range writeJobs {
+				s := opts.Skills[i]
+				err := skillErrs[i]
+				if err == nil {
+					err = writeSkillFiles(opts, s, skillFiles[i], blobs, blobErrs, targetDir)
+				}
+				results[i] = skillResult{name: s.InstallName(), err: err}
 				if opts.OnProgress != nil {
 					opts.OnProgress(int(done.Add(1)), total)
 				}
 			}
 		})
 	}
-
-	for i, s := range opts.Skills {
-		jobs <- job{idx: i, skill: s}
-	}
-	close(jobs)
-	wg.Wait()
+	writeWG.Wait()
 
 	var installed []string
+	var records []lockfile.InstallRecord
 	var warnings []string
 	var firstErr error
 	for i, r := range results {
@@ -130,8 +204,23 @@ func Install(opts *Options) (*Result, error) {
 		}
 		installed = append(installed, r.name)
 		skill := opts.Skills[i]
-		if err := lockfile.RecordInstall(opts.Host, skill.InstallName(), opts.Owner, opts.Repo, skill.Path+"/SKILL.md", skill.TreeSHA, opts.PinnedRef); err != nil {
-			warnings = append(warnings, fmt.Sprintf("could not record install for %s: %v", skill.InstallName(), err))
+		records = append(records, lockfile.InstallRecord{
+			Host:      opts.Host,
+			SkillName: skill.InstallName(),
+			Owner:     opts.Owner,
+			Repo:      opts.Repo,
+			SkillPath: skill.Path + "/SKILL.md",
+			TreeSHA:   skill.TreeSHA,
+			PinnedRef: opts.PinnedRef,
+		})
+	}
+
+	// Phase 4: Record all installed skills in a single lockfile transaction.
+	if len(records) > 0 {
+		if err := lockfile.RecordInstalls(records); err != nil {
+			for _, rec := range records {
+				warnings = append(warnings, fmt.Sprintf("could not record install for %s: %v", rec.SkillName, err))
+			}
 		}
 	}
 
@@ -167,10 +256,39 @@ func InstallLocal(opts *LocalOptions) (*Result, error) {
 		}
 	}
 
-	var installed []string
-	for _, skill := range opts.Skills {
-		if err := installLocalSkill(opts.SourceDir, skill, targetDir); err != nil {
-			return nil, fmt.Errorf("failed to install skill %q: %w", skill.InstallName(), err)
+	if len(opts.Skills) <= 1 {
+		var installed []string
+		for _, skill := range opts.Skills {
+			if err := installLocalSkill(opts.SourceDir, skill, targetDir); err != nil {
+				return nil, fmt.Errorf("failed to install skill %q: %w", skill.InstallName(), err)
+			}
+			installed = append(installed, skill.InstallName())
+		}
+		return &Result{Installed: installed, Dir: targetDir}, nil
+	}
+
+	errs := make([]error, len(opts.Skills))
+	jobs := make(chan int, len(opts.Skills))
+	for i := range opts.Skills {
+		jobs <- i
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	workers := min(maxWriteConcurrency, len(opts.Skills))
+	for range workers {
+		wg.Go(func() {
+			for i := range jobs {
+				errs[i] = installLocalSkill(opts.SourceDir, opts.Skills[i], targetDir)
+			}
+		})
+	}
+	wg.Wait()
+
+	installed := make([]string, 0, len(opts.Skills))
+	for i, skill := range opts.Skills {
+		if errs[i] != nil {
+			return nil, fmt.Errorf("failed to install skill %q: %w", skill.InstallName(), errs[i])
 		}
 		installed = append(installed, skill.InstallName())
 	}
@@ -249,15 +367,24 @@ func installLocalSkill(sourceRoot string, skill discovery.Skill, baseDir string)
 }
 
 func installSkill(opts *Options, skill discovery.Skill, baseDir string) error {
+	files := skill.Files
+	if len(files) == 0 {
+		var err error
+		files, err = discovery.DiscoverSkillFiles(opts.Client, opts.Host, opts.Owner, opts.Repo, skill.TreeSHA, skill.Path)
+		if err != nil {
+			return fmt.Errorf("could not list skill files: %w", err)
+		}
+	}
+
+	blobs, blobErrs := discovery.FetchBlobs(opts.Client, opts.Host, opts.Owner, opts.Repo, files, opts.BlobCache)
+	return writeSkillFiles(opts, skill, files, blobs, blobErrs, baseDir)
+}
+
+func writeSkillFiles(opts *Options, skill discovery.Skill, files []discovery.SkillFile, blobs map[string][]byte, blobErrs map[string]error, baseDir string) error {
 	// Use skill.Name (not InstallName) for a flat directory layout.
 	skillDir := filepath.Join(baseDir, skill.Name)
 	if err := os.MkdirAll(skillDir, 0o755); err != nil {
 		return fmt.Errorf("could not create directory %s: %w", skillDir, err)
-	}
-
-	files, err := discovery.DiscoverSkillFiles(opts.Client, opts.Host, opts.Owner, opts.Repo, skill.TreeSHA, skill.Path)
-	if err != nil {
-		return fmt.Errorf("could not list skill files: %w", err)
 	}
 
 	safeSkillDir, err := safepaths.ParseAbsolute(skillDir)
@@ -265,15 +392,16 @@ func installSkill(opts *Options, skill discovery.Skill, baseDir string) error {
 		return fmt.Errorf("could not resolve skill directory path: %w", err)
 	}
 
-	for _, file := range files {
-		fetchedContent, err := discovery.FetchBlob(opts.Client, opts.Host, opts.Owner, opts.Repo, file.SHA)
-		if err != nil {
-			return fmt.Errorf("could not fetch %s: %w", file.Path, err)
-		}
+	createdDirs := map[string]bool{skillDir: true}
 
-		// Install path: the blob is written to disk verbatim, so the raw bytes
-		// must be preserved.
-		content := fetchedContent.Raw()
+	for _, file := range files {
+		if fetchErr, ok := blobErrs[file.SHA]; ok {
+			return fmt.Errorf("could not fetch %s: %w", file.Path, fetchErr)
+		}
+		rawBytes, ok := blobs[file.SHA]
+		if !ok {
+			return fmt.Errorf("could not fetch %s: missing blob %s", file.Path, file.SHA)
+		}
 
 		relPath := strings.TrimPrefix(file.Path, skill.Path+"/")
 
@@ -286,20 +414,25 @@ func installSkill(opts *Options, skill discovery.Skill, baseDir string) error {
 		}
 		destPath := safeDest.String()
 
-		if dir := filepath.Dir(destPath); dir != skillDir {
+		if dir := filepath.Dir(destPath); !createdDirs[dir] {
 			if err := os.MkdirAll(dir, 0o755); err != nil {
 				return fmt.Errorf("could not create directory: %w", err)
 			}
+			createdDirs[dir] = true
 		}
 
+		// Install path: the blob is written to disk verbatim, so the raw bytes
+		// must be preserved.
+		data := rawBytes
 		if filepath.Base(relPath) == "SKILL.md" {
-			content, err = frontmatter.InjectGitHubMetadata(content, opts.Host, opts.Owner, opts.Repo, opts.RepoID, opts.Ref, skill.TreeSHA, opts.PinnedRef, skill.Path)
+			injected, err := frontmatter.InjectGitHubMetadata(string(rawBytes), opts.Host, opts.Owner, opts.Repo, opts.RepoID, opts.Ref, skill.TreeSHA, opts.PinnedRef, skill.Path)
 			if err != nil {
 				return fmt.Errorf("could not inject metadata: %w", err)
 			}
+			data = []byte(injected)
 		}
 
-		if err := os.WriteFile(destPath, []byte(content), 0o644); err != nil {
+		if err := os.WriteFile(destPath, data, 0o644); err != nil {
 			return fmt.Errorf("could not write %s: %w", destPath, err)
 		}
 	}
