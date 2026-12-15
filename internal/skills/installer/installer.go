@@ -392,6 +392,12 @@ func writeSkillFiles(opts *Options, skill discovery.Skill, files []discovery.Ski
 		return fmt.Errorf("could not resolve skill directory path: %w", err)
 	}
 
+	type preparedWrite struct {
+		destPath string
+		relPath  string
+		rawBytes []byte
+	}
+	prepared := make([]preparedWrite, 0, len(files))
 	createdDirs := map[string]bool{skillDir: true}
 
 	for _, file := range files {
@@ -421,19 +427,61 @@ func writeSkillFiles(opts *Options, skill discovery.Skill, files []discovery.Ski
 			createdDirs[dir] = true
 		}
 
+		prepared = append(prepared, preparedWrite{
+			destPath: destPath,
+			relPath:  relPath,
+			rawBytes: rawBytes,
+		})
+	}
+
+	writeOne := func(pw preparedWrite) error {
 		// Install path: the blob is written to disk verbatim, so the raw bytes
 		// must be preserved.
-		data := rawBytes
-		if filepath.Base(relPath) == "SKILL.md" {
-			injected, err := frontmatter.InjectGitHubMetadata(string(rawBytes), opts.Host, opts.Owner, opts.Repo, opts.RepoID, opts.Ref, skill.TreeSHA, opts.PinnedRef, skill.Path)
+		data := pw.rawBytes
+		if filepath.Base(pw.relPath) == "SKILL.md" {
+			injected, err := frontmatter.InjectGitHubMetadata(string(pw.rawBytes), opts.Host, opts.Owner, opts.Repo, opts.RepoID, opts.Ref, skill.TreeSHA, opts.PinnedRef, skill.Path)
 			if err != nil {
 				return fmt.Errorf("could not inject metadata: %w", err)
 			}
 			data = []byte(injected)
 		}
 
-		if err := os.WriteFile(destPath, data, 0o644); err != nil {
-			return fmt.Errorf("could not write %s: %w", destPath, err)
+		if err := os.WriteFile(pw.destPath, data, 0o644); err != nil {
+			return fmt.Errorf("could not write %s: %w", pw.destPath, err)
+		}
+		return nil
+	}
+
+	if len(prepared) <= 8 {
+		for _, pw := range prepared {
+			if err := writeOne(pw); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	writeErrs := make([]error, len(prepared))
+	jobs := make(chan int, len(prepared))
+	for i := range prepared {
+		jobs <- i
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	workers := min(maxWriteConcurrency, len(prepared))
+	for range workers {
+		wg.Go(func() {
+			for i := range jobs {
+				writeErrs[i] = writeOne(prepared[i])
+			}
+		})
+	}
+	wg.Wait()
+
+	for _, err := range writeErrs {
+		if err != nil {
+			return err
 		}
 	}
 

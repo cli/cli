@@ -1762,15 +1762,15 @@ func TestInstallRun(t *testing.T) {
 				stubDiscoverTree(reg, "monalisa", "skills-repo", "abc123", treeJSON)
 				// checkUpstreamProvenance fetches SKILL.md once and caches it.
 				stubInstallFiles(reg, "monalisa", "skills-repo", "treeSHA", skillSHA, gitCommitContent)
-				// GraphQL batch returns refText cleanly and a mangled version of raw.txt
-				// (which must fail SHA-1 verification and fall back to REST).
+				// GraphQL batch sorts by size descending, so raw.txt (26B) is b0 (mangled,
+				// must fail SHA-1 verification and fall back to REST) and guide.md (15B) is b1.
 				reg.Register(
 					httpmock.GraphQL("query SkillFetchBlobs"),
 					httpmock.JSONResponse(map[string]any{
 						"data": map[string]any{
 							"repository": map[string]any{
-								"b0": map[string]any{"text": refText, "byteSize": len(refText), "isBinary": false, "isTruncated": false},
-								"b1": map[string]any{"text": "raw bytes with ^@ control\n", "byteSize": len(alteredRaw), "isBinary": false, "isTruncated": false},
+								"b0": map[string]any{"text": "raw bytes with ^@ control\n", "byteSize": len(alteredRaw), "isBinary": false, "isTruncated": false},
+								"b1": map[string]any{"text": refText, "byteSize": len(refText), "isBinary": false, "isTruncated": false},
 							},
 						},
 					}),
@@ -1855,6 +1855,61 @@ func TestInstallRun(t *testing.T) {
 					HttpClient:   func() (*http.Client, error) { return &http.Client{Transport: reg}, nil },
 					GitClient:    &git.Client{RepoDir: t.TempDir()},
 					SkillSource:  "mycompany.ghe.com/monalisa/skills-repo",
+					SkillName:    "git-commit",
+					Agent:        "github-copilot",
+					Scope:        "project",
+					ScopeChanged: true,
+					Dir:          t.TempDir(),
+				}
+			},
+			wantStdout: "Installed git-commit",
+		},
+		{
+			name:  "remote install reuses parallel HEAD recursive tree when latest release matches HEAD",
+			isTTY: false,
+			stubs: func(reg *httpmock.Registry) {
+				skillSHA := testGitBlobSHA1(gitCommitContent)
+				reg.Register(
+					httpmock.GraphQL("query SkillResolveLatest"),
+					httpmock.JSONResponse(map[string]any{
+						"data": map[string]any{
+							"repository": map[string]any{
+								"databaseId": 99,
+								"visibility": "PUBLIC",
+								"latestRelease": map[string]any{
+									"tagName":   "v1.0.0",
+									"tagCommit": map[string]any{"oid": "same-head-sha"},
+								},
+								"defaultBranchRef": map[string]any{
+									"name":   "main",
+									"target": map[string]any{"oid": "same-head-sha"},
+								},
+								"prefetchedSkillMD": map[string]any{
+									"oid":         skillSHA,
+									"text":        gitCommitContent,
+									"byteSize":    len(gitCommitContent),
+									"isBinary":    false,
+									"isTruncated": false,
+								},
+							},
+						},
+					}),
+				)
+				// Only git/trees/HEAD is stubbed (not git/trees/same-head-sha), proving
+				// installRun reuses the parallel HEAD tree without a second tree call.
+				reg.Register(
+					httpmock.REST("GET", "repos/monalisa/skills-repo/git/trees/HEAD"),
+					httpmock.StringResponse(fmt.Sprintf(`{"sha": "same-head-sha", "tree": [%s]}`,
+						singleSkillTreeJSON("git-commit", "treeSHA", skillSHA))),
+				)
+			},
+			opts: func(ios *iostreams.IOStreams, reg *httpmock.Registry) *InstallOptions {
+				t.Helper()
+				return &InstallOptions{
+					IO:           ios,
+					HttpClient:   func() (*http.Client, error) { return &http.Client{Transport: reg}, nil },
+					GitClient:    &git.Client{RepoDir: t.TempDir()},
+					SkillSource:  "monalisa/skills-repo",
 					SkillName:    "git-commit",
 					Agent:        "github-copilot",
 					Scope:        "project",

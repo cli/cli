@@ -555,4 +555,26 @@ func TestFetchBlobs(t *testing.T) {
 		assert.Equal(t, []byte(textA), got[shaA])
 		assert.Equal(t, []byte(textB), got[shaB])
 	})
+
+	t.Run("reads raw bytes directly when REST responds with param=raw media type", func(t *testing.T) {
+		reg := &httpmock.Registry{}
+		defer reg.Verify(t)
+		reg.Register(
+			func(req *http.Request) bool {
+				return req.Header.Get("Accept") == "application/vnd.github.raw+json" &&
+					httpmock.REST("GET", fmt.Sprintf("repos/monalisa/skills-repo/git/blobs/%s", shaBin))(req)
+			},
+			httpmock.WithHeader(
+				httpmock.StringResponse(binaryRaw),
+				"X-GitHub-Media-Type", "github.v3; param=raw; format=json",
+			),
+		)
+
+		client := api.NewClientFromHTTP(&http.Client{Transport: reg})
+		got, errs := FetchBlobs(client, "github.com", "monalisa", "skills-repo", []SkillFile{
+			{Path: "img.png", SHA: shaBin, Size: len(binaryRaw)},
+		}, nil)
+		assert.Empty(t, errs)
+		assert.Equal(t, []byte(binaryRaw), got[shaBin])
+	})
 }

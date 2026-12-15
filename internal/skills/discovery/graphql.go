@@ -3,16 +3,21 @@ package discovery
 import (
 	"crypto/sha1" //nolint:gosec // Git blob object IDs use SHA-1 by specification.
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 
 	"github.com/cli/cli/v2/api"
+	"github.com/cli/cli/v2/internal/safeurl"
 	"github.com/cli/cli/v2/internal/skills/frontmatter"
 )
 
@@ -22,22 +27,23 @@ const (
 	gqlMaxBlobSize = 450 * 1024
 
 	// gqlMaxBlobsPerBatch caps the number of blob aliases in one GraphQL query.
-	// A batch of 100 blobs costs 1 GraphQL rate-limit point.
-	gqlMaxBlobsPerBatch = 100
+	// A batch of 80 blobs costs 1 GraphQL rate-limit point while keeping per-query
+	// server latency low.
+	gqlMaxBlobsPerBatch = 80
 
 	// gqlMaxBytesPerBatch bounds the estimated raw payload per GraphQL batch so
-	// responses stay compact and return quickly while minimizing wave count.
-	gqlMaxBytesPerBatch = 1024 * 1024
+	// balanced batches finish in a single HTTP/2 wave without stragglers.
+	gqlMaxBytesPerBatch = 768 * 1024
 
 	// defaultBlobSizeEstimate is used for batch budgeting when a blob's size is
 	// unknown (0).
 	defaultBlobSizeEstimate = 4096
 
 	// gqlMaxConcurrency limits parallel GraphQL batch requests over HTTP/2.
-	gqlMaxConcurrency = 12
+	gqlMaxConcurrency = 16
 
-	// restMaxConcurrency limits parallel REST blob requests.
-	restMaxConcurrency = 12
+	// restMaxConcurrency limits parallel REST blob requests over HTTP/2.
+	restMaxConcurrency = 16
 )
 
 // knownBinaryExts are file extensions whose Git blobs are almost certainly
@@ -122,6 +128,7 @@ type PrefetchOptions struct {
 type ResolvedRepoRef struct {
 	Repository      *Repository
 	Ref             *ResolvedRef
+	HeadOID         string // default branch HEAD commit SHA when known
 	PrefetchedSkill *Skill
 	PrefetchedFound bool
 	PrefetchedErr   error
@@ -314,13 +321,14 @@ func resolveRepoLatestGraphQL(client *api.Client, host, owner, repo string, pref
 		resolved = &ResolvedRef{Ref: "refs/heads/" + db.Name, SHA: db.Target.OID}
 	}
 
-	out := &ResolvedRepoRef{
-		Repository: repository,
-		Ref:        resolved,
-	}
 	headOID := ""
 	if resp.Repository.DefaultBranchRef != nil {
 		headOID = resp.Repository.DefaultBranchRef.Target.OID
+	}
+	out := &ResolvedRepoRef{
+		Repository: repository,
+		Ref:        resolved,
+		HeadOID:    headOID,
 	}
 	if prefetch.IncludeTree && prefetch.SkillPath != "" && headOID != "" && resolved.SHA == headOID {
 		out.PrefetchedFound = true
@@ -683,12 +691,11 @@ func FetchBlobs(client *api.Client, host, owner, repo string, files []SkillFile,
 			for range workers {
 				restWG.Go(func() {
 					for sha := range restJobs {
-						content, err := FetchBlob(client, host, owner, repo, sha)
+						raw, err := fetchBlobRaw(client, host, owner, repo, sha)
 						mu.Lock()
 						if err != nil {
 							errs[sha] = err
 						} else {
-							raw := []byte(content.Raw())
 							results[sha] = raw
 							cache.Set(sha, raw)
 						}
@@ -744,24 +751,54 @@ func FetchBlobs(client *api.Client, host, owner, repo string, files []SkillFile,
 }
 
 func buildBlobBatches(items []blobReq) [][]blobReq {
-	var batches [][]blobReq
-	var cur []blobReq
-	curBytes := 0
-	for _, item := range items {
+	if len(items) == 0 {
+		return nil
+	}
+	// Balance batches using First-Fit Decreasing (heaviest blobs first, placed
+	// into the lightest batch that fits) so parallel GraphQL waves finish at
+	// roughly the same time without a single overloaded straggler batch.
+	sorted := slices.Clone(items)
+	slices.SortStableFunc(sorted, func(a, b blobReq) int {
+		sa, sb := a.size, b.size
+		if sa <= 0 {
+			sa = defaultBlobSizeEstimate
+		}
+		if sb <= 0 {
+			sb = defaultBlobSizeEstimate
+		}
+		return sb - sa
+	})
+
+	type bin struct {
+		items []blobReq
+		bytes int
+	}
+	var bins []bin
+	for _, item := range sorted {
 		sz := item.size
 		if sz <= 0 {
 			sz = defaultBlobSizeEstimate
 		}
-		if len(cur) > 0 && (len(cur) >= gqlMaxBlobsPerBatch || curBytes+sz > gqlMaxBytesPerBatch) {
-			batches = append(batches, cur)
-			cur = nil
-			curBytes = 0
+		best := -1
+		for i := range bins {
+			if len(bins[i].items) >= gqlMaxBlobsPerBatch || bins[i].bytes+sz > gqlMaxBytesPerBatch {
+				continue
+			}
+			if best == -1 || bins[i].bytes < bins[best].bytes {
+				best = i
+			}
 		}
-		cur = append(cur, item)
-		curBytes += sz
+		if best == -1 {
+			bins = append(bins, bin{items: []blobReq{item}, bytes: sz})
+		} else {
+			bins[best].items = append(bins[best].items, item)
+			bins[best].bytes += sz
+		}
 	}
-	if len(cur) > 0 {
-		batches = append(batches, cur)
+
+	batches := make([][]blobReq, len(bins))
+	for i := range bins {
+		batches[i] = bins[i].items
 	}
 	return batches
 }
@@ -826,6 +863,47 @@ func queryBlobsGraphQL(client *api.Client, host, owner, repo string, shas []stri
 		return nil, fmt.Errorf("repository %s/%s not found", owner, repo)
 	}
 	return resp.Repository, nil
+}
+
+// fetchBlobRaw fetches a single Git blob over REST requesting the raw media
+// type to avoid 33% base64 overhead and JSON decoding on large/binary files.
+// When the server returns a standard JSON base64 payload (for example, in unit
+// test HTTP mocks), it falls back transparently to JSON base64 decoding.
+func fetchBlobRaw(client *api.Client, host, owner, repo, sha string) ([]byte, error) {
+	apiPath, err := safeurl.JoinPath("repos", owner, repo, "git", "blobs", sha)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Request(host, "GET", apiPath.String(), nil, api.WithHeader("Accept", "application/vnd.github.raw+json"))
+	if err != nil {
+		return nil, fmt.Errorf("could not fetch blob: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("could not read blob response: %w", err)
+	}
+
+	if strings.Contains(resp.Header.Get("X-GitHub-Media-Type"), "param=raw") {
+		return body, nil
+	}
+
+	var jsonResp struct {
+		Content  string `json:"content"`
+		Encoding string `json:"encoding"`
+	}
+	if err := json.Unmarshal(body, &jsonResp); err != nil {
+		return nil, fmt.Errorf("could not decode blob response: %w", err)
+	}
+	if jsonResp.Encoding != "base64" {
+		return nil, fmt.Errorf("unexpected blob encoding: %s", jsonResp.Encoding)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(jsonResp.Content)
+	if err != nil {
+		return nil, fmt.Errorf("could not decode blob content: %w", err)
+	}
+	return decoded, nil
 }
 
 // FetchDescriptionsWithCache populates Description on skills that lack one,

@@ -1,7 +1,9 @@
 package discovery
 
 import (
+	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -602,25 +604,59 @@ func DiscoverSkills(client *api.Client, host, owner, repo, commitSHA string) ([]
 	return skills, nil
 }
 
-// DiscoverSkillsWithOptions finds all skills in a repository at the given
-// commit SHA, with configurable discovery behavior.
-func DiscoverSkillsWithOptions(client *api.Client, host, owner, repo, commitSHA string, opts DiscoverOptions) ([]Skill, error) {
-	apiPath, err := safeurl.JoinPath("repos", owner, repo, "git", "trees", commitSHA)
+// RecursiveTree holds the raw Git recursive tree response for a commit or ref
+// so callers can fetch it concurrently with ref resolution and pass it to
+// DiscoverSkillsFromTree when its SHA matches the resolved commit.
+type RecursiveTree struct {
+	SHA       string
+	entries   []treeEntry
+	truncated bool
+}
+
+// FetchRecursiveTree fetches a repository's recursive Git tree for ref with
+// context cancellation support.
+func FetchRecursiveTree(ctx context.Context, client *api.Client, host, owner, repo, ref string) (*RecursiveTree, error) {
+	apiPath, err := safeurl.JoinPath("repos", owner, repo, "git", "trees", ref)
 	if err != nil {
 		return nil, err
 	}
 	apiPath.SetQuery("recursive", "true")
-	var tree treeResponse
-	if err := client.REST(host, "GET", apiPath.String(), nil, &tree); err != nil {
+
+	resp, err := client.RequestWithContext(ctx, host, "GET", apiPath.String(), nil)
+	if err != nil {
 		return nil, fmt.Errorf("could not fetch repository tree: %w", err)
 	}
+	defer resp.Body.Close()
 
-	if tree.Truncated {
+	var tree treeResponse
+	if err := json.NewDecoder(resp.Body).Decode(&tree); err != nil {
+		return nil, fmt.Errorf("could not decode repository tree: %w", err)
+	}
+	return &RecursiveTree{
+		SHA:       tree.SHA,
+		entries:   tree.Tree,
+		truncated: tree.Truncated,
+	}, nil
+}
+
+// DiscoverSkillsWithOptions finds all skills in a repository at the given
+// commit SHA, with configurable discovery behavior.
+func DiscoverSkillsWithOptions(client *api.Client, host, owner, repo, commitSHA string, opts DiscoverOptions) ([]Skill, error) {
+	tree, err := FetchRecursiveTree(context.Background(), client, host, owner, repo, commitSHA)
+	if err != nil {
+		return nil, err
+	}
+	return DiscoverSkillsFromTree(owner, repo, tree, opts)
+}
+
+// DiscoverSkillsFromTree extracts skills from an already-fetched RecursiveTree.
+func DiscoverSkillsFromTree(owner, repo string, tree *RecursiveTree, opts DiscoverOptions) ([]Skill, error) {
+	if tree.truncated {
 		return nil, &TreeTooLargeError{Owner: owner, Repo: repo}
 	}
 
 	treeSHAs := make(map[string]string)
-	for _, entry := range tree.Tree {
+	for _, entry := range tree.entries {
 		if entry.Type == "tree" {
 			treeSHAs[entry.Path] = entry.SHA
 		}
@@ -628,7 +664,7 @@ func DiscoverSkillsWithOptions(client *api.Client, host, owner, repo, commitSHA 
 
 	seen := make(map[string]bool)
 	var matches []skillMatch
-	for _, entry := range tree.Tree {
+	for _, entry := range tree.entries {
 		if entry.Type != "blob" {
 			continue
 		}
@@ -679,7 +715,7 @@ func DiscoverSkillsWithOptions(client *api.Client, host, owner, repo, commitSHA 
 		for i := range skills {
 			skillIdxByDir[skills[i].Path] = i
 		}
-		for _, entry := range tree.Tree {
+		for _, entry := range tree.entries {
 			if entry.Type != "blob" {
 				continue
 			}

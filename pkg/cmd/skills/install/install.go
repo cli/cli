@@ -1,6 +1,8 @@
 package install
 
 import (
+	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -279,6 +281,34 @@ func installRun(opts *InstallOptions) error {
 
 	blobCache := discovery.NewBlobCache()
 	prefetch := prefetchForInstall(opts.SkillName)
+	isPathInstall := discovery.IsSkillPath(opts.SkillName)
+
+	// When installing without an explicit version and not by path, speculatively
+	// fetch the HEAD recursive tree in parallel with GraphQL ref resolution.
+	// When the resolved commit equals HEAD (true for repos without releases and
+	// repos whose latest release is HEAD), this eliminates an entire round trip.
+	type headTreeResult struct {
+		tree *discovery.RecursiveTree
+		err  error
+	}
+	var headTreeCh chan headTreeResult
+	var cancelHeadTree context.CancelFunc
+	if opts.version == "" && !isPathInstall {
+		var treeCtx context.Context
+		treeCtx, cancelHeadTree = context.WithCancel(context.Background())
+		headTreeCh = make(chan headTreeResult, 1)
+		owner, name := opts.repo.RepoOwner(), opts.repo.RepoName()
+		go func() {
+			t, treeErr := discovery.FetchRecursiveTree(treeCtx, apiClient, hostname, owner, name, "HEAD")
+			headTreeCh <- headTreeResult{tree: t, err: treeErr}
+		}()
+		defer func() {
+			cancelHeadTree()
+			if headTreeCh != nil {
+				<-headTreeCh
+			}
+		}()
+	}
 
 	// Fetch repository metadata, resolve the target ref, and (when a skill
 	// argument was provided) prefetch SKILL.md (plus the 1-level tree for
@@ -292,7 +322,7 @@ func installRun(opts *InstallOptions) error {
 
 	var selectedSkills []discovery.Skill
 
-	if discovery.IsSkillPath(opts.SkillName) {
+	if isPathInstall {
 		if repoRef.PrefetchedFound {
 			if repoRef.PrefetchedErr != nil {
 				return repoRef.PrefetchedErr
@@ -308,7 +338,24 @@ func installRun(opts *InstallOptions) error {
 			selectedSkills = []discovery.Skill{*skill}
 		}
 	} else {
-		skills, err := discoverSkills(opts, apiClient, hostname, resolved)
+		var prefetchedTree *discovery.RecursiveTree
+		if headTreeCh != nil {
+			if repoRef.HeadOID != "" && resolved.SHA == repoRef.HeadOID {
+				opts.IO.StartProgressIndicatorWithLabel("Discovering skills")
+				ht := <-headTreeCh
+				opts.IO.StopProgressIndicator()
+				headTreeCh = nil
+				if ht.err == nil && ht.tree != nil && ht.tree.SHA == resolved.SHA {
+					prefetchedTree = ht.tree
+				}
+			} else {
+				cancelHeadTree()
+				<-headTreeCh
+				headTreeCh = nil
+			}
+		}
+
+		skills, err := discoverSkills(opts, apiClient, hostname, resolved, prefetchedTree)
 		if err != nil {
 			return err
 		}
@@ -653,10 +700,16 @@ func resolveRepoAndVersion(opts *InstallOptions, client *api.Client, hostname st
 	return resolved, nil
 }
 
-func discoverSkills(opts *InstallOptions, client *api.Client, hostname string, resolved *discovery.ResolvedRef) ([]discovery.Skill, error) {
-	opts.IO.StartProgressIndicatorWithLabel("Discovering skills")
-	allSkills, err := discovery.DiscoverSkillsWithOptions(client, hostname, opts.repo.RepoOwner(), opts.repo.RepoName(), resolved.SHA, discovery.DiscoverOptions{IncludeFiles: true})
-	opts.IO.StopProgressIndicator()
+func discoverSkills(opts *InstallOptions, client *api.Client, hostname string, resolved *discovery.ResolvedRef, prefetchedTree *discovery.RecursiveTree) ([]discovery.Skill, error) {
+	var allSkills []discovery.Skill
+	var err error
+	if prefetchedTree != nil {
+		allSkills, err = discovery.DiscoverSkillsFromTree(opts.repo.RepoOwner(), opts.repo.RepoName(), prefetchedTree, discovery.DiscoverOptions{IncludeFiles: true})
+	} else {
+		opts.IO.StartProgressIndicatorWithLabel("Discovering skills")
+		allSkills, err = discovery.DiscoverSkillsWithOptions(client, hostname, opts.repo.RepoOwner(), opts.repo.RepoName(), resolved.SHA, discovery.DiscoverOptions{IncludeFiles: true})
+		opts.IO.StopProgressIndicator()
+	}
 	if err != nil {
 		if treeTooLarge, ok := errors.AsType[*discovery.TreeTooLargeError](err); ok {
 			fmt.Fprintf(opts.IO.ErrOut, "%s\n  Use path-based install instead: gh skill install %s/%s skills/<skill-name>\n",
@@ -1167,12 +1220,14 @@ func printFileTree(w io.Writer, cs *iostreams.ColorScheme, dir string, skillName
 	if len(skillNames) == 0 {
 		return
 	}
-	fmt.Fprintln(w)
+	bw := bufio.NewWriterSize(w, 32*1024)
+	fmt.Fprintln(bw)
 	for _, name := range skillNames {
 		skillDir := filepath.Join(dir, filepath.FromSlash(name))
-		fmt.Fprintf(w, "  %s\n", cs.Bold(name+"/"))
-		printTreeDir(w, cs, skillDir, "  ")
+		fmt.Fprintf(bw, "  %s\n", cs.Bold(name+"/"))
+		printTreeDir(bw, cs, skillDir, "  ")
 	}
+	_ = bw.Flush()
 }
 
 func printTreeDir(w io.Writer, cs *iostreams.ColorScheme, dir, indent string) {
