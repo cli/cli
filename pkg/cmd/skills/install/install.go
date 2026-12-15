@@ -346,7 +346,13 @@ func installRun(opts *InstallOptions) error {
 				ht := <-headTreeCh
 				opts.IO.StopProgressIndicator()
 				headTreeCh = nil
-				if ht.err == nil && ht.tree != nil && ht.tree.SHA == resolved.SHA {
+				// GitHub's git/trees/HEAD endpoint currently echoes the
+				// resolved commit SHA, while the API schema describes a root
+				// tree SHA. Accept either the resolved commit SHA or the HEAD
+				// commit's root tree OID so prefetch reuse works across both
+				// representations while discarding the tree if HEAD moved.
+				if ht.err == nil && ht.tree != nil &&
+					(ht.tree.SHA == resolved.SHA || (repoRef.HeadTreeOID != "" && ht.tree.SHA == repoRef.HeadTreeOID)) {
 					prefetchedTree = ht.tree
 				}
 			} else {

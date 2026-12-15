@@ -41,6 +41,8 @@ func TestResolveRepoAndRef(t *testing.T) {
 		wantVis           RepoVisibility
 		wantRef           string
 		wantSHA           string
+		wantHeadOID       string
+		wantHeadTreeOID   string
 		wantPrefetched    bool
 		wantPrefetchedErr string
 		wantCachedSHA     string
@@ -61,18 +63,23 @@ func TestResolveRepoAndRef(t *testing.T) {
 									"tagCommit": map[string]any{"oid": "rel-sha"},
 								},
 								"defaultBranchRef": map[string]any{
-									"name":   "main",
-									"target": map[string]any{"oid": "head-sha"},
+									"name": "main",
+									"target": map[string]any{
+										"oid":  "head-sha",
+										"tree": map[string]any{"oid": "head-tree-sha"},
+									},
 								},
 							},
 						},
 					}),
 				)
 			},
-			wantRepoID: 100,
-			wantVis:    RepoVisibilityPublic,
-			wantRef:    "refs/tags/v2.0.0",
-			wantSHA:    "rel-sha",
+			wantRepoID:      100,
+			wantVis:         RepoVisibilityPublic,
+			wantRef:         "refs/tags/v2.0.0",
+			wantSHA:         "rel-sha",
+			wantHeadOID:     "head-sha",
+			wantHeadTreeOID: "head-tree-sha",
 		},
 		{
 			name:         "falls back to default branch and uses HEAD prefetch",
@@ -87,8 +94,11 @@ func TestResolveRepoAndRef(t *testing.T) {
 								"visibility":    "PRIVATE",
 								"latestRelease": nil,
 								"defaultBranchRef": map[string]any{
-									"name":   "main",
-									"target": map[string]any{"oid": "head-sha"},
+									"name": "main",
+									"target": map[string]any{
+										"oid":  "head-sha",
+										"tree": map[string]any{"oid": "head-tree-sha"},
+									},
 								},
 								"prefetched": map[string]any{
 									"__typename": "Tree",
@@ -115,12 +125,14 @@ func TestResolveRepoAndRef(t *testing.T) {
 					}),
 				)
 			},
-			wantRepoID:     200,
-			wantVis:        RepoVisibilityPrivate,
-			wantRef:        "refs/heads/main",
-			wantSHA:        "head-sha",
-			wantPrefetched: true,
-			wantCachedSHA:  skillSHA,
+			wantRepoID:      200,
+			wantVis:         RepoVisibilityPrivate,
+			wantRef:         "refs/heads/main",
+			wantSHA:         "head-sha",
+			wantHeadOID:     "head-sha",
+			wantHeadTreeOID: "head-tree-sha",
+			wantPrefetched:  true,
+			wantCachedSHA:   skillSHA,
 		},
 		{
 			name:         "non-HEAD latest release still caches verified blobs by OID",
@@ -138,8 +150,11 @@ func TestResolveRepoAndRef(t *testing.T) {
 									"tagCommit": map[string]any{"oid": "release-sha"},
 								},
 								"defaultBranchRef": map[string]any{
-									"name":   "main",
-									"target": map[string]any{"oid": "different-head-sha"},
+									"name": "main",
+									"target": map[string]any{
+										"oid":  "different-head-sha",
+										"tree": map[string]any{"oid": "different-head-tree-sha"},
+									},
 								},
 								"prefetched": map[string]any{
 									"__typename": "Tree",
@@ -166,12 +181,14 @@ func TestResolveRepoAndRef(t *testing.T) {
 					}),
 				)
 			},
-			wantRepoID:     201,
-			wantVis:        RepoVisibilityPublic,
-			wantRef:        "refs/tags/v1.0.0",
-			wantSHA:        "release-sha",
-			wantPrefetched: false,
-			wantCachedSHA:  skillSHA,
+			wantRepoID:      201,
+			wantVis:         RepoVisibilityPublic,
+			wantRef:         "refs/tags/v1.0.0",
+			wantSHA:         "release-sha",
+			wantHeadOID:     "different-head-sha",
+			wantHeadTreeOID: "different-head-tree-sha",
+			wantPrefetched:  false,
+			wantCachedSHA:   skillSHA,
 		},
 		{
 			name:    "explicit annotated tag via refs/tags/",
@@ -328,6 +345,8 @@ func TestResolveRepoAndRef(t *testing.T) {
 			assert.Equal(t, tt.wantVis, got.Repository.Visibility)
 			assert.Equal(t, tt.wantRef, got.Ref.Ref)
 			assert.Equal(t, tt.wantSHA, got.Ref.SHA)
+			assert.Equal(t, tt.wantHeadOID, got.HeadOID)
+			assert.Equal(t, tt.wantHeadTreeOID, got.HeadTreeOID)
 			assert.Equal(t, tt.wantPrefetched, got.PrefetchedFound)
 			if tt.wantPrefetched {
 				require.NoError(t, got.PrefetchedErr)
@@ -805,63 +824,198 @@ func TestBlobCacheBoundsAndDiskSpill(t *testing.T) {
 }
 
 func TestFetchBlobsFuncBoundsInFlightBytes(t *testing.T) {
-	blobs := make(map[string]string, 4)
-	files := make([]SkillFile, 4)
-	for i := range 4 {
-		txt := fmt.Sprintf("oversized-blob-%d-%s", i, strings.Repeat("x", 180))
-		sha := testBlobSHA1(txt)
-		blobs[sha] = txt
-		// Use .png so all 4 route directly to concurrent REST workers.
-		files[i] = SkillFile{Path: fmt.Sprintf("asset-%d.png", i), SHA: sha, Size: len(txt)}
+	recordPeak := func(active, peak *atomic.Int32) {
+		cur := active.Add(1)
+		for {
+			prev := peak.Load()
+			if cur <= prev || peak.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+		active.Add(-1)
 	}
 
-	var active atomic.Int32
-	var peak atomic.Int32
+	t.Run("serializes known oversized REST blobs under budget", func(t *testing.T) {
+		blobs := make(map[string]string, 4)
+		files := make([]SkillFile, 4)
+		for i := range 4 {
+			txt := fmt.Sprintf("oversized-blob-%d-%s", i, strings.Repeat("x", 180))
+			sha := testBlobSHA1(txt)
+			blobs[sha] = txt
+			// Use .png so all 4 route directly to concurrent REST workers.
+			files[i] = SkillFile{Path: fmt.Sprintf("asset-%d.png", i), SHA: sha, Size: len(txt)}
+		}
 
-	reg := &httpmock.Registry{}
-	defer reg.Verify(t)
-	for sha, txt := range blobs {
-		encoded := base64.StdEncoding.EncodeToString([]byte(txt))
-		reg.Register(
-			httpmock.REST("GET", fmt.Sprintf("repos/monalisa/skills-repo/git/blobs/%s", sha)),
-			func(req *http.Request) (*http.Response, error) {
-				cur := active.Add(1)
-				for {
-					prev := peak.Load()
-					if cur <= prev || peak.CompareAndSwap(prev, cur) {
-						break
-					}
-				}
-				time.Sleep(15 * time.Millisecond)
-				active.Add(-1)
-				return httpmock.JSONResponse(map[string]any{
-					"sha": sha, "encoding": "base64", "content": encoded,
-				})(req)
-			},
-		)
-	}
+		var active, peak atomic.Int32
+		reg := &httpmock.Registry{}
+		defer reg.Verify(t)
+		for sha, txt := range blobs {
+			encoded := base64.StdEncoding.EncodeToString([]byte(txt))
+			reg.Register(
+				httpmock.REST("GET", fmt.Sprintf("repos/monalisa/skills-repo/git/blobs/%s", sha)),
+				func(req *http.Request) (*http.Response, error) {
+					recordPeak(&active, &peak)
+					return httpmock.JSONResponse(map[string]any{
+						"sha": sha, "encoding": "base64", "content": encoded,
+					})(req)
+				},
+			)
+		}
 
-	client := api.NewClientFromHTTP(&http.Client{Transport: reg})
-	cache := NewBlobCache()
+		client := api.NewClientFromHTTP(&http.Client{Transport: reg})
+		cache := NewBlobCache()
 
-	var mu sync.Mutex
-	delivered := make(map[string][]byte, len(blobs))
-	// Budget (100 bytes) is smaller than each blob (~196 bytes), so at most
-	// one oversized blob may be buffered in flight at any time.
-	fetchBlobsFuncWithBudget(client, "github.com", "monalisa", "skills-repo", files, cache, false, 100, func(sha string, data []byte, err error) {
-		require.NoError(t, err)
-		mu.Lock()
-		delivered[sha] = data
-		mu.Unlock()
+		var mu sync.Mutex
+		delivered := make(map[string][]byte, len(blobs))
+		// Budget (100 bytes) is smaller than each blob (~196 bytes), so at most
+		// one oversized blob may be buffered in flight at any time.
+		fetchBlobsFuncWithBudget(client, "github.com", "monalisa", "skills-repo", files, cache, false, 100, func(sha string, data []byte, err error) {
+			require.NoError(t, err)
+			mu.Lock()
+			delivered[sha] = data
+			mu.Unlock()
+		})
+
+		assert.Equal(t, int32(1), peak.Load(), "oversized blobs should be serialized by byte budget")
+		assert.Len(t, delivered, len(blobs))
+		for sha, want := range blobs {
+			assert.Equal(t, []byte(want), delivered[sha])
+			_, cached := cache.Get(sha)
+			assert.False(t, cached, "cacheBlobs=false must not retain downloaded blobs in cache")
+		}
 	})
 
-	assert.Equal(t, int32(1), peak.Load(), "oversized blobs should be serialized by byte budget")
-	assert.Len(t, delivered, len(blobs))
-	for sha, want := range blobs {
-		assert.Equal(t, []byte(want), delivered[sha])
-		_, cached := cache.Get(sha)
-		assert.False(t, cached, "cacheBlobs=false must not retain downloaded blobs in cache")
-	}
+	t.Run("serializes zero-size REST blobs under default 16 MiB budget", func(t *testing.T) {
+		blobs := make(map[string]string, 4)
+		files := make([]SkillFile, 4)
+		for i := range 4 {
+			txt := fmt.Sprintf("unknown-size-png-%d", i)
+			sha := testBlobSHA1(txt)
+			blobs[sha] = txt
+			// Flat GraphQL path installs produce SkillFiles with Size: 0.
+			files[i] = SkillFile{Path: fmt.Sprintf("asset-%d.png", i), SHA: sha, Size: 0}
+		}
+
+		var active, peak atomic.Int32
+		reg := &httpmock.Registry{}
+		defer reg.Verify(t)
+		for sha, txt := range blobs {
+			encoded := base64.StdEncoding.EncodeToString([]byte(txt))
+			reg.Register(
+				httpmock.REST("GET", fmt.Sprintf("repos/monalisa/skills-repo/git/blobs/%s", sha)),
+				func(req *http.Request) (*http.Response, error) {
+					recordPeak(&active, &peak)
+					return httpmock.JSONResponse(map[string]any{
+						"sha": sha, "encoding": "base64", "content": encoded,
+					})(req)
+				},
+			)
+		}
+
+		client := api.NewClientFromHTTP(&http.Client{Transport: reg})
+		cache := NewBlobCache()
+
+		var mu sync.Mutex
+		delivered := make(map[string][]byte, len(blobs))
+		// Even under the full 16 MiB default budget, unknown-size REST blobs
+		// reserve the full capacity so large unknown binaries cannot download
+		// concurrently and exhaust memory.
+		FetchBlobsFunc(client, "github.com", "monalisa", "skills-repo", files, cache, false, func(sha string, data []byte, err error) {
+			require.NoError(t, err)
+			mu.Lock()
+			delivered[sha] = data
+			mu.Unlock()
+		})
+
+		assert.Equal(t, int32(1), peak.Load(), "unknown-size REST blobs should reserve full budget and run one at a time")
+		assert.Len(t, delivered, len(blobs))
+		for sha, want := range blobs {
+			assert.Equal(t, []byte(want), delivered[sha])
+		}
+	})
+
+	t.Run("splits and bounds zero-size GraphQL batches conservatively", func(t *testing.T) {
+		blobs := make(map[string]string, 4)
+		files := make([]SkillFile, 4)
+		for i := range 4 {
+			txt := fmt.Sprintf("unknown-size-doc-%d\n", i)
+			sha := testBlobSHA1(txt)
+			blobs[sha] = txt
+			files[i] = SkillFile{Path: fmt.Sprintf("doc-%d.md", i), SHA: sha, Size: 0}
+		}
+
+		var active, peak atomic.Int32
+		var mu sync.Mutex
+		var batchCounts []int
+
+		reg := &httpmock.Registry{}
+		defer reg.Verify(t)
+		for range len(files) {
+			reg.Register(
+				httpmock.GraphQL("query SkillFetchBlobs"),
+				func(req *http.Request) (*http.Response, error) {
+					recordPeak(&active, &peak)
+					var payload struct {
+						Variables map[string]any `json:"variables"`
+					}
+					bodyBytes, err := io.ReadAll(req.Body)
+					require.NoError(t, err)
+					require.NoError(t, json.Unmarshal(bodyBytes, &payload))
+
+					repoFields := make(map[string]any)
+					oids := 0
+					for k, v := range payload.Variables {
+						if !strings.HasPrefix(k, "o") || k == "owner" {
+							continue
+						}
+						oids++
+						sha := v.(string)
+						txt := blobs[sha]
+						idx := strings.TrimPrefix(k, "o")
+						repoFields["b"+idx] = map[string]any{
+							"text":        txt,
+							"byteSize":    len(txt),
+							"isBinary":    false,
+							"isTruncated": false,
+						}
+					}
+					mu.Lock()
+					batchCounts = append(batchCounts, oids)
+					mu.Unlock()
+
+					respBytes, err := json.Marshal(map[string]any{
+						"data": map[string]any{"repository": repoFields},
+					})
+					require.NoError(t, err)
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       io.NopCloser(bytes.NewReader(respBytes)),
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Request:    req,
+					}, nil
+				},
+			)
+		}
+
+		client := api.NewClientFromHTTP(&http.Client{Transport: reg})
+		delivered := make(map[string][]byte, len(blobs))
+		// With budget equal to gqlUnknownBlobSizeEstimate (512 KiB), each
+		// unknown-size GraphQL blob forms its own batch and runs one at a time.
+		fetchBlobsFuncWithBudget(client, "github.com", "monalisa", "skills-repo", files, nil, false, gqlUnknownBlobSizeEstimate, func(sha string, data []byte, err error) {
+			require.NoError(t, err)
+			mu.Lock()
+			delivered[sha] = data
+			mu.Unlock()
+		})
+
+		assert.Equal(t, int32(1), peak.Load(), "unknown-size GraphQL batches should respect conservative byte estimate")
+		assert.Equal(t, []int{1, 1, 1, 1}, batchCounts, "each unknown-size blob should reserve 512 KiB and not pack together into one 768 KiB batch")
+		assert.Len(t, delivered, len(blobs))
+		for sha, want := range blobs {
+			assert.Equal(t, []byte(want), delivered[sha])
+		}
+	})
 }
 
 func TestFetchDescriptionsWithCache(t *testing.T) {
@@ -983,8 +1137,8 @@ func TestFetchDescriptionsWithCache(t *testing.T) {
 		partialBodyText := "---\nname: big-body\ndescription: Parsed from leading frontmatter\n---\n" + strings.Repeat("b", 16)
 
 		skills := []Skill{
-			{Name: "big-meta", BlobSHA: truncFMSHA},
-			{Name: "big-body", BlobSHA: truncBodySHA},
+			{Name: "big-meta", BlobSHA: truncFMSHA, BlobSize: len(fullTruncatedFM)},
+			{Name: "big-body", BlobSHA: truncBodySHA, BlobSize: len(fullTruncatedBody)},
 		}
 
 		reg := &httpmock.Registry{}
@@ -1038,8 +1192,8 @@ func TestFetchDescriptionsWithCache(t *testing.T) {
 
 	t.Run("falls back to REST for all skills after GraphQL batch error", func(t *testing.T) {
 		skills := []Skill{
-			{Name: "skill-1", BlobSHA: sharedSHA},
-			{Name: "skill-2", BlobSHA: uniqueSHA},
+			{Name: "skill-1", BlobSHA: sharedSHA, BlobSize: len(sharedContent)},
+			{Name: "skill-2", BlobSHA: uniqueSHA, BlobSize: len(uniqueContent)},
 		}
 
 		reg := &httpmock.Registry{}

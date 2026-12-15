@@ -36,9 +36,11 @@ const (
 	// balanced batches finish in a single HTTP/2 wave without stragglers.
 	gqlMaxBytesPerBatch = 768 * 1024
 
-	// defaultBlobSizeEstimate is used for batch budgeting when a blob's size is
-	// unknown (0).
-	defaultBlobSizeEstimate = 4096
+	// gqlUnknownBlobSizeEstimate is GitHub GraphQL's Blob.text truncation
+	// ceiling (512,000 bytes, rounded up to 512 KiB). Used when a blob's size
+	// is unknown (0) so GraphQL batches and in-flight byte reservations do not
+	// underestimate buffered response text.
+	gqlUnknownBlobSizeEstimate = 512 * 1024
 
 	// gqlMaxConcurrency limits parallel GraphQL batch requests over HTTP/2.
 	gqlMaxConcurrency = 16
@@ -215,8 +217,9 @@ func (c *BlobCache) Set(sha string, data []byte) {
 }
 
 // byteBudget bounds total estimated in-flight blob bytes across concurrent
-// download workers. Requests larger than capacity are clamped to capacity so
-// oversized files run one at a time without deadlocking.
+// download workers. Unknown-size (<= 0) and oversized (> capacity) requests
+// reserve the full capacity so they run one at a time without exceeding the
+// memory cap or deadlocking.
 type byteBudget struct {
 	mu       sync.Mutex
 	cond     *sync.Cond
@@ -232,10 +235,7 @@ func newByteBudget(capacity int) *byteBudget {
 
 func (b *byteBudget) acquire(bytes int) int {
 	cost := bytes
-	if cost <= 0 {
-		cost = defaultBlobSizeEstimate
-	}
-	if cost > b.capacity {
+	if cost <= 0 || cost > b.capacity {
 		cost = b.capacity
 	}
 	b.mu.Lock()
@@ -245,6 +245,13 @@ func (b *byteBudget) acquire(bytes int) int {
 	b.used += cost
 	b.mu.Unlock()
 	return cost
+}
+
+func gqlBlobSizeEstimate(size int) int {
+	if size <= 0 {
+		return gqlUnknownBlobSizeEstimate
+	}
+	return min(size, gqlUnknownBlobSizeEstimate)
 }
 
 func (b *byteBudget) release(cost int) {
@@ -293,6 +300,7 @@ type ResolvedRepoRef struct {
 	Repository      *Repository
 	Ref             *ResolvedRef
 	HeadOID         string // default branch HEAD commit SHA when known
+	HeadTreeOID     string // default branch HEAD commit root tree SHA when known
 	PrefetchedSkill *Skill
 	PrefetchedFound bool
 	PrefetchedErr   error
@@ -332,8 +340,13 @@ type gqlTagTarget struct {
 	Target   *gqlTagTarget `json:"target"`
 }
 
-type gqlCommitTarget struct {
+type gqlObjectOID struct {
 	OID string `json:"oid"`
+}
+
+type gqlCommitTarget struct {
+	OID  string        `json:"oid"`
+	Tree *gqlObjectOID `json:"tree"`
 }
 
 type gqlRefWithCommit struct {
@@ -436,7 +449,12 @@ func resolveRepoLatestGraphQL(client *api.Client, host, owner, repo string, pref
 			}
 			defaultBranchRef {
 				name
-				target { ... on Commit { oid } }
+				target {
+					... on Commit {
+						oid
+						tree { oid }
+					}
+				}
 			}
 			` + prefFields + `
 		}
@@ -486,13 +504,18 @@ func resolveRepoLatestGraphQL(client *api.Client, host, owner, repo string, pref
 	}
 
 	headOID := ""
+	headTreeOID := ""
 	if resp.Repository.DefaultBranchRef != nil {
 		headOID = resp.Repository.DefaultBranchRef.Target.OID
+		if resp.Repository.DefaultBranchRef.Target.Tree != nil {
+			headTreeOID = resp.Repository.DefaultBranchRef.Target.Tree.OID
+		}
 	}
 	out := &ResolvedRepoRef{
-		Repository: repository,
-		Ref:        resolved,
-		HeadOID:    headOID,
+		Repository:  repository,
+		Ref:         resolved,
+		HeadOID:     headOID,
+		HeadTreeOID: headTreeOID,
 	}
 	if prefetch.IncludeTree && prefetch.SkillPath != "" && headOID != "" && resolved.SHA == headOID {
 		out.PrefetchedFound = true
@@ -919,11 +942,7 @@ func fetchBlobsFuncWithBudget(client *api.Client, host, owner, repo string, file
 				for batch := range jobs {
 					batchSize := 0
 					for _, item := range batch {
-						if item.size > 0 {
-							batchSize += item.size
-						} else {
-							batchSize += defaultBlobSizeEstimate
-						}
+						batchSize += gqlBlobSizeEstimate(item.size)
 					}
 					cost := budget.acquire(batchSize)
 					needFallback := streamBlobBatchGraphQL(client, host, owner, repo, batch, cache, cacheBlobs, onBlob)
@@ -953,14 +972,7 @@ func buildBlobBatches(items []blobReq) [][]blobReq {
 	// roughly the same time without a single overloaded straggler batch.
 	sorted := slices.Clone(items)
 	slices.SortStableFunc(sorted, func(a, b blobReq) int {
-		sa, sb := a.size, b.size
-		if sa <= 0 {
-			sa = defaultBlobSizeEstimate
-		}
-		if sb <= 0 {
-			sb = defaultBlobSizeEstimate
-		}
-		return sb - sa
+		return gqlBlobSizeEstimate(b.size) - gqlBlobSizeEstimate(a.size)
 	})
 
 	type bin struct {
@@ -969,10 +981,7 @@ func buildBlobBatches(items []blobReq) [][]blobReq {
 	}
 	var bins []bin
 	for _, item := range sorted {
-		sz := item.size
-		if sz <= 0 {
-			sz = defaultBlobSizeEstimate
-		}
+		sz := gqlBlobSizeEstimate(item.size)
 		best := -1
 		for i := range bins {
 			if len(bins[i].items) >= gqlMaxBlobsPerBatch || bins[i].bytes+sz > gqlMaxBytesPerBatch {
@@ -1019,6 +1028,9 @@ func streamBlobBatchGraphQL(client *api.Client, host, owner, repo string, batch 
 			}
 			onBlob(item.sha, raw, nil)
 		} else {
+			if blob != nil && blob.ByteSize > 0 {
+				item.size = blob.ByteSize
+			}
 			fallback = append(fallback, item)
 		}
 	}
@@ -1221,13 +1233,7 @@ func FetchDescriptionsWithCache(client *api.Client, host, owner, repo string, sk
 		var cur []descGroup
 		curBytes := 0
 		for _, g := range gqlGroups {
-			sz := g.size
-			if sz <= 0 {
-				sz = defaultBlobSizeEstimate
-			}
-			if sz > gqlMaxBlobSize {
-				sz = gqlMaxBlobSize
-			}
+			sz := gqlBlobSizeEstimate(g.size)
 			if len(cur) > 0 && (len(cur) >= gqlMaxBlobsPerBatch || curBytes+sz > gqlMaxBytesPerBatch) {
 				batches = append(batches, cur)
 				cur = nil
@@ -1254,11 +1260,7 @@ func FetchDescriptionsWithCache(client *api.Client, host, owner, repo string, sk
 					shas := make([]string, len(batch))
 					for i, g := range batch {
 						shas[i] = g.sha
-						if g.size > 0 {
-							batchSize += min(g.size, gqlMaxBlobSize)
-						} else {
-							batchSize += defaultBlobSizeEstimate
-						}
+						batchSize += gqlBlobSizeEstimate(g.size)
 					}
 					cost := budget.acquire(batchSize)
 					rawBlobs, err := queryBlobsGraphQL(client, host, owner, repo, shas)
@@ -1274,6 +1276,9 @@ func FetchDescriptionsWithCache(client *api.Client, host, owner, repo string, sk
 					for i, g := range batch {
 						blob := rawBlobs[fmt.Sprintf("b%d", i)]
 						if blob == nil || blob.Text == nil {
+							if blob != nil && blob.ByteSize > 0 {
+								g.size = blob.ByteSize
+							}
 							fallback = append(fallback, g)
 							continue
 						}
@@ -1285,6 +1290,9 @@ func FetchDescriptionsWithCache(client *api.Client, host, owner, repo string, sk
 						// delimiter (or mid-frontmatter), fall back to REST so the
 						// complete blob can be parsed instead of losing the description.
 						if blob.IsTruncated && desc == "" {
+							if blob.ByteSize > 0 {
+								g.size = blob.ByteSize
+							}
 							fallback = append(fallback, g)
 							continue
 						}
