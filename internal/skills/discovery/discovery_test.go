@@ -1,6 +1,7 @@
 package discovery
 
 import (
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -1307,6 +1308,60 @@ func TestDiscoverSkillByPath(t *testing.T) {
 			wantName:       "pr-summary",
 			wantNS:         "hubot",
 			wantConvention: "plugins",
+		},
+		{
+			name:      "parent directory at 1000-entry Contents API cap falls back to git tree lookup",
+			skillPath: "skills/little-canary",
+			stubs: func(reg *httpmock.Registry) {
+				entries := make([]map[string]any, 1000)
+				for i := range entries {
+					entries[i] = map[string]any{
+						"name": fmt.Sprintf("skill-%04d", i),
+						"path": fmt.Sprintf("skills/skill-%04d", i),
+						"sha":  fmt.Sprintf("sha-%04d", i),
+						"type": "dir",
+					}
+				}
+				reg.Register(
+					httpmock.REST("GET", "repos/monalisa/octocat-skills/contents/skills"),
+					httpmock.JSONResponse(entries))
+				reg.Register(
+					httpmock.REST("GET", "repos/monalisa/octocat-skills/git/trees/abc123:skills%2Flittle-canary"),
+					httpmock.JSONResponse(map[string]any{
+						"sha": "fallback-tree-sha", "truncated": false,
+						"tree": []map[string]any{
+							{"path": "SKILL.md", "type": "blob", "sha": "blob-sha"},
+						},
+					}))
+				reg.Register(
+					httpmock.REST("GET", "repos/monalisa/octocat-skills/git/blobs/blob-sha"),
+					httpmock.JSONResponse(map[string]any{
+						"sha": "blob-sha", "encoding": "base64", "content": "IyBTa2lsbA==",
+					}))
+			},
+			wantName: "little-canary",
+		},
+		{
+			name:      "parent directory at 1000-entry cap with genuinely missing skill returns not found",
+			skillPath: "skills/does-not-exist",
+			stubs: func(reg *httpmock.Registry) {
+				entries := make([]map[string]any, 1000)
+				for i := range entries {
+					entries[i] = map[string]any{
+						"name": fmt.Sprintf("skill-%04d", i),
+						"path": fmt.Sprintf("skills/skill-%04d", i),
+						"sha":  fmt.Sprintf("sha-%04d", i),
+						"type": "dir",
+					}
+				}
+				reg.Register(
+					httpmock.REST("GET", "repos/monalisa/octocat-skills/contents/skills"),
+					httpmock.JSONResponse(entries))
+				reg.Register(
+					httpmock.REST("GET", "repos/monalisa/octocat-skills/git/trees/abc123:skills%2Fdoes-not-exist"),
+					httpmock.StatusStringResponse(404, `{"message":"Not Found"}`))
+			},
+			wantErr: `skill directory "skills/does-not-exist" not found`,
 		},
 	}
 	for _, tt := range tests {

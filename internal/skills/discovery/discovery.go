@@ -775,17 +775,34 @@ func DiscoverSkillByPathWithOptions(client *api.Client, host, owner, repo, commi
 			break
 		}
 	}
-	if treeSHA == "" {
-		return nil, fmt.Errorf("skill directory %q not found in %s/%s", skillPath, owner, repo)
-	}
 
-	skillTreePath, err := safeurl.JoinPath("repos", owner, repo, "git", "trees", treeSHA)
-	if err != nil {
-		return nil, err
-	}
 	var skillTree treeResponse
-	if err := client.REST(host, "GET", skillTreePath.String(), nil, &skillTree); err != nil {
-		return nil, fmt.Errorf("could not read skill directory: %w", err)
+	if treeSHA != "" {
+		skillTreePath, err := safeurl.JoinPath("repos", owner, repo, "git", "trees", treeSHA)
+		if err != nil {
+			return nil, err
+		}
+		if err := client.REST(host, "GET", skillTreePath.String(), nil, &skillTree); err != nil {
+			return nil, fmt.Errorf("could not read skill directory: %w", err)
+		}
+	} else if len(contents) >= 1000 {
+		// The Contents API caps directory listings at 1,000 entries. When the
+		// parent directory hits that cap, resolve the skill directory directly
+		// via the Git Trees API using "<commitSHA>:<skillPath>".
+		skillTreePath, err := safeurl.JoinPath("repos", owner, repo, "git", "trees", commitSHA+":"+skillPath)
+		if err != nil {
+			return nil, err
+		}
+		if err := client.REST(host, "GET", skillTreePath.String(), nil, &skillTree); err != nil {
+			var httpErr api.HTTPError
+			if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusNotFound {
+				return nil, fmt.Errorf("skill directory %q not found in %s/%s", skillPath, owner, repo)
+			}
+			return nil, fmt.Errorf("could not read skill directory: %w", err)
+		}
+		treeSHA = skillTree.SHA
+	} else {
+		return nil, fmt.Errorf("skill directory %q not found in %s/%s", skillPath, owner, repo)
 	}
 
 	var blobSHA string
