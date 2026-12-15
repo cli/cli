@@ -89,7 +89,7 @@ func searchPullRequests(httpClient *http.Client, detector fd.Detector, repo ghre
 		variables["type"] = "ISSUE"
 	}
 
-	pageLimit := min(limit, 100)
+	pageLimit := prShared.PageSize(filters.Fields, limit)
 
 	res := api.PullRequestAndTotalCount{SearchCapped: limit > 1000}
 	var check = make(map[int]struct{})

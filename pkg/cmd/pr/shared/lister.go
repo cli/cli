@@ -3,11 +3,34 @@ package shared
 import (
 	"fmt"
 	"net/http"
+	"slices"
 
 	"github.com/cli/cli/v2/internal/ghrepo"
 
 	api "github.com/cli/cli/v2/api"
 )
+
+const (
+	maxPageSize = 100
+	// Large pages with these fields are expensive to resolve and can time out server-side.
+	maxPageSizeExpensiveFields = 25
+)
+
+var expensiveFields = []string{
+	"commits",
+	"files",
+	"latestReviews",
+	"reviews",
+	"statusCheckRollup",
+}
+
+// PageSize returns the GraphQL page size for fetching up to limit pull requests with the given fields.
+func PageSize(fields []string, limit int) int {
+	if slices.ContainsFunc(fields, func(f string) bool { return slices.Contains(expensiveFields, f) }) {
+		return min(limit, maxPageSizeExpensiveFields)
+	}
+	return min(limit, maxPageSize)
+}
 
 type PRLister interface {
 	List(opt ListOptions) (*api.PullRequestAndTotalCount, error)
@@ -81,7 +104,7 @@ func (l *lister) List(opts ListOptions) (*api.PullRequestAndTotalCount, error) {
 			}
 		}`
 
-	pageLimit := min(limit, 100)
+	pageLimit := PageSize(opts.Fields, limit)
 	variables := map[string]any{
 		"owner": opts.BaseRepo.RepoOwner(),
 		"repo":  opts.BaseRepo.RepoName(),
