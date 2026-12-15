@@ -227,6 +227,8 @@ func NewCmdStatus(f *cmdutil.Factory, runF func(*StatusOptions) error) *cobra.Co
 			will always exit with zero regardless of any authentication issues, unless there is a fatal error.
 
 			Any expired or near-expiry token that supports refreshing is refreshed automatically, unless %[1]s--no-refresh%[1]s is given.
+			A refresh rotates the stored credential, so do not kill this command after a short timeout; interrupting it in
+			the middle of a refresh can lose the credential and require logging in again.
 
 			To change the active account for a host, see %[1]sgh auth switch%[1]s.
 		`, "`"),

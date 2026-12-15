@@ -39,7 +39,9 @@ func NewCmdToken(f *cmdutil.Factory, runF func(*TokenOptions) error) *cobra.Comm
 			Without the %[1]s--user%[1]s flag, the active account for the host is chosen.
 
 			If the token is an expired or near-expiry token that supports refreshing, it is refreshed
-			automatically before being printed, unless %[1]s--no-refresh%[1]s is given.
+			automatically before being printed, unless %[1]s--no-refresh%[1]s is given. A refresh rotates
+			the stored credential, so do not kill this command after a short timeout; interrupting it in
+			the middle of a refresh can lose the credential and require logging in again.
 		`, "`"),
 		Args: cobra.ExactArgs(0),
 		RunE: func(cmd *cobra.Command, args []string) error {
