@@ -291,6 +291,12 @@ type AuthConfig struct {
 	// errOut receives messages the user must see while a command is still running, such as a notice that an interrupt
 	// is ignored during a token refresh. It is nil until SetErrOut is called, in which case they are dropped.
 	errOut io.Writer
+	// detachedRefresher is the gh executable that runs token refreshes in a detached process. Refreshes run in-process
+	// while it is empty, which is the case until SetDetachedRefresher is called.
+	detachedRefresher string
+	// runRefresher runs the detached refresher and returns what it wrote to its standard output and error; see
+	// runDetachedRefresher, which is used when it is nil. Tests set it so they never spawn a process.
+	runRefresher func(hostname, username string) (stdout, stderr []byte, started bool, err error)
 }
 
 // Warnings returns the deduplicated warnings recorded so far in this process, such as a skipped token refresh, in the
@@ -333,6 +339,12 @@ func (c *AuthConfig) SetErrOut(w io.Writer) {
 // not pass user-defined names, like those of extensions or aliases.
 func (c *AuthConfig) SetTelemetryCommand(command string) {
 	c.telemetryCommand.Store(&command)
+}
+
+// SetDetachedRefresher makes token refreshes run in a process detached from this one, started from the given gh
+// executable, so a refresh completes and the rotated credential is stored even if this process is killed meanwhile.
+func (c *AuthConfig) SetDetachedRefresher(executable string) {
+	c.detachedRefresher = executable
 }
 
 // ActiveTokenType reports what kind of credential the active token is, so a

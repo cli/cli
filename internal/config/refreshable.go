@@ -456,6 +456,11 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 	if c.refresher == nil {
 		return credential, gh.RefreshStatusInapplicable, nil
 	}
+	if c.detachedRefreshEnabled() {
+		if started, result, status, err := c.refreshDetached(hostname, username, credential); started {
+			return result, status, err
+		}
+	}
 
 	result := credential
 	status := gh.RefreshStatusFailed

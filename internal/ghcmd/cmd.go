@@ -131,13 +131,23 @@ func Main() exitCode {
 	defer telemetryService.Finish()
 
 	if cfgErr == nil {
+		// !! why can't we just use the already available ghExecutablePath? is the telemetry using a different path for gh?
 		cfg.Authentication().SetTelemetryRecorder(telemetryService)
+		// Start the refresher from the running binary rather than the one found in PATH, so it is the same version.
+		if self, err := os.Executable(); err == nil {
+			cfg.Authentication().SetDetachedRefresher(self)
+		}
 	}
 
 	// Show authentication warnings, such as a skipped token refresh, even when the command succeeds, so the user (or a
 	// calling agent) can fix the cause before the token stops working.
+	var executedCmd *cobra.Command
 	if cfgErr == nil {
-		defer printAuthWarnings(stderr, ioStreams.ColorScheme(), cfg.Authentication())
+		defer func() {
+			if executedCmd == nil || cmdutil.IsAuthWarningsEnabled(executedCmd) {
+				printAuthWarnings(stderr, ioStreams.ColorScheme(), cfg.Authentication())
+			}
+		}()
 	}
 
 	cmdFactory := factory.New(buildVersion, string(invokingAgent), cfgFunc, ioStreams, ghExecutablePath, telemetryService)
@@ -198,7 +208,9 @@ func Main() exitCode {
 
 	rootCmd.SetArgs(expandedArgs)
 
-	if cmd, err := rootCmd.ExecuteContextC(ctx); err != nil {
+	cmd, err := rootCmd.ExecuteContextC(ctx)
+	executedCmd = cmd
+	if err != nil {
 		if err == cmdutil.SilentError {
 			return exitError
 		} else if err == cmdutil.PendingError {

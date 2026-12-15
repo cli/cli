@@ -337,6 +337,10 @@ type AuthConfig interface {
 	// name, such as that of an extension or alias.
 	SetTelemetryCommand(command string)
 
+	// SetDetachedRefresher makes token refreshes run in a process detached from this one, started from the given gh
+	// executable, so a refresh completes and the rotated credential is stored even if this process is killed meanwhile.
+	SetDetachedRefresher(executable string)
+
 	// The following methods are only for testing and that is a design smell we should consider fixing.
 
 	// SetActiveToken will override any token resolution and return the given token and source for all calls to
