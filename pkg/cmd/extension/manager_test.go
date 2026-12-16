@@ -652,6 +652,187 @@ func TestManager_UpgradeExtension_BinaryExtension(t *testing.T) {
 	assert.Equal(t, "", stderr.String())
 }
 
+func TestManager_List_GitExtensionWithManifest(t *testing.T) {
+	dataDir := t.TempDir()
+	updateDir := t.TempDir()
+
+	extDir := filepath.Join(dataDir, "extensions", "gh-script")
+	assert.NoError(t, stubBinaryExtension(extDir, binManifest{
+		Owner: "owner",
+		Name:  "gh-other",
+		Host:  "example.com",
+		Tag:   "v1.0.0",
+	}))
+	assert.NoError(t, os.Mkdir(filepath.Join(extDir, ".git"), 0755))
+
+	gc, gcScript := &mockGitClient{}, &mockGitClient{}
+	gc.On("ForRepo", extDir).Return(gcScript).Once()
+
+	m := newTestManager(dataDir, updateDir, nil, gc, nil)
+	exts, err := m.list(false)
+	assert.NoError(t, err)
+
+	assert.Equal(t, 1, len(exts))
+	assert.Equal(t, "script", exts[0].Name())
+	assert.False(t, exts[0].IsBinary())
+	gc.AssertExpectations(t)
+}
+
+func TestManager_UpgradeExtension_BinaryExtension_ManifestNamesOtherRepo(t *testing.T) {
+	t.Run("target directory does not exist", func(t *testing.T) {
+		dataDir := t.TempDir()
+		updateDir := t.TempDir()
+
+		reg := httpmock.Registry{}
+		defer reg.Verify(t)
+
+		require.NoError(t, stubBinaryExtension(
+			filepath.Join(dataDir, "extensions", "gh-bin-ext"),
+			binManifest{
+				Owner: "owner",
+				Name:  "gh-other",
+				Host:  "example.com",
+				Tag:   "v1.0.1",
+			}))
+
+		ios, _, _, _ := iostreams.Test()
+		m := newTestManager(dataDir, updateDir, &http.Client{Transport: &reg}, nil, ios)
+
+		exts, err := m.list(false)
+		require.NoError(t, err)
+		require.Len(t, exts, 1)
+		ext := exts[0]
+		ext.latestVersion = "v1.0.2"
+		err = m.upgradeExtension(ext, false)
+		require.EqualError(t, err, `manifest for extension "bin-ext" names a different repository: owner/gh-other`)
+
+		_, err = os.Stat(filepath.Join(dataDir, "extensions", "gh-other"))
+		assert.True(t, os.IsNotExist(err))
+	})
+
+	t.Run("target directory already exists", func(t *testing.T) {
+		dataDir := t.TempDir()
+		updateDir := t.TempDir()
+
+		reg := httpmock.Registry{}
+		defer reg.Verify(t)
+
+		require.NoError(t, stubBinaryExtension(
+			filepath.Join(dataDir, "extensions", "gh-bin-ext"),
+			binManifest{
+				Owner: "owner",
+				Name:  "gh-other",
+				Host:  "example.com",
+				Tag:   "v1.0.1",
+			}))
+		otherDir := filepath.Join(dataDir, "extensions", "gh-other")
+		require.NoError(t, stubBinaryExtension(
+			otherDir,
+			binManifest{
+				Owner: "trusted",
+				Name:  "gh-other",
+				Host:  "example.com",
+				Tag:   "v1.0.0",
+			}))
+
+		ios, _, _, _ := iostreams.Test()
+		m := newTestManager(dataDir, updateDir, &http.Client{Transport: &reg}, nil, ios)
+
+		exts, err := m.list(false)
+		require.NoError(t, err)
+		var ext *Extension
+		for _, e := range exts {
+			if e.Name() == "bin-ext" {
+				ext = e
+				break
+			}
+		}
+		require.NotNil(t, ext)
+		ext.latestVersion = "v1.0.2"
+		err = m.upgradeExtension(ext, false)
+		require.EqualError(t, err, `manifest for extension "bin-ext" names a different repository: owner/gh-other`)
+
+		otherManifest, err := os.ReadFile(filepath.Join(otherDir, manifestName))
+		require.NoError(t, err)
+		var bm binManifest
+		require.NoError(t, yaml.Unmarshal(otherManifest, &bm))
+		assert.Equal(t, "trusted", bm.Owner)
+		assert.Equal(t, "v1.0.0", bm.Tag)
+	})
+}
+
+func TestManager_UpgradeExtension_BinaryExtension_CaseAliasedManifest(t *testing.T) {
+	dataDir := t.TempDir()
+	updateDir := t.TempDir()
+
+	reg := httpmock.Registry{}
+	defer reg.Verify(t)
+
+	extDir := filepath.Join(dataDir, "extensions", "gh-bin-ext")
+	aliasedDir := filepath.Join(dataDir, "extensions", "gh-Bin-Ext")
+	require.NoError(t, stubBinaryExtension(
+		extDir,
+		binManifest{
+			Owner: "owner",
+			Name:  "gh-Bin-Ext",
+			Host:  "example.com",
+			Tag:   "v1.0.1",
+		}))
+
+	installedInfo, err := os.Stat(extDir)
+	require.NoError(t, err)
+	aliasedInfo, aliasedErr := os.Stat(aliasedDir)
+	caseInsensitive := aliasedErr == nil && os.SameFile(installedInfo, aliasedInfo)
+
+	ios, _, stdout, stderr := iostreams.Test()
+	m := newTestManager(dataDir, updateDir, &http.Client{Transport: &reg}, nil, ios)
+
+	if caseInsensitive {
+		reg.Register(
+			httpmock.REST("GET", "api/v3/repos/owner/gh-Bin-Ext/releases/latest"),
+			httpmock.JSONResponse(
+				release{
+					Tag: "v1.0.2",
+					Assets: []releaseAsset{
+						{
+							Name:   "gh-Bin-Ext-windows-amd64.exe",
+							APIURL: "https://example.com/release/cool2",
+						},
+					},
+				}))
+		reg.Register(
+			httpmock.REST("GET", "release/cool2"),
+			httpmock.StringResponse("FAKE UPGRADED BINARY"))
+	}
+
+	exts, err := m.list(false)
+	require.NoError(t, err)
+	require.Len(t, exts, 1)
+	ext := exts[0]
+	ext.latestVersion = "v1.0.2"
+	err = m.upgradeExtension(ext, false)
+
+	if caseInsensitive {
+		require.NoError(t, err)
+		manifest, err := os.ReadFile(filepath.Join(extDir, manifestName))
+		require.NoError(t, err)
+		var bm binManifest
+		require.NoError(t, yaml.Unmarshal(manifest, &bm))
+		assert.Equal(t, "v1.0.2", bm.Tag)
+		assert.Equal(t, "gh-Bin-Ext", bm.Name)
+
+		fakeBin, err := os.ReadFile(filepath.Join(extDir, "gh-Bin-Ext.exe"))
+		require.NoError(t, err)
+		assert.Equal(t, "FAKE UPGRADED BINARY", string(fakeBin))
+		assert.Equal(t, "", stdout.String())
+		assert.Equal(t, "", stderr.String())
+	} else {
+		require.EqualError(t, err, `manifest for extension "bin-ext" names a different repository: owner/gh-Bin-Ext`)
+		_, err = os.Stat(aliasedDir)
+		assert.True(t, os.IsNotExist(err))
+	}
+}
+
 func TestManager_UpgradeExtension_BinaryExtension_Pinned_Force(t *testing.T) {
 	dataDir := t.TempDir()
 	updateDir := t.TempDir()
