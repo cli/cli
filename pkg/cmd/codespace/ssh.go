@@ -732,6 +732,23 @@ func newCpCmd(app *App) *cobra.Command {
 			environment variables, and backticks. For security, do not use this flag with arguments
 			provided by untrusted users; see <https://lwn.net/Articles/835962/> for discussion.
 
+			Additional %[1]sscp%[1]s flags may be passed after %[1]s--%[1]s. %[1]sgh%[1]s cannot reliably validate %[1]sscp%[1]s
+			or %[1]sssh%[1]s flags beyond ensuring that they do not conflict with existing local files or
+			directories. %[1]sgh%[1]s does its best to ensure that %[1]sscp%[1]s interprets the flags you pass as
+			flags, and returns an error if any argument starting with %[1]s-%[1]s matches an existing
+			local file or directory.
+
+			Because %[1]sscp%[1]s and %[1]sssh%[1]s interpret arguments starting with %[1]s-%[1]s as options (some of which
+			can alter SSH configuration or execute local commands), do not pass untrusted arguments
+			after %[1]s--%[1]s: any argument starting with %[1]s-%[1]s that does not match a local file is passed
+			through to %[1]sscp%[1]s unvalidated. Without %[1]s--%[1]s, unprefixed shell globs such as %[1]s*%[1]s can also
+			match %[1]sgh codespace cp%[1]s flags (such as %[1]s-e%[1]s) when a directory contains files whose
+			names start with %[1]s-%[1]s. Prefix local paths and globs with %[1]s./%[1]s (for example, %[1]s./*%[1]s or
+			%[1]s./-file%[1]s) so they are always treated as local paths rather than flags. If you need
+			to pass an %[1]sscp%[1]s flag that conflicts with a local file, generate an SSH config with
+			%[1]sgh codespace ssh --config%[1]s and run
+			%[1]sscp -F <config> [<scp-flags>...] -- <sources>... <dest>%[1]s directly.
+
 			By default, the %[1]scp%[1]s command will create a public/private ssh key pair to authenticate with
 			the codespace inside the %[1]s~/.ssh directory%[1]s.
 		`, "`"),
@@ -758,11 +775,22 @@ func newCpCmd(app *App) *cobra.Command {
 // Copy copies files between the local and remote file systems.
 // The mechanics are similar to 'ssh' but using 'scp'.
 func (a *App) Copy(ctx context.Context, args []string, opts cpOptions) error {
-	if len(args) < 2 {
-		return fmt.Errorf("cp requires source and destination arguments")
+	scpArgs, err := prepareSCPArgs(args, opts.recursive, opts.expand)
+	if err != nil {
+		return err
 	}
-	if opts.recursive {
-		opts.scpArgs = append(opts.scpArgs, "-r")
+	opts.scpArgs = scpArgs
+	return a.SSH(ctx, nil, opts.sshOptions)
+}
+
+func prepareSCPArgs(args []string, recursive, expand bool) ([]string, error) {
+	if len(args) < 2 {
+		return nil, fmt.Errorf("cp requires source and destination arguments")
+	}
+
+	var scpArgs []string
+	if recursive {
+		scpArgs = append(scpArgs, "-r")
 	}
 
 	hasRemote := false
@@ -775,10 +803,16 @@ func (a *App) Copy(ctx context.Context, args []string, opts cpOptions) error {
 			// security risk (see https://lwn.net/Articles/835962/), we
 			// disable them by shell-escaping the argument unless the user
 			// provided the -e flag.
-			if !opts.expand {
-				arg = `remote:'` + strings.Replace(rest, `'`, `'\''`, -1) + `'`
+			if !expand {
+				arg = `remote:'` + strings.ReplaceAll(rest, `'`, `'\''`) + `'`
 			}
-
+		} else if strings.HasPrefix(arg, "-") {
+			// Any dash-prefixed argument that matches an existing local path is
+			// ambiguous between a local file (for example from shell glob expansion)
+			// and an scp/ssh flag. Reject it before selectSSHKeys or scp runs.
+			if _, err := os.Lstat(arg); err == nil {
+				return nil, dashArgConflictError(arg)
+			}
 		} else if !filepath.IsAbs(arg) {
 			// scp treats a colon in the first path segment as a host identifier.
 			// Escape it by prepending "./".
@@ -789,10 +823,22 @@ func (a *App) Copy(ctx context.Context, args []string, opts cpOptions) error {
 				arg = "." + sep + arg
 			}
 		}
-		opts.scpArgs = append(opts.scpArgs, arg)
+		scpArgs = append(scpArgs, arg)
 	}
 	if !hasRemote {
-		return cmdutil.FlagErrorf("at least one argument must have a 'remote:' prefix")
+		return nil, cmdutil.FlagErrorf("at least one argument must have a 'remote:' prefix")
 	}
-	return a.SSH(ctx, nil, opts.sshOptions)
+	return scpArgs, nil
+}
+
+func dashArgConflictError(arg string) error {
+	return errors.New(strings.TrimSuffix(heredoc.Docf(`
+		argument %q starts with '-' and matches an existing local file or directory, so it cannot be safely distinguished from an scp flag
+
+		To copy local files whose names start with '-', prefix them with './' (for example, './*' or './-file').
+
+		To pass an scp flag that conflicts with a local file, generate an SSH config and run scp directly (using the Host name from the config instead of 'remote:'):
+		  gh codespace ssh --config > <config>
+		  scp -F <config> [<scp-flags>...] -- <sources>... <dest>
+	`, arg), "\n"))
 }
