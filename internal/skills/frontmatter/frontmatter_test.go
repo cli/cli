@@ -59,6 +59,11 @@ func TestParse(t *testing.T) {
 			assert.Equal(t, tt.wantName, result.Metadata.Name)
 			assert.Equal(t, tt.wantDesc, result.Metadata.Description)
 			assert.Equal(t, tt.wantBody, result.Body)
+
+			meta, metaErr := ParseMetadata(tt.content)
+			require.NoError(t, metaErr)
+			assert.Equal(t, tt.wantName, meta.Name)
+			assert.Equal(t, tt.wantDesc, meta.Description)
 		})
 	}
 }

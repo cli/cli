@@ -91,10 +91,40 @@ func writeTo(f *os.File, lf *file) error {
 	return err
 }
 
+// InstallRecord describes one skill installation to persist in the lock file.
+type InstallRecord struct {
+	Host      string
+	SkillName string
+	Owner     string
+	Repo      string
+	SkillPath string
+	TreeSHA   string
+	PinnedRef string
+}
+
 // RecordInstall adds or updates a skill entry in the lock file.
 // It uses a file-based lock to prevent concurrent read-modify-write races
 // when multiple install processes run simultaneously.
 func RecordInstall(host, skillName, owner, repo, skillPath, treeSHA, pinnedRef string) error {
+	return RecordInstalls([]InstallRecord{{
+		Host:      host,
+		SkillName: skillName,
+		Owner:     owner,
+		Repo:      repo,
+		SkillPath: skillPath,
+		TreeSHA:   treeSHA,
+		PinnedRef: pinnedRef,
+	}})
+}
+
+// RecordInstalls adds or updates multiple skill entries in the lock file in a
+// single locked read-modify-write cycle, avoiding O(N^2) lock and serialization
+// overhead when installing many skills at once.
+func RecordInstalls(records []InstallRecord) error {
+	if len(records) == 0 {
+		return nil
+	}
+
 	lockPath, err := lockfilePath()
 	if err != nil {
 		return err
@@ -116,21 +146,23 @@ func RecordInstall(host, skillName, owner, repo, skillPath, treeSHA, pinnedRef s
 
 	now := time.Now().UTC().Format(time.RFC3339)
 
-	existing, exists := f.Skills[skillName]
-	installedAt := now
-	if exists {
-		installedAt = existing.InstalledAt
-	}
+	for _, rec := range records {
+		existing, exists := f.Skills[rec.SkillName]
+		installedAt := now
+		if exists {
+			installedAt = existing.InstalledAt
+		}
 
-	f.Skills[skillName] = entry{
-		Source:          owner + "/" + repo,
-		SourceType:      "github",
-		SourceURL:       ghinstance.HostPrefix(host) + owner + "/" + repo + ".git",
-		SkillPath:       skillPath,
-		SkillFolderHash: treeSHA,
-		InstalledAt:     installedAt,
-		UpdatedAt:       now,
-		PinnedRef:       pinnedRef,
+		f.Skills[rec.SkillName] = entry{
+			Source:          rec.Owner + "/" + rec.Repo,
+			SourceType:      "github",
+			SourceURL:       ghinstance.HostPrefix(rec.Host) + rec.Owner + "/" + rec.Repo + ".git",
+			SkillPath:       rec.SkillPath,
+			SkillFolderHash: rec.TreeSHA,
+			InstalledAt:     installedAt,
+			UpdatedAt:       now,
+			PinnedRef:       rec.PinnedRef,
+		}
 	}
 
 	return writeTo(lockedFile, f)

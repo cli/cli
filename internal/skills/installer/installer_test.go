@@ -447,6 +447,144 @@ func TestInstall(t *testing.T) {
 			}
 		})
 	}
+	t.Run("uses pre-populated Files and BlobCache without issuing HTTP calls", func(t *testing.T) {
+		homeDir := t.TempDir()
+		t.Setenv("HOME", homeDir)
+		t.Setenv("USERPROFILE", homeDir)
+
+		destDir := t.TempDir()
+		reg := &httpmock.Registry{}
+		defer reg.Verify(t)
+		client := api.NewClientFromHTTP(&http.Client{Transport: reg})
+
+		cache := discovery.NewBlobCache()
+		cache.Set("cached-blob", []byte("# Cached Skill\n"))
+
+		res, err := Install(&Options{
+			Host:   "github.com",
+			Owner:  "monalisa",
+			Repo:   "octocat-skills",
+			Ref:    "refs/heads/main",
+			SHA:    "commit123",
+			Client: client,
+			Skills: []discovery.Skill{{
+				Name:    "code-review",
+				Path:    "skills/code-review",
+				TreeSHA: "tree-cr",
+				Files:   []discovery.SkillFile{{Path: "skills/code-review/SKILL.md", SHA: "cached-blob", Size: 15}},
+			}},
+			Dir:       destDir,
+			BlobCache: cache,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"code-review"}, res.Installed)
+		content, err := os.ReadFile(filepath.Join(destDir, "code-review", "SKILL.md"))
+		require.NoError(t, err)
+		assert.Contains(t, string(content), "# Cached Skill")
+	})
+
+	t.Run("deduplicates shared SHAs within an install without retaining in cache when CacheBlobs is false", func(t *testing.T) {
+		homeDir := t.TempDir()
+		t.Setenv("HOME", homeDir)
+		t.Setenv("USERPROFILE", homeDir)
+
+		destDir := t.TempDir()
+		reg := &httpmock.Registry{}
+		defer reg.Verify(t)
+		reg.Register(
+			httpmock.REST("GET", "repos/monalisa/octocat-skills/git/blobs/shared-blob"),
+			httpmock.JSONResponse(map[string]any{
+				"sha": "shared-blob", "encoding": "base64",
+				"content": base64.StdEncoding.EncodeToString([]byte("# Shared Skill\n")),
+			}),
+		)
+		client := api.NewClientFromHTTP(&http.Client{Transport: reg})
+
+		cache := discovery.NewBlobCache()
+		res, err := Install(&Options{
+			Host:   "github.com",
+			Owner:  "monalisa",
+			Repo:   "octocat-skills",
+			Ref:    "refs/heads/main",
+			SHA:    "commit123",
+			Client: client,
+			Skills: []discovery.Skill{
+				{
+					Name: "skill-a", Path: "skills/skill-a", TreeSHA: "tree-a",
+					Files: []discovery.SkillFile{{Path: "skills/skill-a/SKILL.md", SHA: "shared-blob", Size: 15}},
+				},
+				{
+					Name: "skill-b", Path: "skills/skill-b", TreeSHA: "tree-b",
+					Files: []discovery.SkillFile{{Path: "skills/skill-b/SKILL.md", SHA: "shared-blob", Size: 15}},
+				},
+			},
+			Dir:        destDir,
+			BlobCache:  cache,
+			CacheBlobs: false,
+		})
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []string{"skill-a", "skill-b"}, res.Installed)
+		for _, name := range []string{"skill-a", "skill-b"} {
+			data, readErr := os.ReadFile(filepath.Join(destDir, name, "SKILL.md"))
+			require.NoError(t, readErr)
+			assert.Contains(t, string(data), "# Shared Skill")
+		}
+		_, cached := cache.Get("shared-blob")
+		assert.False(t, cached, "CacheBlobs=false should not retain downloaded blobs in BlobCache")
+	})
+
+	t.Run("multi-plan install reuses disk-spilled BlobCache without exceeding RAM budget", func(t *testing.T) {
+		homeDir := t.TempDir()
+		t.Setenv("HOME", homeDir)
+		t.Setenv("USERPROFILE", homeDir)
+
+		destDir1 := t.TempDir()
+		destDir2 := t.TempDir()
+		reg := &httpmock.Registry{}
+		defer reg.Verify(t)
+		reg.Register(
+			httpmock.REST("GET", "repos/monalisa/octocat-skills/git/blobs/asset-blob"),
+			httpmock.JSONResponse(map[string]any{
+				"sha": "asset-blob", "encoding": "base64",
+				"content": base64.StdEncoding.EncodeToString([]byte("# Disk Spilled Skill\n")),
+			}),
+		)
+		client := api.NewClientFromHTTP(&http.Client{Transport: reg})
+
+		// Zero RAM budget forces every cached blob to spill to disk.
+		cache := discovery.NewBlobCacheWithLimit(0)
+		cache.EnableDiskSpill()
+		defer func() { _ = cache.Close() }()
+
+		skill := discovery.Skill{
+			Name: "code-review", Path: "skills/code-review", TreeSHA: "tree-cr",
+			Files: []discovery.SkillFile{{Path: "skills/code-review/SKILL.md", SHA: "asset-blob", Size: 21}},
+		}
+
+		// Plan 1 downloads once and spills to disk.
+		_, err := Install(&Options{
+			Host: "github.com", Owner: "monalisa", Repo: "octocat-skills",
+			Ref: "refs/heads/main", SHA: "commit123", Client: client,
+			Skills: []discovery.Skill{skill}, Dir: destDir1,
+			BlobCache: cache, CacheBlobs: true,
+		})
+		require.NoError(t, err)
+
+		// Plan 2 installs to a second directory with zero HTTP requests.
+		_, err = Install(&Options{
+			Host: "github.com", Owner: "monalisa", Repo: "octocat-skills",
+			Ref: "refs/heads/main", SHA: "commit123", Client: client,
+			Skills: []discovery.Skill{skill}, Dir: destDir2,
+			BlobCache: cache, CacheBlobs: false,
+		})
+		require.NoError(t, err)
+
+		for _, dir := range []string{destDir1, destDir2} {
+			data, readErr := os.ReadFile(filepath.Join(dir, "code-review", "SKILL.md"))
+			require.NoError(t, readErr)
+			assert.Contains(t, string(data), "# Disk Spilled Skill")
+		}
+	})
 }
 
 func TestInstallSingleSkillFailureStillCompletesProgress(t *testing.T) {

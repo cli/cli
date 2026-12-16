@@ -213,6 +213,33 @@ func TestRecordInstall(t *testing.T) {
 		assert.Equal(t, "new-sha", entry.SkillFolderHash, "treeSHA should be updated")
 		assert.Equal(t, firstInstalledAt, entry.InstalledAt, "InstalledAt should be preserved from first install")
 	})
+
+	t.Run("batch RecordInstalls writes multiple skills and preserves existing InstalledAt", func(t *testing.T) {
+		lockPath := setupTestHome(t)
+
+		require.NoError(t, RecordInstalls(nil))
+		assert.NoFileExists(t, lockPath)
+
+		require.NoError(t, RecordInstall("github.com", "code-review", "monalisa", "octocat-skills", "skills/code-review/SKILL.md", "old-sha", ""))
+		firstInstalledAt := readTestLockfile(t, lockPath).Skills["code-review"].InstalledAt
+
+		require.NoError(t, RecordInstalls([]InstallRecord{
+			{
+				Host: "github.com", SkillName: "code-review", Owner: "monalisa", Repo: "octocat-skills",
+				SkillPath: "skills/code-review/SKILL.md", TreeSHA: "new-sha",
+			},
+			{
+				Host: "github.com", SkillName: "git-commit", Owner: "monalisa", Repo: "octocat-skills",
+				SkillPath: "skills/git-commit/SKILL.md", TreeSHA: "gc-sha", PinnedRef: "v1.0.0",
+			},
+		}))
+
+		lf := readTestLockfile(t, lockPath)
+		assert.Equal(t, "new-sha", lf.Skills["code-review"].SkillFolderHash)
+		assert.Equal(t, firstInstalledAt, lf.Skills["code-review"].InstalledAt)
+		assert.Equal(t, "gc-sha", lf.Skills["git-commit"].SkillFolderHash)
+		assert.Equal(t, "v1.0.0", lf.Skills["git-commit"].PinnedRef)
+	})
 }
 
 // readTestLockfile is a test helper that reads and parses the lockfile from disk.
