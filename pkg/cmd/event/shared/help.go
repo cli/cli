@@ -14,6 +14,7 @@ type EventType struct {
 // EventTypes lists the supported event types.
 var EventTypes = []EventType{
 	{"com.github.pull_request.review.submitted.v1", "a review was submitted"},
+	{"com.github.pull_request.comment.created.v1", "a comment was posted on the pull request, not including review comments"},
 	{"com.github.pull_request.state.changed.v1", "the pull request was merged, closed, reopened, marked ready for review, or converted to draft"},
 	{"com.github.pull_request.head.changed.v1", "the head branch changed, for example after a push"},
 	{"com.github.pull_request.merge_conflict.v1", "the pull request has a merge conflict"},
