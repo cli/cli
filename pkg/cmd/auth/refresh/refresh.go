@@ -86,7 +86,8 @@ func NewCmdRefresh(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder,
 			GitHub Enterprise Server requires version 3.23 or later; earlier versions receive a
 			non-expiring token instead. A host configured for them may issue expiring tokens even
 			without the flag. Without the flag, refresh keeps the current token's kind, so an expiring
-			token stays expiring and a non-expiring token stays non-expiring.
+			token stays expiring and a non-expiring token stays non-expiring. When it keeps a
+			non-expiring token, refresh suggests switching with %[1]s--expiring%[1]s.
 			When using expiring credentials for git operations, git 2.46 or newer is recommended so
 			gh can mark the token as non-cacheable; with older git a credential caching helper may store
 			and reuse an expired token.
@@ -314,6 +315,11 @@ func refreshRun(opts *RefreshOptions) error {
 		fmt.Fprintf(opts.IO.ErrOut, "%s Received expiring refreshable token\n", cs.SuccessIcon())
 	case expiring:
 		fmt.Fprintf(opts.IO.ErrOut, "%s Host did not issue an expiring refreshable token\n", cs.WarningIcon())
+	case opts.Expiring == nil:
+		// Refresh preserved a non-expiring token because the user did not ask to switch. Point them to the opt-in
+		// rather than switching automatically, since an unprepared git credential setup would break once it expires.
+		fmt.Fprintf(opts.IO.ErrOut, "%s You are still using a non-expiring token. To switch to an expiring token that gh refreshes automatically, run %s\n",
+			cs.WarningIcon(), cs.Bold(fmt.Sprintf("gh auth refresh --hostname %s --expiring", hostname)))
 	}
 
 	if credentialFlow.ShouldSetup() {
