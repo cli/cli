@@ -2,6 +2,7 @@ package login
 
 import (
 	"fmt"
+	"os"
 	"testing"
 
 	"github.com/MakeNowJust/heredoc"
@@ -17,11 +18,15 @@ func (c tinyConfig) ActiveTokenWithRefresh(host string) (gh.Credential, gh.Refre
 	case "expired":
 		status = gh.RefreshStatusExpired
 	}
+	var err error
+	if c["_refresh_err"] == "not_stored" {
+		err = fmt.Errorf("%w: %w: %w", gh.ErrRefreshTokenInvalid, gh.ErrRefreshedCredentialNotStored, os.ErrPermission)
+	}
 	return gh.Credential{
 		Token:        c[fmt.Sprintf("%s:%s", host, "oauth_token")],
 		Source:       c["_source"],
 		RefreshToken: c["_refresh_token"],
-	}, status, nil
+	}, status, err
 }
 
 func (c tinyConfig) ActiveUser(host string) (string, error) {
@@ -328,6 +333,28 @@ func Test_helperRun(t *testing.T) {
 			wantErr:    true,
 			wantStdout: "",
 			wantStderr: "the token for example.com has expired; please run 'gh auth login' to re-authenticate\n",
+		},
+		{
+			name: "refreshed token that could not be stored",
+			opts: CredentialOptions{
+				Operation: "get",
+				Config: func() (config, error) {
+					return tinyConfig{
+						"_source":          "/Users/monalisa/.config/gh/hosts.yml",
+						"_refresh_status":  "expired",
+						"_refresh_err":     "not_stored",
+						"example.com:user": "monalisa",
+					}, nil
+				},
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=example.com
+			`),
+			wantErr:    true,
+			wantStdout: "",
+			wantStderr: "the token for example.com has expired (refresh token is invalid or expired: the refreshed " +
+				"credential could not be stored: permission denied); please run 'gh auth login' to re-authenticate\n",
 		},
 		{
 			name: "noop store operation",

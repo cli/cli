@@ -3,6 +3,7 @@ package login
 import (
 	"bufio"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -120,16 +121,22 @@ func helperRun(opts *CredentialOptions) error {
 	var gotUser string
 	// ActiveTokenWithRefresh refreshes an expired or near-expiry token before
 	// handing it to git; for non-refreshable tokens it is a no-op that just returns them.
-	cred, refreshStatus, _ := cfg.ActiveTokenWithRefresh(lookupHost)
+	cred, refreshStatus, refreshErr := cfg.ActiveTokenWithRefresh(lookupHost)
 	if cred.Token == "" && strings.HasPrefix(lookupHost, "gist.") {
 		lookupHost = strings.TrimPrefix(lookupHost, "gist.")
-		cred, refreshStatus, _ = cfg.ActiveTokenWithRefresh(lookupHost)
+		cred, refreshStatus, refreshErr = cfg.ActiveTokenWithRefresh(lookupHost)
 	}
 
 	// A rejected refresh token can only be recovered by re-authenticating. Notify the user on
 	// stderr, which git surfaces, and hand git no credential rather than one that is already dead.
 	if refreshStatus == gh.RefreshStatusExpired {
-		fmt.Fprintf(opts.IO.ErrOut, "the token for %s has expired; please run 'gh auth login' to re-authenticate\n", lookupHost)
+		reason := ""
+		// Only a storage failure is shown verbatim. A rejection may carry server supplied text, which is kept out of
+		// the output.
+		if errors.Is(refreshErr, gh.ErrRefreshedCredentialNotStored) {
+			reason = fmt.Sprintf(" (%v)", refreshErr)
+		}
+		fmt.Fprintf(opts.IO.ErrOut, "the token for %s has expired%s; please run 'gh auth login' to re-authenticate\n", lookupHost, reason)
 		return cmdutil.SilentError
 	}
 

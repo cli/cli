@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"github.com/cli/cli/v2/internal/config"
 	"github.com/cli/cli/v2/internal/gh"
 	ghmock "github.com/cli/cli/v2/internal/gh/mock"
+	"github.com/cli/cli/v2/internal/keyring"
 	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/cli/cli/v2/pkg/httpmock"
 	"github.com/cli/cli/v2/pkg/iostreams"
@@ -489,6 +491,35 @@ func Test_statusRun(t *testing.T) {
 				  - The stored expiring credential was removed because its refresh token is no longer valid.
 				  - To re-authenticate, run: gh auth login -h github.com
 				  - Error: refresh token for github.com was rejected; the stored credential was removed
+			`),
+		},
+		{
+			name: "refreshed token that could not be stored surfaces the storage error",
+			opts: StatusOptions{},
+			cfgStubs: func(t *testing.T, c gh.Config) {
+				past := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+				_, err := c.Authentication().(*config.AuthConfig).LoginRefreshable("github.com", "monalisa", gh.Credential{
+					Token:        "gho_stale",
+					RefreshToken: "ghr_abc",
+					ExpiresAt:    &past,
+				}, "https", true)
+				require.NoError(t, err)
+				setRefresher(t, c, &ghmock.TokenRefresherMock{
+					RefreshFunc: func(string, string) (gh.RefreshableCredential, error) {
+						// Fail the keyring write only after the preflight check, once the refresh token has been spent.
+						keyring.MockInitWithError(errors.New("denied"))
+						return gh.RefreshableCredential{AccessToken: "gho_new", RefreshToken: "ghr_new"}, nil
+					},
+				})
+			},
+			wantErr: cmdutil.SilentError,
+			wantErrOut: heredoc.Doc(`
+				github.com
+				  X Could not store the refreshed token for github.com account monalisa
+				  - Active account: true
+				  - The stored expiring credential can no longer be refreshed.
+				  - To re-authenticate, run: gh auth login -h github.com
+				  - Error: refresh token is invalid or expired: the refreshed credential could not be stored: denied
 			`),
 		},
 		{

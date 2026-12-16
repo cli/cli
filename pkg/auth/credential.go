@@ -15,11 +15,12 @@ const (
 	RefreshStatusDone RefreshStatus = "refresh-done"
 	// RefreshStatusInapplicable indicates that the token cannot be refreshed.
 	RefreshStatusInapplicable RefreshStatus = "refresh-inapplicable"
-	// RefreshStatusFailed indicates that the token refresh failed for a transient reason, such as a network or
-	// storage error, so a later retry may succeed.
+	// RefreshStatusFailed indicates that the token refresh failed for a transient reason, such as a network error,
+	// so a later retry may succeed.
 	RefreshStatusFailed RefreshStatus = "refresh-failed"
-	// RefreshStatusExpired indicates that the refresh token itself was rejected by the server, so refreshing cannot
-	// succeed and the user must re-authenticate.
+	// RefreshStatusExpired indicates that the stored credential can no longer be refreshed, so the user must
+	// re-authenticate. Either the server rejected the refresh token, or gh spent it on a refresh whose renewed
+	// credential could not be stored.
 	RefreshStatusExpired RefreshStatus = "refresh-expired"
 	// RefreshStatusUnnecessary indicates that the token does not need to be refreshed.
 	RefreshStatusUnnecessary RefreshStatus = "refresh-unnecessary"

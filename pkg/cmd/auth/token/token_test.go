@@ -556,6 +556,29 @@ func expiredRefresher() *ghmock.TokenRefresherMock {
 	}
 }
 
+func TestTokenRunRefreshNotStored(t *testing.T) {
+	ios, _, stdout, _ := iostreams.Test()
+	cfg, _ := config.NewIsolatedTestConfig(t, "")
+	past := time.Now().Add(-time.Hour)
+	loginRefreshableWithExpiry(t, cfg, "github.com", "test-user", "gho_OLD", "ghr_OLD", true, &past)
+	setRefresher(t, cfg, &ghmock.TokenRefresherMock{
+		RefreshFunc: func(string, string) (gh.RefreshableCredential, error) {
+			// Fail the keyring write only after the preflight check, once the refresh token has been spent.
+			keyring.MockInitWithError(errors.New("denied"))
+			return gh.RefreshableCredential{AccessToken: "gho_NEW", RefreshToken: "ghr_NEW"}, nil
+		},
+	})
+
+	err := tokenRun(&TokenOptions{
+		IO:     ios,
+		Config: func() (gh.Config, error) { return cfg, nil },
+	})
+
+	require.EqualError(t, err, "the token for github.com has expired (refresh token is invalid or expired: the "+
+		"refreshed credential could not be stored: denied); please run 'gh auth login' to re-authenticate")
+	require.Empty(t, stdout.String())
+}
+
 func TestTokenRunRefresh(t *testing.T) {
 	// past and future are relative to the 10 minute refresh leeway: past tokens (or those with no recorded expiry)
 	// need refreshing, future tokens do not.

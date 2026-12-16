@@ -78,10 +78,11 @@ func tokenRun(opts *TokenOptions) error {
 	var val string
 	var cred gh.Credential
 	var refreshStatus gh.RefreshStatus
+	var refreshErr error
 	switch {
 	// No flags: return the active token, refreshing it when necessary, from wherever it is stored.
 	case !opts.SecureStorage && !opts.NoRefresh:
-		cred, refreshStatus = getTokenWithRefresh(authCfg, hostname, opts.Username)
+		cred, refreshStatus, refreshErr = getTokenWithRefresh(authCfg, hostname, opts.Username)
 		val = cred.Token
 
 	// --no-refresh: return the stored active token from wherever it is stored, without refreshing.
@@ -101,7 +102,7 @@ func tokenRun(opts *TokenOptions) error {
 		user := resolveUsername(authCfg, hostname, opts.Username)
 		var c gh.Credential
 		if user != "" {
-			c, refreshStatus = getTokenWithRefresh(authCfg, hostname, user)
+			c, refreshStatus, refreshErr = getTokenWithRefresh(authCfg, hostname, user)
 		}
 		if c.IsRefreshable() {
 			cred = c
@@ -141,6 +142,11 @@ func tokenRun(opts *TokenOptions) error {
 		errMsg := fmt.Sprintf("the token for %s has expired", hostname)
 		if opts.Username != "" {
 			errMsg += fmt.Sprintf(" for account %s", opts.Username)
+		}
+		// Only a storage failure is shown verbatim. A rejection may carry server supplied text, which is kept out of
+		// the output.
+		if errors.Is(refreshErr, gh.ErrRefreshedCredentialNotStored) {
+			errMsg += fmt.Sprintf(" (%v)", refreshErr)
 		}
 		errMsg += "; please run 'gh auth login' to re-authenticate"
 		return errors.New(errMsg)
@@ -191,14 +197,12 @@ func getTokenReadOnly(authCfg gh.AuthConfig, hostname, username string) gh.Crede
 
 // getTokenWithRefresh resolves the active token for the hostname and optional username and refreshes it when
 // necessary. Refresh is best effort: a failed refresh still yields the last stored token, and an empty result is
-// left for the caller to handle.
-func getTokenWithRefresh(authCfg gh.AuthConfig, hostname, username string) (gh.Credential, gh.RefreshStatus) {
+// left for the caller to handle. The returned error tells why a refresh did not succeed.
+func getTokenWithRefresh(authCfg gh.AuthConfig, hostname, username string) (gh.Credential, gh.RefreshStatus, error) {
 	if username == "" {
-		cred, status, _ := authCfg.ActiveTokenWithRefresh(hostname)
-		return cred, status
+		return authCfg.ActiveTokenWithRefresh(hostname)
 	}
-	cred, status, _ := authCfg.TokenForUserWithRefresh(hostname, username)
-	return cred, status
+	return authCfg.TokenForUserWithRefresh(hostname, username)
 }
 
 // getNonRefreshableTokenFromKeyring reads the token straight from secure storage for the hostname and optional

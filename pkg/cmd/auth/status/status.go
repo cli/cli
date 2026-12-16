@@ -49,6 +49,9 @@ type authEntry struct {
 	// expiredWithoutRefresh reports whether the token check failed because the expiring token had already expired
 	// and --no-refresh kept gh from renewing it. It drives a display-only hint and is never serialized.
 	expiredWithoutRefresh bool
+	// refreshNotStored reports whether gh refreshed the expiring token but could not store the renewed credential. It
+	// drives display-only text and is never serialized.
+	refreshNotStored bool
 }
 
 type authStatus struct {
@@ -160,14 +163,20 @@ func (e authEntry) String(cs *iostreams.ColorScheme) string {
 		sb.WriteString(fmt.Sprintf("  - Active account: %s\n", cs.Bold(activeStr)))
 
 	case authEntryStateRefreshExpired:
-		if e.Login != "" {
-			sb.WriteString(fmt.Sprintf("  %s Refresh token for %s account %s was rejected\n", cs.Red("X"), e.Host, cs.Bold(e.Login)))
-		} else {
-			sb.WriteString(fmt.Sprintf("  %s Refresh token for %s was rejected\n", cs.Red("X"), e.Host))
+		headline := "Refresh token for %s%s was rejected"
+		detail := "The stored expiring credential was removed because its refresh token is no longer valid."
+		if e.refreshNotStored {
+			headline = "Could not store the refreshed token for %s%s"
+			detail = "The stored expiring credential can no longer be refreshed."
 		}
+		account := ""
+		if e.Login != "" {
+			account = fmt.Sprintf(" account %s", cs.Bold(e.Login))
+		}
+		sb.WriteString(fmt.Sprintf("  %s "+headline+"\n", cs.Red("X"), e.Host, account))
 		activeStr := fmt.Sprintf("%v", e.Active)
 		sb.WriteString(fmt.Sprintf("  - Active account: %s\n", cs.Bold(activeStr)))
-		sb.WriteString("  - The stored expiring credential was removed because its refresh token is no longer valid.\n")
+		sb.WriteString("  - " + detail + "\n")
 		loginInstructions := fmt.Sprintf("gh auth login -h %s", e.Host)
 		sb.WriteString(fmt.Sprintf("  - To re-authenticate, run: %s\n", cs.Bold(loginInstructions)))
 	}
@@ -320,7 +329,7 @@ func statusRun(opts *StatusOptions) error {
 
 		var activeUser string
 		gitProtocol := cfg.GitProtocol(hostname).Value
-		activeCred, activeRefreshStatus := resolveCredential(authCfg, hostname, "", opts.NoRefresh)
+		activeCred, activeRefreshStatus, activeRefreshErr := resolveCredential(authCfg, hostname, "", opts.NoRefresh)
 		if authTokenWriteable(activeCred.Source) {
 			activeUser, _ = authCfg.ActiveUser(hostname)
 		}
@@ -330,6 +339,7 @@ func statusRun(opts *StatusOptions) error {
 			hostname:      hostname,
 			credential:    activeCred,
 			refreshStatus: activeRefreshStatus,
+			refreshErr:    activeRefreshErr,
 			noRefresh:     opts.NoRefresh,
 			username:      activeUser,
 		})
@@ -348,13 +358,14 @@ func statusRun(opts *StatusOptions) error {
 			if username == activeUser {
 				continue
 			}
-			cred, refreshStatus := resolveCredential(authCfg, hostname, username, opts.NoRefresh)
+			cred, refreshStatus, refreshErr := resolveCredential(authCfg, hostname, username, opts.NoRefresh)
 			entry := buildEntry(httpClient, buildEntryOptions{
 				active:        false,
 				gitProtocol:   gitProtocol,
 				hostname:      hostname,
 				credential:    cred,
 				refreshStatus: refreshStatus,
+				refreshErr:    refreshErr,
 				noRefresh:     opts.NoRefresh,
 				username:      username,
 			})
@@ -454,6 +465,7 @@ type buildEntryOptions struct {
 	hostname      string
 	credential    gh.Credential
 	refreshStatus gh.RefreshStatus
+	refreshErr    error
 	noRefresh     bool
 	username      string
 }
@@ -478,12 +490,18 @@ func buildEntry(httpClient *http.Client, opts buildEntryOptions) authEntry {
 		justRefreshed:         opts.refreshStatus == gh.RefreshStatusDone,
 	}
 
-	// A rejected refresh token means the stored credential was already removed during resolution, leaving an empty
-	// token behind. Sending a scope request with it would produce a misleading generic failure, so surface the real
+	// A rejected refresh token, or a refreshed credential that could not be stored, leaves an empty token behind. Sending a scope request with it would produce a misleading generic failure, so surface the real
 	// reason and stop here. The token source is left empty on purpose: the credential is gone, so where it used to
 	// live is of no use to the user now.
 	if opts.refreshStatus == gh.RefreshStatusExpired {
 		entry.State = authEntryStateRefreshExpired
+		// Only a storage failure is shown verbatim. A rejection may carry server supplied text, which is kept out of
+		// the output.
+		if errors.Is(opts.refreshErr, gh.ErrRefreshedCredentialNotStored) {
+			entry.refreshNotStored = true
+			entry.Error = opts.refreshErr.Error()
+			return entry
+		}
 		entry.Error = fmt.Sprintf("refresh token for %s was rejected; the stored credential was removed", opts.hostname)
 		return entry
 	}
@@ -538,19 +556,17 @@ func authTokenWriteable(src string) bool {
 // resolveCredential returns the credential gh should present for the host and optional user (an empty username means the
 // active account), refreshing an expiring token unless noRefresh is set. Refresh is best effort: a failed
 // refresh yields the last stored credential, which the caller still validates via the scope check. The returned status
-// reports whether a refresh happened.
-func resolveCredential(authCfg gh.AuthConfig, hostname, username string, noRefresh bool) (gh.Credential, gh.RefreshStatus) {
+// reports whether a refresh happened, and the returned error tells why a refresh did not succeed.
+func resolveCredential(authCfg gh.AuthConfig, hostname, username string, noRefresh bool) (gh.Credential, gh.RefreshStatus, error) {
 	if noRefresh {
 		if username == "" {
-			return authCfg.ActiveToken(hostname), gh.RefreshStatusInapplicable
+			return authCfg.ActiveToken(hostname), gh.RefreshStatusInapplicable, nil
 		}
 		credential, _ := authCfg.TokenForUser(hostname, username)
-		return credential, gh.RefreshStatusInapplicable
+		return credential, gh.RefreshStatusInapplicable, nil
 	}
 	if username == "" {
-		credential, status, _ := authCfg.ActiveTokenWithRefresh(hostname)
-		return credential, status
+		return authCfg.ActiveTokenWithRefresh(hostname)
 	}
-	credential, status, _ := authCfg.TokenForUserWithRefresh(hostname, username)
-	return credential, status
+	return authCfg.TokenForUserWithRefresh(hostname, username)
 }

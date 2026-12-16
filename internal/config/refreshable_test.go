@@ -1136,6 +1136,31 @@ func TestActiveTokenWithRefresh(t *testing.T) {
 		require.Len(t, refresher.RefreshCalls(), 1)
 	})
 
+	t.Run("reports expiry but leaves storage untouched when the renewed credential cannot be stored", func(t *testing.T) {
+		authCfg := newTestAuthConfig(t)
+		authCfg.SetTokenRefresher(&ghmock.TokenRefresherMock{
+			RefreshFunc: func(refreshToken string, hostname string) (gh.RefreshableCredential, error) {
+				// Fail the write only after the preflight check, once the refresh token has been spent.
+				require.NoError(t, os.Chmod(filepath.Join(os.Getenv("GH_CONFIG_DIR"), "hosts.yml"), 0400))
+				return renewingRefresher().Refresh(refreshToken, hostname)
+			},
+		})
+		loginRefreshableWithExpiry(t, authCfg, host, user, "old-access", "old-refresh", time.Now().Add(-time.Hour), false)
+
+		credential, status, err := authCfg.ActiveTokenWithRefresh(host)
+
+		require.ErrorIs(t, err, gh.ErrRefreshTokenInvalid)
+		require.ErrorIs(t, err, gh.ErrRefreshedCredentialNotStored)
+		require.Equal(t, gh.RefreshStatusExpired, status)
+		// Neither the spent credential nor the unstored renewal is handed out, now or on a later call.
+		require.Empty(t, credential.Token)
+		require.Empty(t, authCfg.ActiveToken(host).Token)
+		// The spent credential stays on disk, since the failed write may have stored the renewal after all.
+		hosts, err := os.ReadFile(filepath.Join(os.Getenv("GH_CONFIG_DIR"), "hosts.yml"))
+		require.NoError(t, err)
+		require.Contains(t, string(hosts), "old-access")
+	})
+
 	t.Run("reports expiry but leaves the credential when the refresh token is rejected without the lock", func(t *testing.T) {
 		// Without the cross-process lock a rejection is ambiguous: a peer may have already spent this single-use
 		// refresh token and be about to persist the replacement. Destroying storage here could race that peer and

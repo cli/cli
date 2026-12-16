@@ -444,8 +444,9 @@ func credentialFromRefreshable(renewed gh.RefreshableCredential, source string) 
 // process replaced the stored credential (see credentialRotatedByPeer), or the refresh lock timed out while the token
 // remains valid beyond lockTimeoutRefreshLeeway, RefreshStatusInapplicable when no refresher is
 // configured, RefreshStatusExpired when the server rejected the refresh token and no replacement was stored (in which
-// case the user's stored credential is removed so re-authentication is required), RefreshStatusFailed
-// when the exchange or persistence fails for a transient reason, RefreshStatusSkipped when the refresh lock file is
+// case the user's stored credential is removed so re-authentication is required) or when the renewed credential could
+// not be stored (in which case the error also wraps gh.ErrRefreshedCredentialNotStored), RefreshStatusFailed
+// when the exchange fails for a transient reason, RefreshStatusSkipped when the refresh lock file is
 // inaccessible (see isRefreshLockInaccessible) or the credential cannot be stored, and RefreshStatusDone when a renewed
 // credential was stored. The re-read, token exchange, and write run as one unit under the cross-process refresh lock so
 // concurrent gh processes cannot each spend the rotating refresh token.
@@ -667,21 +668,26 @@ func (c *AuthConfig) refreshCredentialForUser(hostname, username string, credent
 		if err != nil {
 			attempt.outcome = refreshOutcomePersistFailed
 			attempt.storageError = refreshStorageErrorKind(err)
-			// This is a dead-end because the old credential is no longer usable (due to refresh) and the new one is
-			// failed to store.
+			// This is a dead end: the server rotated the refresh token, so the stored credential can no longer be
+			// refreshed, and its access token stops working too. Report it like a rejected refresh token so callers
+			// advise re-authentication instead of presenting a credential that is bound to fail. The renewed
+			// credential is not returned either, since nothing could refresh it once it expires.
 			//
-			// If we return the new credential, the flow that caused this refresh attempt will proceed with the new token
-			// but, subsequent flows in this process (most probably API calls) would fail because the new credential was
-			// not successfully persisted. So, returning the new token would be misleading and may cause unexpected
-			// failures in subsequent operations.
-			result = current
+			// The renewed credential is also dropped from memory, where an insecure write may have already put it
+			// before writing the file failed, so later calls in this process do not pick up a credential that was
+			// never stored. Storage itself is left untouched, since a write that reported failure may have
+			// succeeded after all, for example a keyring write that timed out, and removing the stored credential
+			// could then discard a usable one.
+			_ = c.cfg.Remove(refreshablePath(hostname, username))
+			result = gh.Credential{}
+			status = gh.RefreshStatusExpired
 			c.addWarning(fmt.Sprintf(
 				"Refreshed the token of account %s on %s but could not store it: %v. "+
 					"The stored token can no longer be refreshed, so run `gh auth login -h %s` to sign in again. "+
 					"If gh is running in a sandbox, it may not be allowed to write to the system keyring or gh's "+
 					"configuration directory; run the command outside of it.",
 				username, hostname, err, hostname))
-			return fmt.Errorf("failed to persist refreshed credential; the user needs to re-authenticate via 'gh auth login': %w", err)
+			return fmt.Errorf("%w: %w: %w", gh.ErrRefreshTokenInvalid, gh.ErrRefreshedCredentialNotStored, err)
 		}
 		attempt.outcome = refreshOutcomeDone
 		result = newCredential
