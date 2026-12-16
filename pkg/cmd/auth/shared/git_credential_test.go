@@ -228,6 +228,9 @@ func TestPrompt_expiring_configure(t *testing.T) {
 	if !strings.Contains(stderr.String(), "expiring token") {
 		t.Errorf("warning = %q, want it to explain the expiring token consequence", stderr.String())
 	}
+	if !strings.Contains(stderr.String(), "cancel and run gh auth login --no-expiring") {
+		t.Errorf("warning = %q, want it to point to the --no-expiring opt out", stderr.String())
+	}
 }
 
 func TestPrompt_expiring_decline(t *testing.T) {
