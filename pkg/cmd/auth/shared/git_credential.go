@@ -100,9 +100,9 @@ func (flow *GitCredentialFlow) promptExpiring(hostname string, configuredHelperE
 	fmt.Fprintf(flow.IO.ErrOut,
 		"%s This login requests an expiring token, which gh refreshes automatically. For that to work, gh must be your "+
 			"Git credential helper for %s. Otherwise Git will not learn about refreshed tokens and your HTTPS Git "+
-			"operations will start to fail once the current token expires, within hours. To sign in with a "+
-			"non-expiring token instead, cancel and run %s.\n",
-		cs.WarningIcon(), hostname, cs.Bold("gh auth login --no-expiring"))
+			"operations will start to fail once the current token expires, within hours. To avoid this, cancel and "+
+			"run %s to use SSH for Git operations, or %s to sign in with a non-expiring token.\n",
+		cs.WarningIcon(), hostname, cs.Bold("gh auth login --git-protocol ssh"), cs.Bold("gh auth login --no-expiring"))
 
 	options := []string{
 		"Set up gh as your Git credential helper (recommended)",
