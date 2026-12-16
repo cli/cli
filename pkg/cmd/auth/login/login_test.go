@@ -239,14 +239,24 @@ func Test_NewCmdLogin(t *testing.T) {
 			wantsErr: true,
 		},
 		{
-			name:  "deprecated expiring and with-token",
-			cli:   "--expiring --with-token",
+			name:     "deprecated expiring and with-token",
+			cli:      "--expiring --with-token",
+			wantsErr: true,
+		},
+		{
+			name:  "deprecated expiring=false and with-token",
+			cli:   "--expiring=false --with-token",
 			stdin: "abc123\n",
 			wants: LoginOptions{
 				Hostname: "github.com",
 				Token:    "abc123",
 			},
 			wantStderr: expiringDeprecation,
+		},
+		{
+			name:     "no-expiring=false and with-token",
+			cli:      "--no-expiring=false --with-token",
+			wantsErr: true,
 		},
 		{
 			name:  "no-expiring and with-token",

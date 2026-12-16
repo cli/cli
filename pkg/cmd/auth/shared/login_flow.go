@@ -46,6 +46,11 @@ type LoginOptions struct {
 	CopyToClipboard  bool
 	Expiring         bool
 
+	// ExpiringExplicitlyRequested reports that the user passed --no-expiring=false to force expiring credentials. A
+	// pasted token can never be expiring, so the paste option is suppressed only in this case. The default or a
+	// config-derived preference does not suppress paste: choosing it simply yields a non-expiring token.
+	ExpiringExplicitlyRequested bool
+
 	Telemetry ghtelemetry.InvocationRecorder
 
 	// AuthFlow is indirected so tests can stub the interactive authorization. When nil, authflow.AuthFlow is used.
@@ -80,7 +85,7 @@ func Login(opts *LoginOptions) error {
 	// Choose how to authenticate before anything that depends on expiring intent. A pasted token can never be
 	// expiring, so the effective intent is only known once the method is chosen.
 	var authMode int
-	if opts.Web {
+	if opts.Web || opts.ExpiringExplicitlyRequested {
 		authMode = 0
 	} else if opts.Interactive {
 		options := []string{"Login with a web browser", "Paste an authentication token"}

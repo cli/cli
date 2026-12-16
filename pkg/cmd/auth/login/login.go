@@ -153,6 +153,15 @@ func NewCmdLogin(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder, r
 			if tokenStdin && len(opts.Scopes) > 0 {
 				return cmdutil.FlagErrorf("specify only one of `--scopes` or `--with-token`")
 			}
+			// A pasted token can never be expiring, so an explicit request for one contradicts --with-token.
+			if tokenStdin {
+				if expiring, _ := cmd.Flags().GetBool("expiring"); cmd.Flags().Changed("expiring") && expiring {
+					return cmdutil.FlagErrorf("specify only one of `--expiring` or `--with-token`")
+				}
+				if noExpiring != nil && !*noExpiring {
+					return cmdutil.FlagErrorf("specify only one of `--no-expiring=false` or `--with-token`")
+				}
+			}
 			if tokenStdin {
 				defer opts.IO.In.Close()
 				token, err := io.ReadAll(opts.IO.In)
@@ -286,12 +295,13 @@ func loginRun(opts *LoginOptions) error {
 				GitClient: opts.GitClient,
 			},
 		},
-		SecureStorage:    !opts.InsecureStorage,
-		SkipSSHKeyPrompt: opts.SkipSSHKeyPrompt,
-		CopyToClipboard:  copyToClipboard,
-		Expiring:         shared.ShouldUseExpiring(cfg, opts.Expiring, hostname),
-		Telemetry:        opts.Telemetry,
-		AuthFlow:         opts.AuthFlow,
+		SecureStorage:               !opts.InsecureStorage,
+		SkipSSHKeyPrompt:            opts.SkipSSHKeyPrompt,
+		CopyToClipboard:             copyToClipboard,
+		Expiring:                    shared.ShouldUseExpiring(cfg, opts.Expiring, hostname),
+		ExpiringExplicitlyRequested: opts.Expiring != nil && *opts.Expiring,
+		Telemetry:                   opts.Telemetry,
+		AuthFlow:                    opts.AuthFlow,
 	})
 }
 
