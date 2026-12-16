@@ -592,6 +592,24 @@ func Test_refreshRun(t *testing.T) {
 			wantStoredToken: "xyz456",
 		},
 		{
+			name: "non-expiring token without --expiring suggests switching to an expiring one",
+			cfgHosts: []string{
+				"github.com",
+			},
+			opts: &RefreshOptions{
+				Hostname: "github.com",
+			},
+			wantAuthArgs: authArgs{
+				hostname:      "github.com",
+				scopes:        []string{},
+				secureStorage: true,
+				clipboard:     true,
+				expiring:      false,
+			},
+			wantStoredToken:    "xyz456",
+			wantStderrContains: "You are still using a non-expiring token. To switch to an expiring token that gh refreshes automatically, run gh auth refresh --hostname github.com --expiring",
+		},
+		{
 			name: "--expiring=false requests a non-expiring token",
 			cfgHosts: []string{
 				"github.com",
@@ -609,6 +627,7 @@ func Test_refreshRun(t *testing.T) {
 				expiring:      false,
 			},
 			wantStoredToken: "xyz456",
+			wantStderrOmits: "You are still using a non-expiring token",
 		},
 		{
 			name: "existing refreshable credential without --expiring keeps expiring",
