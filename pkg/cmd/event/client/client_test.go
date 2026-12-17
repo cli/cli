@@ -371,7 +371,8 @@ func TestClientErrors(t *testing.T) {
 		},
 	}
 
-	sentinels := []error{ErrUnsupportedHost, ErrResourceNotFound, ErrSubscriptionNotFound, ErrPreviewNotEnabled}
+	sentinels := []error{ErrUnsupportedHost, ErrResourceNotFound, ErrSubscriptionNotFound, ErrPreviewNotEnabled,
+		ErrSubscriptionLimit, ErrSubscriptionLimitReached}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
