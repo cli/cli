@@ -92,7 +92,7 @@ func NewCmdPrs(f *cmdutil.Factory, runF func(*shared.IssuesOptions) error) *cobr
 			if c.Flags().Changed("sort") {
 				opts.Query.Sort = sort
 			}
-			if c.Flags().Changed("locked") && locked {
+			if c.Flags().Changed("locked") {
 				if locked {
 					opts.Query.Qualifiers.Is = append(opts.Query.Qualifiers.Is, "locked")
 				} else {
