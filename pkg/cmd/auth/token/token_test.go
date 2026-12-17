@@ -781,3 +781,48 @@ func TestTokenRunRefresh(t *testing.T) {
 		})
 	}
 }
+
+func TestTokenCommandMatchesConfiguredUsernameCase(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		flags     []string
+		user      string
+		ambiguous bool
+		wantErr   string
+	}{
+		{name: "refresh path", user: "fixtureuser"},
+		{name: "stored path", user: "FIXTUREUSER", flags: []string{"--no-refresh"}},
+		{name: "keyring path", user: "fixtureuser", flags: []string{"--secure-storage"}},
+		{name: "stored keyring path", user: "fixtureuser", flags: []string{"--secure-storage", "--no-refresh"}},
+		{name: "unrelated", user: "unrelated", wantErr: "no oauth token found"},
+		{name: "ambiguous", user: "FixtureUser", ambiguous: true, wantErr: "multiple accounts match"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keyring.MockInit()
+			t.Setenv("GH_TOKEN", "")
+			t.Setenv("GITHUB_TOKEN", "")
+			t.Setenv("GH_ENTERPRISE_TOKEN", "")
+			t.Setenv("GITHUB_ENTERPRISE_TOKEN", "")
+			cfg := config.NewMockConfig()
+			login(t, cfg, "github.com", "FixtureUser", "synthetic-credential-one", "https", true)
+			login(t, cfg, "github.example", "fixtureuser", "synthetic-credential-other-host", "https", true)
+			if tc.ambiguous {
+				login(t, cfg, "github.com", "fixtureuser", "synthetic-credential-two", "https", true)
+			}
+			ios, _, out, _ := iostreams.Test()
+			cmd := NewCmdToken(&cmdutil.Factory{IOStreams: ios, Config: func() (gh.Config, error) {
+				return cfg, nil
+			}}, nil)
+			cmd.Flags().BoolP("help", "x", false, "")
+			cmd.SetArgs(append([]string{"--hostname", "github.com", "--user", tc.user}, tc.flags...))
+			err := cmd.Execute()
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Empty(t, out.String())
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "synthetic-credential-one\n", out.String())
+		})
+	}
+}

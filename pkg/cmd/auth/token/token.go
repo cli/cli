@@ -3,6 +3,7 @@ package token
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/MakeNowJust/heredoc"
@@ -75,18 +76,23 @@ func tokenRun(opts *TokenOptions) error {
 		hostname, _ = authCfg.DefaultHost()
 	}
 
+	username, err := canonicalTokenUsername(authCfg, hostname, opts.Username)
+	if err != nil {
+		return err
+	}
+
 	var val string
 	var cred gh.Credential
 	var refreshStatus gh.RefreshStatus
 	switch {
 	// No flags: return the active token, refreshing it when necessary, from wherever it is stored.
 	case !opts.SecureStorage && !opts.NoRefresh:
-		cred, refreshStatus = getTokenWithRefresh(authCfg, hostname, opts.Username)
+		cred, refreshStatus = getTokenWithRefresh(authCfg, hostname, username)
 		val = cred.Token
 
 	// --no-refresh: return the stored active token from wherever it is stored, without refreshing.
 	case !opts.SecureStorage && opts.NoRefresh:
-		cred = getTokenReadOnly(authCfg, hostname, opts.Username)
+		cred = getTokenReadOnly(authCfg, hostname, username)
 		val = cred.Token
 
 	// --secure-storage: compatibility mode for go-gh, which cannot read gh's storage directly. A refreshable token
@@ -98,7 +104,7 @@ func tokenRun(opts *TokenOptions) error {
 		// We resolve a username for the refresh lookup because a refreshable token is always stored under a user,
 		// and ActiveTokenWithRefresh cannot be used upfront: with no username it resolves the active token, which an
 		// environment variable such as GH_TOKEN can shadow, defeating --secure-storage.
-		user := resolveUsername(authCfg, hostname, opts.Username)
+		user := resolveUsername(authCfg, hostname, username)
 		var c gh.Credential
 		if user != "" {
 			c, refreshStatus = getTokenWithRefresh(authCfg, hostname, user)
@@ -109,7 +115,7 @@ func tokenRun(opts *TokenOptions) error {
 		} else {
 			// Non-refreshable fallback: read the keyring keyed on the actual flag value, so an omitted --user reads
 			// the legacy unkeyed slot exactly as the original --secure-storage behaviour did, not a per-user slot.
-			val = getNonRefreshableTokenFromKeyring(authCfg, hostname, opts.Username)
+			val = getNonRefreshableTokenFromKeyring(authCfg, hostname, username)
 		}
 
 	// --secure-storage --no-refresh: rare combination with no known caller. Respect --secure-storage strictly and
@@ -120,7 +126,7 @@ func tokenRun(opts *TokenOptions) error {
 		// We read under the resolved user so a refreshable token stored in the keyring is still surfaced, but only
 		// return it when it genuinely came from the keyring. ActiveToken cannot be used upfront because an
 		// environment variable such as GH_TOKEN can shadow the active token.
-		user := resolveUsername(authCfg, hostname, opts.Username)
+		user := resolveUsername(authCfg, hostname, username)
 		var c gh.Credential
 		if user != "" {
 			c = getTokenReadOnly(authCfg, hostname, user)
@@ -131,7 +137,7 @@ func tokenRun(opts *TokenOptions) error {
 		} else {
 			// Non-refreshable fallback: read the keyring keyed on the actual flag value, so an omitted --user reads
 			// the legacy unkeyed slot exactly as the original --secure-storage behaviour did, not a per-user slot.
-			val = getNonRefreshableTokenFromKeyring(authCfg, hostname, opts.Username)
+			val = getNonRefreshableTokenFromKeyring(authCfg, hostname, username)
 		}
 	}
 
@@ -168,6 +174,30 @@ func tokenRun(opts *TokenOptions) error {
 	fmt.Fprintf(opts.IO.Out, "%s\n", val)
 
 	return nil
+}
+
+// Use the configured spelling for storage keys; never transfer a credential
+// between accounts or guess which key to use if the config is ambiguous.
+func canonicalTokenUsername(authCfg gh.AuthConfig, hostname, username string) (string, error) {
+	if username == "" || strings.IndexFunc(username, func(r rune) bool { return r > 127 }) >= 0 {
+		return username, nil
+	}
+	match := ""
+	for _, stored := range authCfg.UsersForHost(hostname) {
+		if strings.IndexFunc(stored, func(r rune) bool { return r > 127 }) >= 0 ||
+			!strings.EqualFold(stored, username) {
+			continue
+		}
+		if match != "" && match != stored {
+			return "", fmt.Errorf("multiple accounts match %q on %s", username, hostname)
+		}
+		match = stored
+	}
+	if match != "" {
+		return match, nil
+	}
+	// Preserve exact lookups for legacy keyring callers with no config entry.
+	return username, nil
 }
 
 func resolveUsername(authCfg gh.AuthConfig, hostname, username string) string {
