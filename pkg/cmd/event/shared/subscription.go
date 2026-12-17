@@ -42,7 +42,7 @@ func SubscriptionNotFoundError(id string) error {
 // SubscriptionLimitError adds the commands that free a subscription slot to err when it reports the subscription
 // limit, and returns other errors unchanged.
 func SubscriptionLimitError(err error) error {
-	if !errors.Is(err, client.ErrSubscriptionLimit) {
+	if !errors.Is(err, client.ErrSubscriptionLimit) && !errors.Is(err, client.ErrSubscriptionLimitReached) {
 		return err
 	}
 	return fmt.Errorf("%w\nTo free a slot, run `gh event subscription list` and delete one with "+

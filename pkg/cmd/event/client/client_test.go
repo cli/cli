@@ -249,6 +249,18 @@ func TestClientErrors(t *testing.T) {
 			wantHint:    "request rejected, or the subscription limit may have been reached",
 		},
 		{
+			name:    "create at the subscription limit",
+			call:    create,
+			matcher: httpmock.REST("POST", "event-subscriptions"),
+			responder: httpmock.StatusJSONResponse(http.StatusUnprocessableEntity, map[string]any{
+				"message": "Subscription limit exceeded. Delete a subscription, or retry after 2026-08-21T07:30:16Z.",
+				"errors":  []map[string]string{{"resource": "EventSubscription", "code": "limit_exceeded"}},
+			}),
+			wantErr:     ErrSubscriptionLimitReached,
+			wantMessage: "Subscription limit exceeded. Delete a subscription, or retry after 2026-08-21T07:30:16Z.\nEventSubscription. limit_exceeded",
+			wantHint:    "subscription limit reached",
+		},
+		{
 			name:        "create forbidden",
 			call:        create,
 			matcher:     httpmock.REST("POST", "event-subscriptions"),

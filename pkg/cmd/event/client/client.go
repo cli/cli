@@ -32,6 +32,16 @@ var (
 	// ErrSubscriptionLimit is returned when the API rejects a new subscription without naming an invalid field, which
 	// most likely means the caller holds as many subscriptions as it may.
 	ErrSubscriptionLimit = errors.New("request rejected, or the subscription limit may have been reached")
+	// ErrSubscriptionLimitReached is returned when the API rejects a new subscription because the caller holds as many
+	// subscriptions as it may.
+	ErrSubscriptionLimitReached = errors.New("subscription limit reached")
+)
+
+// limitExceededResource and limitExceededCode identify the error item of the 422 response the API returns when the
+// caller holds as many subscriptions as it may. Older API versions return the same 422 without the item.
+const (
+	limitExceededResource = "EventSubscription"
+	limitExceededCode     = "limit_exceeded"
 )
 
 // previewNotEnabledResource and previewNotEnabledCode identify the error item of the 403 response the API returns on
@@ -107,6 +117,8 @@ func (c *eventClient) CreateSubscription(ctx context.Context, resourceURL string
 				return nil, false, fmt.Errorf("%w: %w", ErrResourceNotFound, err)
 			case httpErr.StatusCode == http.StatusForbidden:
 				return nil, false, forbiddenError(httpErr, err)
+			case httpErr.StatusCode == http.StatusUnprocessableEntity && isLimitExceeded(httpErr):
+				return nil, false, fmt.Errorf("%w: %w", ErrSubscriptionLimitReached, err)
 			case httpErr.StatusCode == http.StatusUnprocessableEntity && len(httpErr.Errors) > 0:
 				return nil, false, fmt.Errorf("invalid subscription request: %w", err)
 			case httpErr.StatusCode == http.StatusUnprocessableEntity:
@@ -273,6 +285,18 @@ func isPreviewNotEnabled(httpErr api.HTTPError) bool {
 		}
 	}
 	return strings.Contains(strings.ToLower(httpErr.Message), previewNotEnabledMessage)
+}
+
+func isLimitExceeded(httpErr api.HTTPError) bool {
+	if httpErr.HTTPError == nil {
+		return false
+	}
+	for _, item := range httpErr.Errors {
+		if item.Resource == limitExceededResource && item.Code == limitExceededCode {
+			return true
+		}
+	}
+	return false
 }
 
 // SupportedHost reports whether event subscriptions are available on host. They are only available on github.com,
