@@ -141,6 +141,34 @@ func TestPrClose_alreadyClosed(t *testing.T) {
 	assert.Equal(t, "! Pull request OWNER/REPO#96 (The title of the PR) is already closed\n", output.Stderr())
 }
 
+func TestPrClose_alreadyClosed_deleteBranch(t *testing.T) {
+	http := &httpmock.Registry{}
+	defer http.Verify(t)
+
+	baseRepo, pr := stubPR("OWNER/REPO", "OWNER/REPO:blueberries")
+	pr.State = "CLOSED"
+	pr.Title = "The title of the PR"
+	shared.StubFinderForRunCommandStyleTests(t, "96", pr, baseRepo)
+
+	http.Register(
+		httpmock.REST("DELETE", "repos/OWNER/REPO/git/refs/heads%2Fblueberries"),
+		httpmock.StringResponse(`{}`))
+
+	cs, cmdTeardown := run.Stub()
+	defer cmdTeardown(t)
+
+	cs.Register(`git rev-parse --verify refs/heads/blueberries`, 0, "")
+	cs.Register(`git branch -D blueberries`, 0, "")
+
+	output, err := runCommand(http, true, `96 --delete-branch`)
+	assert.NoError(t, err)
+	assert.Equal(t, "", output.String())
+	assert.Equal(t, heredoc.Doc(`
+		! Pull request OWNER/REPO#96 (The title of the PR) is already closed
+		✓ Deleted branch blueberries
+	`), output.Stderr())
+}
+
 func TestPrClose_deleteBranch_sameRepo(t *testing.T) {
 	http := &httpmock.Registry{}
 	defer http.Verify(t)

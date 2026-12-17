@@ -74,12 +74,19 @@ func closeRun(opts *CloseOptions) error {
 		return err
 	}
 
+	alreadyClosed := false
+
 	if pr.State == "MERGED" {
 		fmt.Fprintf(opts.IO.ErrOut, "%s Pull request %s#%d (%s) can't be closed because it was already merged\n", cs.FailureIcon(), ghrepo.FullName(baseRepo), pr.Number, pr.Title)
 		return cmdutil.SilentError
 	} else if !pr.IsOpen() {
 		fmt.Fprintf(opts.IO.ErrOut, "%s Pull request %s#%d (%s) is already closed\n", cs.WarningIcon(), ghrepo.FullName(baseRepo), pr.Number, pr.Title)
-		return nil
+
+		if !opts.DeleteBranch {
+			return nil
+		}
+
+		alreadyClosed = true
 	}
 
 	httpClient, err := opts.HttpClient()
@@ -87,28 +94,30 @@ func closeRun(opts *CloseOptions) error {
 		return err
 	}
 
-	if opts.Comment != "" {
-		commentOpts := &shared.CommentableOptions{
-			Body:       opts.Comment,
-			HttpClient: opts.HttpClient,
-			InputType:  shared.InputTypeInline,
-			Quiet:      true,
-			RetrieveCommentable: func() (shared.Commentable, ghrepo.Interface, error) {
-				return pr, baseRepo, nil
-			},
+	if !alreadyClosed {
+		if opts.Comment != "" {
+			commentOpts := &shared.CommentableOptions{
+				Body:       opts.Comment,
+				HttpClient: opts.HttpClient,
+				InputType:  shared.InputTypeInline,
+				Quiet:      true,
+				RetrieveCommentable: func() (shared.Commentable, ghrepo.Interface, error) {
+					return pr, baseRepo, nil
+				},
+			}
+			err := shared.CommentableRun(commentOpts)
+			if err != nil {
+				return err
+			}
 		}
-		err := shared.CommentableRun(commentOpts)
+
+		err = api.PullRequestClose(httpClient, baseRepo, pr.ID)
 		if err != nil {
-			return err
+			return fmt.Errorf("API call failed: %w", err)
 		}
-	}
 
-	err = api.PullRequestClose(httpClient, baseRepo, pr.ID)
-	if err != nil {
-		return fmt.Errorf("API call failed: %w", err)
+		fmt.Fprintf(opts.IO.ErrOut, "%s Closed pull request %s#%d (%s)\n", cs.SuccessIconWithColor(cs.Red), ghrepo.FullName(baseRepo), pr.Number, pr.Title)
 	}
-
-	fmt.Fprintf(opts.IO.ErrOut, "%s Closed pull request %s#%d (%s)\n", cs.SuccessIconWithColor(cs.Red), ghrepo.FullName(baseRepo), pr.Number, pr.Title)
 
 	if opts.DeleteBranch {
 		ctx := context.Background()
