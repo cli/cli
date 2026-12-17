@@ -133,6 +133,11 @@ func TestCreateRun(t *testing.T) {
 			wantErr:   "failed to create subscription: request rejected, or the subscription limit may have been reached\nTo free a slot, run `gh event subscription list`",
 		},
 		{
+			name:      "subscription limit reached",
+			createErr: client.ErrSubscriptionLimitReached,
+			wantErr:   "failed to create subscription: subscription limit reached\nTo free a slot, run `gh event subscription list`",
+		},
+		{
 			name:      "other error",
 			createErr: client.ErrPreviewNotEnabled,
 			wantErr:   "failed to create subscription: event subscriptions are in preview",
