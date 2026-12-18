@@ -328,6 +328,12 @@ var Agents = []AgentHost{
 		UserDir:    ".trae-cn/skills",
 	},
 	{
+		ID:         "tirion",
+		Name:       "Tirion",
+		ProjectDir: sharedProjectSkillsDir,
+		UserDir:    ".tirion/user/skills",
+	},
+	{
 		ID:         "universal",
 		Name:       "Universal",
 		ProjectDir: sharedProjectSkillsDir,

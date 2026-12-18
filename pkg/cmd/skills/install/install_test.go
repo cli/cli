@@ -71,6 +71,11 @@ func TestNewCmdInstall(t *testing.T) {
 			wantOpts: InstallOptions{SkillSource: "monalisa/skills-repo", SkillName: "git-commit", Agent: "wp-studio", Scope: "project"},
 		},
 		{
+			name:     "tirion agent",
+			cli:      "monalisa/skills-repo git-commit --agent tirion",
+			wantOpts: InstallOptions{SkillSource: "monalisa/skills-repo", SkillName: "git-commit", Agent: "tirion", Scope: "project"},
+		},
+		{
 			name:     "dir flag",
 			cli:      "monalisa/skills-repo git-commit --dir ./custom-skills",
 			wantOpts: InstallOptions{SkillSource: "monalisa/skills-repo", SkillName: "git-commit", Dir: "./custom-skills", Scope: "project"},
