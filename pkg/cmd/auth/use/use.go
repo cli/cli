@@ -37,6 +37,7 @@ type UseOptions struct {
 
 	Target                      string
 	Directory                   string
+	Owner                       string
 	Hostname                    string
 	Unset                       bool
 	View                        bool
@@ -100,10 +101,11 @@ func NewCmdUse(f *cmdutil.Factory, runF func(*UseOptions) error) *cobra.Command 
 
 	cmd := &cobra.Command{
 		Use:   "use [<identity-or-account>]",
-		Short: "Bind a GitHub account identity to a repository or directory",
+		Short: "Bind a GitHub account identity to a repository, directory, or owner",
 		Long: heredoc.Docf(`
 			Bind a reusable GitHub account identity to the current Git repository (and
-			all of its linked worktrees) or to a directory tree with %[1]s--directory%[1]s.
+			all of its linked worktrees), to a directory tree with %[1]s--directory%[1]s, or to a
+			repository owner/organization with %[1]s--owner%[1]s.
 
 			You can pass either a saved identity name or a logged-in account login.
 			When a logged-in account name is given and no matching identity exists yet,
@@ -111,6 +113,8 @@ func NewCmdUse(f *cmdutil.Factory, runF func(*UseOptions) error) *cobra.Command 
 
 			Core HTTPS bindings apply to HTTPS remotes only. Repositories with SSH
 			remotes for the target host are refused without modifying configuration.
+			Owner bindings (%[1]s--owner%[1]s) require Git 2.36 or newer and take lower
+			precedence than repository and directory bindings.
 
 			If an existing non-%[1]sgh%[1]s Git credential helper (such as macOS Keychain or
 			Git Credential Manager) is active for the host, %[1]sgh%[1]s warns and asks for
@@ -120,7 +124,8 @@ func NewCmdUse(f *cmdutil.Factory, runF func(*UseOptions) error) *cobra.Command 
 
 			Use %[1]s--view%[1]s to show active bindings for the current directory, %[1]s--list%[1]s to
 			list all bindings, %[1]s--explain%[1]s to trace effective account precedence and live
-			Git credential configuration, or %[1]s--unset%[1]s to remove a binding.
+			Git credential configuration (optionally with %[1]s--owner%[1]s), or %[1]s--unset%[1]s to
+			remove a binding.
 
 			With %[1]s--json%[1]s, %[1]s--view%[1]s and %[1]s--list%[1]s accept %[1]saccount%[1]s, %[1]shost%[1]s, %[1]sidentity%[1]s,
 			%[1]skind%[1]s, %[1]sloggedIn%[1]s, and %[1]spath%[1]s (emitting a JSON array), while %[1]s--explain%[1]s
@@ -134,6 +139,9 @@ func NewCmdUse(f *cmdutil.Factory, runF func(*UseOptions) error) *cobra.Command 
 			# Bind a directory tree to an identity on an enterprise host
 			$ gh auth use corp --directory ~/work --hostname enterprise.internal
 
+			# Bind all HTTPS repositories owned by an organization (Git 2.36+)
+			$ gh auth use work --owner acme-org
+
 			# Bind non-interactively when another Git credential helper is configured
 			$ gh auth use work --override-git-credential-helper
 
@@ -145,9 +153,11 @@ func NewCmdUse(f *cmdutil.Factory, runF func(*UseOptions) error) *cobra.Command 
 
 			# Explain effective account precedence and Git credential configuration
 			$ gh auth use --explain
+			$ gh auth use --explain --owner acme-org
 
-			# Remove the binding for the current repository
+			# Remove the binding for the current repository or an owner
 			$ gh auth use --unset
+			$ gh auth use --unset --owner acme-org
 		`),
 		Args: cmdutil.RangeArgs(0, 1, ""),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -169,6 +179,9 @@ func NewCmdUse(f *cmdutil.Factory, runF func(*UseOptions) error) *cobra.Command 
 			if cmd.Flags().Changed("directory") && strings.TrimSpace(opts.Directory) == "" {
 				return cmdutil.FlagErrorf("`--directory` cannot be empty")
 			}
+			if cmd.Flags().Changed("owner") && strings.TrimSpace(opts.Owner) == "" {
+				return cmdutil.FlagErrorf("`--owner` cannot be empty")
+			}
 
 			hasTarget := len(args) == 1
 			if err := cmdutil.MutuallyExclusive(
@@ -180,11 +193,17 @@ func NewCmdUse(f *cmdutil.Factory, runF func(*UseOptions) error) *cobra.Command 
 			if !hasTarget && !opts.Unset && !opts.View && !opts.List && !opts.Explain {
 				return cmdutil.FlagErrorf("specify an identity or account name, or one of `--unset`, `--view`, `--list`, or `--explain`")
 			}
+			if opts.Directory != "" && opts.Owner != "" {
+				return cmdutil.FlagErrorf("specify only one of `--directory` or `--owner`")
+			}
 			if opts.OverrideGitCredentialHelper && !hasTarget {
 				return cmdutil.FlagErrorf("`--override-git-credential-helper` cannot be used with `--unset`, `--view`, `--list`, or `--explain`")
 			}
 			if opts.Directory != "" && (opts.View || opts.List || opts.Explain) {
 				return cmdutil.FlagErrorf("`--directory` cannot be used with `--view`, `--list`, or `--explain`")
+			}
+			if opts.Owner != "" && (opts.View || opts.List) {
+				return cmdutil.FlagErrorf("`--owner` cannot be used with `--view` or `--list`")
 			}
 
 			if runF != nil {
@@ -195,8 +214,9 @@ func NewCmdUse(f *cmdutil.Factory, runF func(*UseOptions) error) *cobra.Command 
 	}
 
 	cmd.Flags().StringVar(&opts.Directory, "directory", "", "Bind or unbind a directory tree instead of the current repository")
+	cmd.Flags().StringVar(&opts.Owner, "owner", "", "Bind, unbind, or explain a repository owner/organization instead of the current repository")
 	cmd.Flags().StringVarP(&opts.Hostname, "hostname", "h", "", "The hostname of the GitHub instance")
-	cmd.Flags().BoolVar(&opts.Unset, "unset", false, "Remove the identity binding for the current repository or --directory")
+	cmd.Flags().BoolVar(&opts.Unset, "unset", false, "Remove the identity binding for the current repository, --directory, or --owner")
 	cmd.Flags().BoolVar(&opts.View, "view", false, "View active identity bindings for the current directory")
 	cmd.Flags().BoolVar(&opts.List, "list", false, "List all persistent identity bindings")
 	cmd.Flags().BoolVar(&opts.Explain, "explain", false, "Explain effective multi-account precedence and Git credential configuration")

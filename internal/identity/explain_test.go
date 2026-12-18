@@ -99,7 +99,7 @@ func TestExplainPrecedenceAndGitProvenance(t *testing.T) {
 		assert.Equal(t, ExplainStatusLoggedIn, report.Effective.Status)
 		assert.Empty(t, report.Warnings)
 
-		require.Len(t, report.Precedence, 5)
+		require.Len(t, report.Precedence, 6)
 		assert.False(t, report.Precedence[0].Present)
 		assert.False(t, report.Precedence[1].Present)
 		assert.True(t, report.Precedence[2].Active)
@@ -109,8 +109,10 @@ func TestExplainPrecedenceAndGitProvenance(t *testing.T) {
 		assert.Equal(t, "team-id", report.Precedence[3].Identity)
 		require.Len(t, report.Precedence[3].ShadowedScopes, 1)
 		assert.Equal(t, "work-id", report.Precedence[3].ShadowedScopes[0].Identity)
-		assert.True(t, report.Precedence[4].Present)
-		assert.Equal(t, "alice", report.Precedence[4].Account)
+		assert.False(t, report.Precedence[4].Present)
+		assert.Equal(t, ExplainLevelOwnerBinding, report.Precedence[4].Level)
+		assert.True(t, report.Precedence[5].Present)
+		assert.Equal(t, "alice", report.Precedence[5].Account)
 
 		assert.True(t, report.Git.Available)
 		assert.True(t, report.Git.AuthConfigIncluded)
@@ -317,8 +319,8 @@ func TestExplainPrecedenceAndGitProvenance(t *testing.T) {
 		assert.Equal(t, ExplainLevelActiveAccount, report.Effective.Source)
 		assert.Empty(t, report.Effective.Account)
 		assert.Equal(t, ExplainStatusLoggedIn, report.Effective.Status)
-		assert.True(t, report.Precedence[4].Active)
-		assert.Equal(t, "stored token (username unknown)", report.Precedence[4].Detail)
+		assert.True(t, report.Precedence[5].Active)
+		assert.Equal(t, "stored token (username unknown)", report.Precedence[5].Detail)
 		assert.Empty(t, report.Warnings)
 
 		raw, err := json.Marshal(report)
@@ -1063,5 +1065,306 @@ func TestExplainGitAttributionProvenance(t *testing.T) {
 		assert.Equal(t, "worktree", report.Git.UserEmail.Scope)
 		assert.False(t, report.Git.UserEmail.IsGH)
 		assert.Contains(t, strings.Join(report.Warnings, "\n"), `Git user.email from [worktree]`)
+	})
+}
+
+func TestExplainOwnerBindingAndAmbiguity(t *testing.T) {
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not found in PATH")
+	}
+	ctx := t.Context()
+	for _, k := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_ACCOUNT"} {
+		t.Setenv(k, "")
+	}
+
+	store, root, _ := newIsolatedTestStore(t)
+	gc := &git.Client{GitPath: gitPath, GhPath: "/usr/local/bin/gh"}
+	cfg, _ := config.NewIsolatedTestConfig(t, "")
+	_, err = cfg.Authentication().Login("github.com", "alice", "gho_alice", "https", false)
+	require.NoError(t, err)
+	_, err = cfg.Authentication().Login("github.com", "bob", "gho_bob", "https", false)
+	require.NoError(t, err)
+	_, err = cfg.Authentication().Login("github.com", "carol", "gho_carol", "https", false)
+	require.NoError(t, err)
+	require.NoError(t, cfg.Authentication().SwitchUser("github.com", "alice"))
+
+	_, err = store.CreateIdentity(ctx, Identity{Name: "acme-bob", Host: "github.com", Account: "bob", GitName: "Bob Acme", GitEmail: "bob@acme.example"})
+	require.NoError(t, err)
+	_, err = store.CreateIdentity(ctx, Identity{Name: "beta-carol", Host: "github.com", Account: "carol"})
+	require.NoError(t, err)
+	require.NoError(t, store.SetBinding(ctx, Binding{Identity: "acme-bob", Host: "github.com", Kind: ScopeOwner, Path: "acme"}))
+	require.NoError(t, store.SetBinding(ctx, Binding{Identity: "beta-carol", Host: "github.com", Kind: ScopeOwner, Path: "beta"}))
+
+	plainDir := filepath.Join(root, "plain")
+	acmeRepo := filepath.Join(root, "acme-repo")
+	ambigRepo := filepath.Join(root, "ambig-repo")
+	for _, d := range []string{plainDir, acmeRepo, ambigRepo} {
+		require.NoError(t, os.MkdirAll(d, 0o755))
+	}
+	runGit(t, gitPath, acmeRepo, "init", "-q")
+	runGit(t, gitPath, acmeRepo, "remote", "add", "origin", "https://github.com/AcMe/app.git")
+	runGit(t, gitPath, ambigRepo, "init", "-q")
+	runGit(t, gitPath, ambigRepo, "remote", "add", "origin", "https://github.com/acme/app.git")
+	runGit(t, gitPath, ambigRepo, "remote", "add", "upstream", "https://github.com/beta/app.git")
+
+	makeOpts := func(dir, owner string) ExplainOptions {
+		return ExplainOptions{
+			Store:      store,
+			AuthConfig: cfg.Authentication(),
+			GitClient:  gc,
+			Cwd:        func() (string, error) { return dir, nil },
+			Owner:      owner,
+			EnvLookup:  func(string) (string, bool) { return "", false },
+			RepoRemoteHosts: func(ctx context.Context, client *git.Client, d string) ([]string, error) {
+				return RepoRemoteHosts(ctx, client, d, mapSSHTranslator{})
+			},
+			DetectSSHRemotes: func(ctx context.Context, client *git.Client, d, h string) ([]SSHRemote, error) {
+				return DetectSSHRemotes(ctx, client, d, h, mapSSHTranslator{})
+			},
+		}
+	}
+
+	t.Run("owner binding wins in acme repo with useHttpPath and attribution provenance and no host-wide username", func(t *testing.T) {
+		report, err := Explain(ctx, makeOpts(acmeRepo, ""))
+		require.NoError(t, err)
+		assert.Equal(t, ExplainLevelOwnerBinding, report.Effective.Source)
+		assert.Equal(t, "acme-bob", report.Effective.Identity)
+		assert.Equal(t, "bob", report.Effective.Account)
+		assert.Equal(t, "acme", report.Effective.ScopePath)
+		require.Len(t, report.Precedence, 6)
+		assert.True(t, report.Precedence[4].Active)
+		assert.Nil(t, report.Git.EffectiveUsername)
+		require.NotNil(t, report.Git.UseHTTPPath)
+		assert.Equal(t, "true", report.Git.UseHTTPPath.Value)
+		assert.True(t, report.Git.UseHTTPPath.IsGH)
+		assert.Contains(t, filepath.ToSlash(report.Git.UseHTTPPath.Origin), "/credentials/owners/github.com.gitconfig")
+		require.NotNil(t, report.Git.UserName)
+		assert.Equal(t, "Bob Acme", report.Git.UserName.Value)
+		assert.True(t, report.Git.UserName.IsGH)
+		assert.Contains(t, filepath.ToSlash(report.Git.UserName.Origin), "/identities/attribution/acme-bob.gitconfig")
+		assert.Empty(t, report.Warnings)
+	})
+
+	t.Run("owner binding applies in submodules matching Git hasconfig", func(t *testing.T) {
+		subSrc := filepath.Join(root, "sub-src")
+		require.NoError(t, os.MkdirAll(subSrc, 0o755))
+		runGit(t, gitPath, subSrc, "init", "-q")
+		runGit(t, gitPath, subSrc, "config", "user.name", "Test")
+		runGit(t, gitPath, subSrc, "config", "user.email", "test@example.com")
+		runGit(t, gitPath, subSrc, "commit", "--allow-empty", "-m", "init")
+
+		superDir := filepath.Join(root, "super")
+		require.NoError(t, os.MkdirAll(superDir, 0o755))
+		runGit(t, gitPath, superDir, "init", "-q")
+		runGit(t, gitPath, superDir, "config", "user.name", "Test")
+		runGit(t, gitPath, superDir, "config", "user.email", "test@example.com")
+		runGit(t, gitPath, superDir, "-c", "protocol.file.allow=always", "submodule", "add", subSrc, "sub")
+		subDir := filepath.Join(superDir, "sub")
+		runGit(t, gitPath, subDir, "remote", "set-url", "origin", "https://github.com/acme/sub.git")
+
+		report, err := Explain(ctx, makeOpts(subDir, ""))
+		require.NoError(t, err)
+		assert.Equal(t, "submodule", report.Scope.Kind)
+		assert.Equal(t, ExplainLevelOwnerBinding, report.Effective.Source)
+		assert.Equal(t, "acme-bob", report.Effective.Identity)
+		require.NotNil(t, report.Git.UseHTTPPath)
+		assert.Empty(t, report.Warnings)
+	})
+
+	t.Run("owner binding filters conflicting HTTPS remotes to bound owner and checks submodules", func(t *testing.T) {
+		forkRepo := filepath.Join(root, "acme-fork-remotes")
+		require.NoError(t, os.MkdirAll(forkRepo, 0o755))
+		runGit(t, gitPath, forkRepo, "init", "-q")
+		runGit(t, gitPath, forkRepo, "remote", "add", "origin", "https://github.com/acme/app.git")
+		runGit(t, gitPath, forkRepo, "remote", "add", "upstream", "https://alice@github.com/other-org/app.git")
+		runGit(t, gitPath, forkRepo, "remote", "add", "gist", "https://alice@gist.github.com/123456.git")
+
+		// Unbound fork remote and gist remote with embedded usernames must NOT be flagged under acme owner binding.
+		report, err := Explain(ctx, makeOpts(forkRepo, ""))
+		require.NoError(t, err)
+		assert.Equal(t, ExplainLevelOwnerBinding, report.Effective.Source)
+		assert.Empty(t, report.Git.BlockingConflicts)
+		assert.Empty(t, report.Warnings)
+
+		// A conflicting URL username on the bound acme remote IS flagged.
+		runGit(t, gitPath, forkRepo, "remote", "set-url", "origin", "https://alice@github.com/acme/app.git")
+		report, err = Explain(ctx, makeOpts(forkRepo, ""))
+		require.NoError(t, err)
+		require.Len(t, report.Git.BlockingConflicts, 1)
+		assert.Equal(t, "remote.origin.url", report.Git.BlockingConflicts[0].Key)
+
+		// Also checks conflicting bound HTTPS remotes inside bare repositories.
+		bareRepo := filepath.Join(root, "acme-bare.git")
+		require.NoError(t, os.MkdirAll(bareRepo, 0o755))
+		runGit(t, gitPath, bareRepo, "init", "--bare", "-q")
+		runGit(t, gitPath, bareRepo, "remote", "add", "origin", "https://alice@github.com/acme/bare.git")
+		runGit(t, gitPath, bareRepo, "remote", "add", "other", "https://alice@github.com/other-org/bare.git")
+		bareReport, err := Explain(ctx, makeOpts(bareRepo, ""))
+		require.NoError(t, err)
+		assert.Equal(t, "bare_repository", bareReport.Scope.Kind)
+		assert.Equal(t, ExplainLevelOwnerBinding, bareReport.Effective.Source)
+		require.Len(t, bareReport.Git.BlockingConflicts, 1)
+		assert.Equal(t, "remote.origin.url", bareReport.Git.BlockingConflicts[0].Key)
+	})
+
+	t.Run("explicit --owner inside an unrelated repo uses GlobalOnly and skips unrelated repo checks", func(t *testing.T) {
+		unrelatedRepo := filepath.Join(root, "unrelated-repo")
+		require.NoError(t, os.MkdirAll(unrelatedRepo, 0o755))
+		runGit(t, gitPath, unrelatedRepo, "init", "-q")
+		runGit(t, gitPath, unrelatedRepo, "remote", "add", "origin", "https://alice@github.com/other-org/app.git")
+		runGit(t, gitPath, unrelatedRepo, "remote", "add", "ssh-upstream", "git@github.com:other-org/app.git")
+		runGit(t, gitPath, unrelatedRepo, "config", "--local", "credential.https://github.com.username", "blocking-local")
+		runGit(t, gitPath, unrelatedRepo, "config", "--local", "user.name", "Unrelated Local Name")
+
+		report, err := Explain(ctx, makeOpts(unrelatedRepo, "acme"))
+		require.NoError(t, err)
+		assert.Equal(t, ExplainLevelOwnerBinding, report.Effective.Source)
+		assert.Equal(t, "acme-bob", report.Effective.Identity)
+		assert.Empty(t, report.Git.BlockingConflicts)
+		assert.Nil(t, report.Git.UserName)
+		assert.Empty(t, report.Git.SSHRemotes)
+		assert.Empty(t, report.Warnings)
+	})
+
+	t.Run("explicit --owner works outside a repository", func(t *testing.T) {
+		report, err := Explain(ctx, makeOpts(plainDir, "ACME"))
+		require.NoError(t, err)
+		assert.Equal(t, ExplainLevelOwnerBinding, report.Effective.Source)
+		assert.Equal(t, "acme-bob", report.Effective.Identity)
+		assert.Equal(t, "acme", report.Effective.ScopePath)
+		assert.Empty(t, report.Warnings)
+	})
+
+	t.Run("ambiguous multi-owner repo reports error status and warning", func(t *testing.T) {
+		report, err := Explain(ctx, makeOpts(ambigRepo, ""))
+		require.NoError(t, err)
+		assert.Equal(t, ExplainStatusError, report.Effective.Source)
+		assert.Equal(t, ExplainStatusError, report.Effective.Status)
+		assert.True(t, report.Precedence[4].Active)
+		assert.Contains(t, report.Precedence[4].Detail, "ambiguous")
+		assert.Contains(t, strings.Join(report.Warnings, "\n"), "multiple owner bindings on github.com match")
+	})
+
+	t.Run("ignores schemeless wildcard useHttpPath keys", func(t *testing.T) {
+		wcRepo := filepath.Join(root, "wildcard-usehttppath-repo")
+		require.NoError(t, os.MkdirAll(wcRepo, 0o755))
+		runGit(t, gitPath, wcRepo, "init", "-q")
+		runGit(t, gitPath, wcRepo, "remote", "add", "origin", "https://github.com/acme/wc.git")
+		runGit(t, gitPath, wcRepo, "config", "--local", "credential.*.com.useHttpPath", "false")
+
+		report, err := Explain(ctx, makeOpts(wcRepo, ""))
+		require.NoError(t, err)
+		require.NotNil(t, report.Git.UseHTTPPath)
+		assert.Equal(t, "true", report.Git.UseHTTPPath.Value)
+		assert.True(t, report.Git.UseHTTPPath.IsGH)
+	})
+
+	t.Run("warns when multiple owner bindings contribute conflicting or partial Git attribution", func(t *testing.T) {
+		attrStore, attrRoot, _ := newIsolatedTestStore(t)
+		_, err := attrStore.CreateIdentity(ctx, Identity{Name: "acme-attr", Host: "github.com", Account: "bob", GitName: "Bob Acme", GitEmail: "bob@acme.example"})
+		require.NoError(t, err)
+		_, err = attrStore.CreateIdentity(ctx, Identity{Name: "beta-attr", Host: "github.com", Account: "carol", GitName: "Carol Beta", GitEmail: "carol@beta.example"})
+		require.NoError(t, err)
+		_, err = attrStore.CreateIdentity(ctx, Identity{Name: "name-only", Host: "github.com", Account: "bob", GitName: "Partial Name"})
+		require.NoError(t, err)
+		_, err = attrStore.CreateIdentity(ctx, Identity{Name: "email-only", Host: "github.com", Account: "carol", GitEmail: "partial@example.com"})
+		require.NoError(t, err)
+		_, err = attrStore.CreateIdentity(ctx, Identity{Name: "corp-attr", Host: "ghe.corp", Account: "carol", GitName: "Carol Corp", GitEmail: "carol@corp.example"})
+		require.NoError(t, err)
+		_, err = attrStore.CreateIdentity(ctx, Identity{Name: "repo-explicit", Host: "github.com", Account: "bob", GitName: "Explicit Repo", GitEmail: "repo@example.com"})
+		require.NoError(t, err)
+
+		require.NoError(t, attrStore.SetBinding(ctx, Binding{Identity: "acme-attr", Host: "github.com", Kind: ScopeOwner, Path: "acme"}))
+		require.NoError(t, attrStore.SetBinding(ctx, Binding{Identity: "beta-attr", Host: "github.com", Kind: ScopeOwner, Path: "beta"}))
+		require.NoError(t, attrStore.SetBinding(ctx, Binding{Identity: "name-only", Host: "github.com", Kind: ScopeOwner, Path: "org-a"}))
+		require.NoError(t, attrStore.SetBinding(ctx, Binding{Identity: "email-only", Host: "github.com", Kind: ScopeOwner, Path: "org-b"}))
+		require.NoError(t, attrStore.SetBinding(ctx, Binding{Identity: "corp-attr", Host: "ghe.corp", Kind: ScopeOwner, Path: "corp-team"}))
+
+		makeAttrOpts := func(dir, host string) ExplainOptions {
+			o := makeOpts(dir, "")
+			o.Store = attrStore
+			o.Hostname = host
+			return o
+		}
+
+		// (a) Conflicting full attribution across two matching owners on github.com:
+		// live Git picks beta-attr (alphabetical last-writer-wins) and --explain warns.
+		conflictRepo := filepath.Join(attrRoot, "conflict-attr-repo")
+		require.NoError(t, os.MkdirAll(conflictRepo, 0o755))
+		runGit(t, gitPath, conflictRepo, "init", "-q")
+		runGit(t, gitPath, conflictRepo, "remote", "add", "origin", "https://github.com/acme/app.git")
+		runGit(t, gitPath, conflictRepo, "remote", "add", "upstream", "https://github.com/beta/app.git")
+
+		liveName := strings.TrimSpace(runGit(t, gitPath, conflictRepo, "config", "--get", "user.name"))
+		liveEmail := strings.TrimSpace(runGit(t, gitPath, conflictRepo, "config", "--get", "user.email"))
+		assert.Equal(t, "Carol Beta", liveName)
+		assert.Equal(t, "carol@beta.example", liveEmail)
+
+		repConflict, err := Explain(ctx, makeAttrOpts(conflictRepo, "github.com"))
+		require.NoError(t, err)
+		joinedConflict := strings.Join(repConflict.Warnings, "\n")
+		assert.Contains(t, joinedConflict, "multiple owner bindings contribute Git commit attribution")
+		assert.Contains(t, joinedConflict, "acme (acme-attr)")
+		assert.Contains(t, joinedConflict, "beta (beta-attr)")
+		assert.Contains(t, joinedConflict, "gh auth use <identity>")
+
+		// Adding a repository binding with explicit Git attribution resolves the warning.
+		conflictScope, err := ResolveRepoScope(ctx, gc, conflictRepo)
+		require.NoError(t, err)
+		require.NoError(t, attrStore.SetBinding(ctx, Binding{Identity: "repo-explicit", Host: "github.com", Kind: ScopeRepository, Path: conflictScope.CommonDir}))
+		repResolved, err := Explain(ctx, makeAttrOpts(conflictRepo, "github.com"))
+		require.NoError(t, err)
+		assert.NotContains(t, strings.Join(repResolved.Warnings, "\n"), "multiple owner bindings contribute Git commit attribution")
+		require.NotNil(t, repResolved.Git.UserName)
+		assert.Equal(t, "Explicit Repo", repResolved.Git.UserName.Value)
+		require.NotNil(t, repResolved.Git.UserEmail)
+		assert.Equal(t, "repo@example.com", repResolved.Git.UserEmail.Value)
+
+		// (b) Partial profiles across two matching owners: live Git mixes name from org-a
+		// and email from org-b, and --explain warns naming both bindings.
+		partialRepo := filepath.Join(attrRoot, "partial-attr-repo")
+		require.NoError(t, os.MkdirAll(partialRepo, 0o755))
+		runGit(t, gitPath, partialRepo, "init", "-q")
+		runGit(t, gitPath, partialRepo, "remote", "add", "origin", "https://github.com/org-a/app.git")
+		runGit(t, gitPath, partialRepo, "remote", "add", "upstream", "https://github.com/org-b/app.git")
+
+		assert.Equal(t, "Partial Name", strings.TrimSpace(runGit(t, gitPath, partialRepo, "config", "--get", "user.name")))
+		assert.Equal(t, "partial@example.com", strings.TrimSpace(runGit(t, gitPath, partialRepo, "config", "--get", "user.email")))
+
+		repPartial, err := Explain(ctx, makeAttrOpts(partialRepo, "github.com"))
+		require.NoError(t, err)
+		joinedPartial := strings.Join(repPartial.Warnings, "\n")
+		assert.Contains(t, joinedPartial, "multiple owner bindings contribute Git commit attribution")
+		assert.Contains(t, joinedPartial, "org-a (name-only)")
+		assert.Contains(t, joinedPartial, "org-b (email-only)")
+		assert.Contains(t, joinedPartial, "gh auth use <identity>")
+
+		// (c) Cross-host attributed owner bindings in one checkout also warn with host/owner labels.
+		crossRepo := filepath.Join(attrRoot, "cross-host-attr-repo")
+		require.NoError(t, os.MkdirAll(crossRepo, 0o755))
+		runGit(t, gitPath, crossRepo, "init", "-q")
+		runGit(t, gitPath, crossRepo, "remote", "add", "origin", "https://github.com/acme/app.git")
+		runGit(t, gitPath, crossRepo, "remote", "add", "mirror", "https://ghe.corp/corp-team/app.git")
+
+		repCross, err := Explain(ctx, makeAttrOpts(crossRepo, "github.com"))
+		require.NoError(t, err)
+		joinedCross := strings.Join(repCross.Warnings, "\n")
+		assert.Contains(t, joinedCross, "multiple owner bindings contribute Git commit attribution")
+		assert.Contains(t, joinedCross, "ghe.corp/corp-team (corp-attr)")
+		assert.Contains(t, joinedCross, "github.com/acme (acme-attr)")
+		assert.Contains(t, joinedCross, "gh auth identity edit")
+
+		// (d) Explicit repo-local user.name and user.email overrides cover those fields
+		// and clear the multi-owner attribution warning (partial local name leaves email conflict active).
+		runGit(t, gitPath, crossRepo, "config", "--local", "user.name", "Local Explicit")
+		repLocalPartial, err := Explain(ctx, makeAttrOpts(crossRepo, "github.com"))
+		require.NoError(t, err)
+		assert.Contains(t, strings.Join(repLocalPartial.Warnings, "\n"), "multiple owner bindings contribute Git commit attribution")
+
+		runGit(t, gitPath, crossRepo, "config", "--local", "user.email", "local@example.com")
+		repLocalFull, err := Explain(ctx, makeAttrOpts(crossRepo, "github.com"))
+		require.NoError(t, err)
+		assert.NotContains(t, strings.Join(repLocalFull.Warnings, "\n"), "multiple owner bindings contribute Git commit attribution")
 	})
 }
