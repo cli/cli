@@ -3,6 +3,7 @@ package auth
 import (
 	"github.com/cli/cli/v2/internal/gh/ghtelemetry"
 	gitCredentialCmd "github.com/cli/cli/v2/pkg/cmd/auth/gitcredential"
+	authIdentityCmd "github.com/cli/cli/v2/pkg/cmd/auth/identity"
 	authLoginCmd "github.com/cli/cli/v2/pkg/cmd/auth/login"
 	authLogoutCmd "github.com/cli/cli/v2/pkg/cmd/auth/logout"
 	authRefreshCmd "github.com/cli/cli/v2/pkg/cmd/auth/refresh"
@@ -34,6 +35,7 @@ func NewCmdAuth(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder) *c
 	cmd.AddCommand(authSetupGitCmd.NewCmdSetupGit(f, nil))
 	cmd.AddCommand(authTokenCmd.NewCmdToken(f, nil))
 	cmd.AddCommand(authSwitchCmd.NewCmdSwitch(f, nil))
+	cmd.AddCommand(authIdentityCmd.NewCmdIdentity(f))
 
 	cmdutil.DisableTelemetryForSubcommands(cmd)
 
