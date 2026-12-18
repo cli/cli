@@ -36,6 +36,9 @@ func NewMockConfigFromString(cfgString string) *ghmock.ConfigMock {
 	mock.GetOrDefaultFunc = func(host, key string) o.Option[gh.ConfigEntry] {
 		return cfg.GetOrDefault(host, key)
 	}
+	mock.GetForHostFunc = func(host, key string) o.Option[string] {
+		return cfg.GetForHost(host, key)
+	}
 	mock.SetFunc = func(host, key, value string) {
 		cfg.Set(host, key, value)
 	}
