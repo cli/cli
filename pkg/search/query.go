@@ -340,6 +340,11 @@ func formatQualifiers(qs Qualifiers, formatter func(qualifier string, vs []strin
 func formatKeywords(ks []string) []string {
 	result := make([]string, len(ks))
 	for i, k := range ks {
+		if isQuotedKeyword(k) {
+			result[i] = k
+			continue
+		}
+
 		before, after, found := strings.Cut(k, ":")
 		if !found {
 			result[i] = quote(k)
@@ -348,6 +353,11 @@ func formatKeywords(ks []string) []string {
 		}
 	}
 	return result
+}
+
+func isQuotedKeyword(s string) bool {
+	return len(s) > 2 && s[0] == '"' && s[len(s)-1] == '"' &&
+		strings.Count(s, `"`) == 2 && !strings.ContainsAny(s, "\\\t\r\n")
 }
 
 // CamelToKebab returns a copy of the string s that is converted from camel case form to '-' separated form.
