@@ -94,6 +94,12 @@ func viewRun(opts *ViewOptions) error {
 	fmt.Fprintf(opts.IO.Out, "Host:     %s\n", export.Host)
 	fmt.Fprintf(opts.IO.Out, "Account:  %s\n", export.Account)
 	fmt.Fprintf(opts.IO.Out, "Status:   %s\n", statusText)
+	if export.GitName != "" {
+		fmt.Fprintf(opts.IO.Out, "Git name:  %s\n", export.GitName)
+	}
+	if export.GitEmail != "" {
+		fmt.Fprintf(opts.IO.Out, "Git email: %s\n", export.GitEmail)
+	}
 	fmt.Fprintf(opts.IO.Out, "Config:   %s\n", export.ConfigPath)
 	if len(export.Bindings) == 0 {
 		fmt.Fprintln(opts.IO.Out, "Bindings: none")
