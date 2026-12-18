@@ -169,7 +169,7 @@ func NewCmdEdit(f *cmdutil.Factory, runF func(options *EditOptions) error) *cobr
 				return err
 			}
 
-			if cmd.Flags().NFlag() == 0 {
+			if cmdutil.EffectiveFlagCount(cmd) == 0 {
 				opts.InteractiveMode = true
 			}
 
