@@ -29,7 +29,21 @@ func AddJSONFlags(cmd *cobra.Command, exportTarget *Exporter, fields []string) {
 	addJqFlag(f, "q")
 	addTemplateFlag(f, "t")
 
-	setupJsonFlags(cmd, exportTarget, fields)
+	setupJsonFlags(cmd, exportTarget, fields, nil)
+}
+
+// AddJSONFlagsWithFieldResolver registers --json, --jq, and --template flags
+// for commands whose valid JSON fields depend on other parsed flags. docFields
+// lists the full documented field set for help output; resolveFields returns
+// the allowed fields for the active mode (or an error when --json is invalid
+// for the selected mode).
+func AddJSONFlagsWithFieldResolver(cmd *cobra.Command, exportTarget *Exporter, docFields []string, resolveFields func(*cobra.Command, []string) ([]string, error)) {
+	f := cmd.Flags()
+	addJsonFlag(f)
+	addJqFlag(f, "q")
+	addTemplateFlag(f, "t")
+
+	setupJsonFlags(cmd, exportTarget, docFields, resolveFields)
 }
 
 func AddJSONFlagsWithoutShorthand(cmd *cobra.Command, exportTarget *Exporter, fields []string) {
@@ -38,7 +52,7 @@ func AddJSONFlagsWithoutShorthand(cmd *cobra.Command, exportTarget *Exporter, fi
 	addJqFlag(f, "")
 	addTemplateFlag(f, "")
 
-	setupJsonFlags(cmd, exportTarget, fields)
+	setupJsonFlags(cmd, exportTarget, fields, nil)
 }
 
 func addJsonFlag(f *pflag.FlagSet) {
@@ -51,9 +65,19 @@ func addTemplateFlag(f *pflag.FlagSet, shorthand string) {
 	f.StringP("template", shorthand, "", "Format JSON output using a Go template; see \"gh help formatting\"")
 }
 
-func setupJsonFlags(cmd *cobra.Command, exportTarget *Exporter, fields []string) {
+func setupJsonFlags(cmd *cobra.Command, exportTarget *Exporter, fields []string, resolveFields func(*cobra.Command, []string) ([]string, error)) {
 
 	_ = cmd.RegisterFlagCompletionFunc("json", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		activeFields := fields
+		if resolveFields != nil {
+			resolved, err := resolveFields(cmd, args)
+			if err != nil {
+				return nil, cobra.ShellCompDirectiveNoFileComp
+			}
+			if len(resolved) > 0 {
+				activeFields = resolved
+			}
+		}
 		var results []string
 		var prefix string
 		if idx := strings.LastIndexByte(toComplete, ','); idx >= 0 {
@@ -61,7 +85,7 @@ func setupJsonFlags(cmd *cobra.Command, exportTarget *Exporter, fields []string)
 			toComplete = toComplete[idx+1:]
 		}
 		toComplete = strings.ToLower(toComplete)
-		for _, f := range fields {
+		for _, f := range activeFields {
 			if strings.HasPrefix(strings.ToLower(f), toComplete) {
 				results = append(results, prefix+f)
 			}
@@ -81,12 +105,21 @@ func setupJsonFlags(cmd *cobra.Command, exportTarget *Exporter, fields []string)
 			if export == nil {
 				*exportTarget = nil
 			} else {
+				activeFields := fields
+				if resolveFields != nil {
+					resolved, resolveErr := resolveFields(c, args)
+					if resolveErr != nil {
+						return resolveErr
+					}
+					activeFields = resolved
+				}
 				allowedFields := set.NewStringSet()
-				allowedFields.AddValues(fields)
+				allowedFields.AddValues(activeFields)
 				for _, f := range export.fields {
 					if !allowedFields.Contains(f) {
-						sort.Strings(fields)
-						return JSONFlagError{fmt.Errorf("Unknown JSON field: %q\nAvailable fields:\n  %s", f, strings.Join(fields, "\n  "))}
+						sorted := append([]string(nil), activeFields...)
+						sort.Strings(sorted)
+						return JSONFlagError{fmt.Errorf("Unknown JSON field: %q\nAvailable fields:\n  %s", f, strings.Join(sorted, "\n  "))}
 					}
 				}
 				*exportTarget = export
@@ -99,8 +132,19 @@ func setupJsonFlags(cmd *cobra.Command, exportTarget *Exporter, fields []string)
 
 	cmd.SetFlagErrorFunc(func(c *cobra.Command, e error) error {
 		if c == cmd && e.Error() == "flag needs an argument: --json" {
-			sort.Strings(fields)
-			return JSONFlagError{fmt.Errorf("Specify one or more comma-separated fields for `--json`:\n  %s", strings.Join(fields, "\n  "))}
+			activeFields := fields
+			if resolveFields != nil {
+				resolved, resolveErr := resolveFields(c, c.Flags().Args())
+				if resolveErr != nil {
+					return resolveErr
+				}
+				if len(resolved) > 0 {
+					activeFields = resolved
+				}
+			}
+			sorted := append([]string(nil), activeFields...)
+			sort.Strings(sorted)
+			return JSONFlagError{fmt.Errorf("Specify one or more comma-separated fields for `--json`:\n  %s", strings.Join(sorted, "\n  "))}
 		}
 		if cmd.HasParent() {
 			return cmd.Parent().FlagErrorFunc()(c, e)

@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/cli/cli/v2/git"
+	"github.com/google/shlex"
 )
 
 // HelperEntry describes an active non-gh Git credential helper in system or
@@ -118,6 +119,7 @@ func listEffectiveGitConfig(ctx context.Context, gitClient *git.Client, dir stri
 	if err != nil {
 		return nil, err
 	}
+	setGitEnglishLocale(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("inspecting effective Git configuration: %w", err)
@@ -609,4 +611,123 @@ func classifyCredentialEntriesForHost(isWindows bool, store *Store, host, accoun
 	}
 
 	return report
+}
+
+// FormatHelperDisplay returns a redacted, secret-safe label for a Git
+// credential helper value. Inline shell helpers ("!...") are never echoed,
+// option-like first tokens ("-..." or "...=...") are replaced with a generic
+// label, arguments are stripped, and URL userinfo is removed.
+func FormatHelperDisplay(raw string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "(empty reset)"
+	}
+	if strings.HasPrefix(v, "!") {
+		return "custom shell helper"
+	}
+	var tok string
+	if parts, err := shlex.Split(v); err == nil && len(parts) > 0 {
+		tok = parts[0]
+	} else if fields := strings.Fields(v); len(fields) > 0 {
+		tok = fields[0]
+	}
+	if tok == "" || strings.HasPrefix(tok, "-") || strings.Contains(tok, "=") {
+		return "custom credential helper"
+	}
+	if strings.Contains(tok, "://") {
+		if u, err := url.Parse(tok); err == nil && u.Scheme != "" {
+			u.User = nil
+			u.RawQuery = ""
+			u.Fragment = ""
+			return u.String()
+		}
+		return "custom credential helper"
+	}
+	if strings.Contains(tok, "@") {
+		return "custom credential helper"
+	}
+	return tok
+}
+
+// SanitizeCredentialKey removes any URL userinfo (such as user:pass@) and query
+// parameters from a Git credential config key before displaying it to the user.
+func SanitizeCredentialKey(key string) string {
+	if !strings.HasPrefix(key, "credential.") {
+		return key
+	}
+	rest := key[len("credential."):]
+	lastDot := strings.LastIndexByte(rest, '.')
+	if lastDot <= 0 {
+		return key
+	}
+	pattern := rest[:lastDot]
+	attr := rest[lastDot+1:]
+	if !strings.ContainsAny(pattern, "@?#") {
+		return key
+	}
+	hadScheme := strings.Contains(pattern, "://")
+	parseInput := pattern
+	if !hadScheme {
+		parseInput = "https://" + pattern
+	}
+	u, err := url.Parse(parseInput)
+	if err != nil {
+		return "credential.<redacted-url>." + attr
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	sanitized := u.String()
+	if !hadScheme {
+		sanitized = strings.TrimPrefix(sanitized, "https://")
+	}
+	return "credential." + sanitized + "." + attr
+}
+
+// SanitizeRemoteURL removes embedded credentials, query parameters, and
+// fragments from a Git remote URL before displaying or serializing it.
+// Standard passwordless "git@" SSH user prefixes are preserved for readability.
+func SanitizeRemoteURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.Contains(trimmed, "://") {
+		u, err := url.Parse(trimmed)
+		if err != nil {
+			return "<redacted-url>"
+		}
+		if u.User != nil {
+			_, hasPass := u.User.Password()
+			if strings.EqualFold(u.Scheme, "ssh") && !hasPass && u.User.Username() == "git" {
+				u.User = url.User("git")
+			} else {
+				u.User = nil
+			}
+		}
+		u.RawQuery = ""
+		u.Fragment = ""
+		return u.String()
+	}
+	// Strip query parameters and fragments from SCP-style remotes too.
+	if qIdx := strings.IndexAny(trimmed, "?#"); qIdx >= 0 {
+		trimmed = trimmed[:qIdx]
+	}
+	head := trimmed
+	if slashIdx := strings.IndexByte(head, '/'); slashIdx >= 0 {
+		head = head[:slashIdx]
+	}
+	// In SCP syntax "[userinfo@]host:path", split on the last '@' before the
+	// host-terminating ':' (with no '/' before it) so userinfo containing '@'
+	// or ':' is stripped while preserving '@' inside repository paths.
+	if lastColon := strings.LastIndexByte(head, ':'); lastColon > 0 {
+		if lastAt := strings.LastIndexByte(head[:lastColon], '@'); lastAt >= 0 {
+			userPart := trimmed[:lastAt]
+			if userPart == "git" {
+				return trimmed
+			}
+			return trimmed[lastAt+1:]
+		}
+	}
+	return trimmed
 }
