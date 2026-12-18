@@ -304,17 +304,32 @@ func (c *Client) ShowRefs(ctx context.Context, refs []string) ([]Ref, error) {
 }
 
 // Worktrees lists the repository's worktrees by parsing the output of
-// `git worktree list --porcelain`.
+// `git worktree list --porcelain -z` (falling back to `--porcelain` on Git
+// versions older than 2.36 where `-z` is unsupported).
 func (c *Client) Worktrees(ctx context.Context) ([]Worktree, error) {
-	cmd, err := c.Command(ctx, "worktree", "list", "--porcelain")
+	cmd, err := c.Command(ctx, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
 		return nil, err
 	}
 	out, err := cmd.Output()
-	if err != nil {
+	if err == nil {
+		return parseWorktreesZ(out), nil
+	}
+	var gitErr *GitError
+	if !errors.As(err, &gitErr) || gitErr.ExitCode != 129 {
 		return nil, err
 	}
-	return parseWorktrees(out), nil
+
+	// Git < 2.36 exits 129 for unknown `-z` switch; fall back to newline porcelain.
+	fallbackCmd, fallbackErr := c.Command(ctx, "worktree", "list", "--porcelain")
+	if fallbackErr != nil {
+		return nil, fallbackErr
+	}
+	fallbackOut, fallbackErr := fallbackCmd.Output()
+	if fallbackErr != nil {
+		return nil, fallbackErr
+	}
+	return parseWorktrees(fallbackOut), nil
 }
 
 // WorktreeRemove removes the worktree at the given path via
@@ -339,6 +354,39 @@ func (c *Client) WorktreePrune(ctx context.Context) error {
 	return err
 }
 
+// parseWorktreesZ parses the NUL-delimited output of
+// `git worktree list --porcelain -z`, safely preserving worktree paths that
+// contain newline characters.
+func parseWorktreesZ(output []byte) []Worktree {
+	if len(output) == 0 {
+		return nil
+	}
+	var worktrees []Worktree
+	for record := range bytes.SplitSeq(output, []byte{0, 0}) {
+		var worktree Worktree
+		for rawLine := range bytes.SplitSeq(record, []byte{0}) {
+			if len(rawLine) == 0 {
+				continue
+			}
+			key, value, _ := strings.Cut(string(rawLine), " ")
+			switch key {
+			case "worktree":
+				worktree.Path = value
+			case "branch":
+				worktree.Ref = value
+			case "prunable":
+				worktree.Prunable = true
+			case "bare":
+				worktree.Bare = true
+			}
+		}
+		if worktree.Path != "" {
+			worktrees = append(worktrees, worktree)
+		}
+	}
+	return worktrees
+}
+
 // parseWorktrees parses the output of `git worktree list --porcelain` into a
 // slice of Worktree. Each record begins with a "worktree <path>" line followed
 // by attribute lines.
@@ -356,6 +404,8 @@ func parseWorktrees(output []byte) []Worktree {
 				worktree.Ref = value
 			case "prunable":
 				worktree.Prunable = true
+			case "bare":
+				worktree.Bare = true
 			}
 		}
 		if worktree.Path != "" {
