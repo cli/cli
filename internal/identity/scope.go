@@ -37,6 +37,9 @@ type ScopeProvider struct {
 
 	remoteOwnersMu sync.Mutex
 	remoteOwners   map[string]cachedRemoteOwners
+	fetchURLsOnce  sync.Once
+	fetchURLs      []string
+	fetchURLsErr   error
 }
 
 // NewScopeProvider creates a ScopeProvider backed by store, gitClient, and cwdFunc.
@@ -187,10 +190,12 @@ func (p *ScopeProvider) resolveScope(ctx context.Context, host, owner string, in
 			if remoteErr != nil {
 				return authresolve.ScopeMatch{}, false, remoteErr
 			}
-			var ambigErr error
-			matched, ambigErr = matchUniqueOwnerBinding(ownerBindings, normHost, remoteOwners)
-			if ambigErr != nil {
-				return authresolve.ScopeMatch{}, false, ambigErr
+			var matchErr error
+			matched, matchErr = matchUniqueOwnerBinding(ownerBindings, snap.Identities, normHost, remoteOwners, func() ([]string, error) {
+				return p.repoFetchRemoteURLs(ctx, cwdCanon)
+			})
+			if matchErr != nil {
+				return authresolve.ScopeMatch{}, false, matchErr
 			}
 			if matched != nil {
 				source = authresolve.SourceBindingOwner
@@ -233,6 +238,13 @@ func (p *ScopeProvider) repoHTTPSRemoteOwners(ctx context.Context, cwdCanon, nor
 	p.remoteOwnersMu.Unlock()
 
 	return owners, err
+}
+
+func (p *ScopeProvider) repoFetchRemoteURLs(ctx context.Context, cwdCanon string) ([]string, error) {
+	p.fetchURLsOnce.Do(func() {
+		p.fetchURLs, p.fetchURLsErr = readRepoFetchRemoteURLs(ctx, p.gitClient, cwdCanon)
+	})
+	return p.fetchURLs, p.fetchURLsErr
 }
 
 func (p *ScopeProvider) loadSnapshot(_ context.Context) (StoreSnapshot, error) {
@@ -343,30 +355,71 @@ func matchDeepestDirectory(bindings []Binding, normHost, candidate string) *Bind
 	return best
 }
 
-// matchUniqueOwnerBinding matches candidateOwners against ownerBindings on
+// matchUniqueOwnerBinding matches HTTPS remote owners and (for SSH-enabled
+// identities) per-binding SSH fetch remote owners against ownerBindings on
 // normHost. If matched bindings point to multiple distinct identities, it
 // returns an *authresolve.AmbiguousOwnerBindingError.
-func matchUniqueOwnerBinding(ownerBindings []Binding, normHost string, candidateOwners []string) (*Binding, error) {
+func matchUniqueOwnerBinding(
+	ownerBindings []Binding,
+	identities map[string]Identity,
+	normHost string,
+	httpsOwners []string,
+	fetchURLsFn func() ([]string, error),
+) (*Binding, error) {
 	var (
 		matchedBindings []*Binding
 		matchedOwners   []string
 		matchedIDs      []string
 	)
-	for _, owner := range candidateOwners {
+	addMatch := func(b *Binding) {
+		matchedBindings = append(matchedBindings, b)
+		if !slices.Contains(matchedOwners, b.Path) {
+			matchedOwners = append(matchedOwners, b.Path)
+		}
+		if !slices.Contains(matchedIDs, b.Identity) {
+			matchedIDs = append(matchedIDs, b.Identity)
+		}
+	}
+	for _, owner := range httpsOwners {
 		for i := range ownerBindings {
 			b := &ownerBindings[i]
-			if !strings.EqualFold(b.Path, owner) {
-				continue
-			}
-			matchedBindings = append(matchedBindings, b)
-			if !slices.Contains(matchedOwners, b.Path) {
-				matchedOwners = append(matchedOwners, b.Path)
-			}
-			if !slices.Contains(matchedIDs, b.Identity) {
-				matchedIDs = append(matchedIDs, b.Identity)
+			if strings.EqualFold(b.Path, owner) {
+				addMatch(b)
 			}
 		}
 	}
+
+	hasSSHOwnerBinding := false
+	for i := range ownerBindings {
+		if id, ok := identities[ownerBindings[i].Identity]; ok && id.SSHHost != "" {
+			hasSSHOwnerBinding = true
+			break
+		}
+	}
+	if hasSSHOwnerBinding {
+		fetchURLs, err := fetchURLsFn()
+		if err != nil {
+			return nil, err
+		}
+		for i := range ownerBindings {
+			b := &ownerBindings[i]
+			id, ok := identities[b.Identity]
+			if !ok || id.SSHHost == "" {
+				continue
+			}
+			sshOwners, sshErr := RepoSSHRemoteOwnersForURLs(fetchURLs, normHost, id.SSHHost)
+			if sshErr != nil {
+				return nil, sshErr
+			}
+			for _, ro := range sshOwners {
+				if strings.EqualFold(b.Path, ro) {
+					addMatch(b)
+					break
+				}
+			}
+		}
+	}
+
 	if len(matchedIDs) > 1 {
 		slices.Sort(matchedOwners)
 		slices.Sort(matchedIDs)

@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/cli/cli/v2/git"
+	"github.com/cli/cli/v2/internal/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -156,8 +157,12 @@ func TestPlatformFormattingUnixAndWindows(t *testing.T) {
 			func(host string) string { return "/cfg/credentials/owners/" + host + ".gitconfig" },
 			func(name string) string { return "/cfg/identities/" + name + ".gitconfig" },
 			func(name string) string { return "/cfg/identities/attribution/" + name + ".gitconfig" },
+			"",
+			func(string) (Identity, bool) { return Identity{}, false },
 		))
 		assert.NotContains(t, rendered, "[credential")
+		assert.NotContains(t, rendered, "[core]")
+		assert.NotContains(t, rendered, "ssh.gitconfig")
 		assert.NotContains(t, rendered, "--identity")
 		hostGlob := asciiCaseInsensitiveGlob("github.com")
 		assert.Contains(t, rendered, `[includeIf "hasconfig:remote.*.url:https://`+hostGlob+`/[aA][cC][mM][eE]/**"]`)
@@ -2174,5 +2179,408 @@ func TestOwnerValidationAndStoreLifecycle(t *testing.T) {
 		got, getErr := store.GetIdentity("bob")
 		require.NoError(t, getErr)
 		assert.Equal(t, "bob", got.Account)
+	})
+}
+
+func TestSSHHostStorageScopedRenderingAndInspect(t *testing.T) {
+	t.Run("ValidateSSHHost accepts valid aliases and rejects flags, whitespace, and shell chars", func(t *testing.T) {
+		for _, valid := range []string{
+			"github-work",
+			"gh.corp_1",
+			"A1",
+			strings.Repeat("a", 255),
+		} {
+			require.NoError(t, ValidateSSHHost(valid), valid)
+		}
+		for _, invalid := range []string{
+			"",
+			"-oProxyCommand=evil",
+			" github-work",
+			"github-work ",
+			"git@github.com",
+			"github.com:22",
+			"github/work",
+			`github\work`,
+			"github;id",
+			"github$(id)",
+			"github`id`",
+			"github\nwork",
+			strings.Repeat("a", 256),
+		} {
+			require.Error(t, ValidateSSHHost(invalid), "expected invalid SSHHost %q", invalid)
+		}
+	})
+
+	t.Run("renderSSHConfig and renderAuthConfig scope credentials/ssh.gitconfig strictly inside includeIf", func(t *testing.T) {
+		unixSSH := string(renderSSHConfig(false, "/usr/local/bin/gh"))
+		assert.Contains(t, unixSSH, "[core]\n\tsshCommand = \"'/usr/local/bin/gh' auth git-ssh\"\n")
+		assert.Contains(t, unixSSH, "[ssh]\n\tvariant = \"ssh\"\n")
+
+		winSSH := string(renderSSHConfig(true, `C:\Program Files\GitHub CLI\gh.exe`))
+		assert.Contains(t, winSSH, `sshCommand = "'C:/Program Files/GitHub CLI/gh.exe' auth git-ssh"`)
+
+		bindings := []Binding{
+			{Identity: "https-only", Host: "github.com", Kind: ScopeRepository, Path: "/work/https/.git"},
+			{Identity: "ssh-repo", Host: "github.com", Kind: ScopeRepository, Path: "/work/ssh/.git"},
+			{Identity: "ssh-owner", Host: "github.com", Kind: ScopeOwner, Path: "acme"},
+			{Identity: "https-owner", Host: "github.com", Kind: ScopeOwner, Path: "plain"},
+		}
+		ids := map[string]Identity{
+			"https-only":  {Name: "https-only", Host: "github.com", Account: "alice"},
+			"ssh-repo":    {Name: "ssh-repo", Host: "github.com", Account: "bob", SSHHost: "github-work"},
+			"ssh-owner":   {Name: "ssh-owner", Host: "github.com", Account: "bob", SSHHost: "github-work"},
+			"https-owner": {Name: "https-owner", Host: "github.com", Account: "carol"},
+		}
+		rendered := string(renderAuthConfig(
+			false,
+			bindings,
+			func(host string) string { return "/cfg/credentials/" + host + ".gitconfig" },
+			func(host string) string { return "/cfg/credentials/owners/" + host + ".gitconfig" },
+			func(name string) string { return "/cfg/identities/" + name + ".gitconfig" },
+			func(name string) string { return "/cfg/identities/attribution/" + name + ".gitconfig" },
+			"/cfg/credentials/ssh/config.gitconfig",
+			func(name string) (Identity, bool) { id, ok := ids[name]; return id, ok },
+		))
+
+		assert.NotContains(t, rendered, "[core]")
+		assert.NotContains(t, rendered, "sshCommand")
+		// ssh-owner emits SSH hasconfig patterns including github-work, git+ssh, leading slash, and ssh.github.com:443.
+		assert.Contains(t, rendered, "hasconfig:remote.*.url:*@"+asciiCaseInsensitiveGlob("github.com")+":"+asciiCaseInsensitiveGlob("acme")+"/**")
+		assert.Contains(t, rendered, "hasconfig:remote.*.url:*@"+asciiCaseInsensitiveGlob("github.com")+":/"+asciiCaseInsensitiveGlob("acme")+"/**")
+		assert.Contains(t, rendered, "hasconfig:remote.*.url:"+asciiCaseInsensitiveGlob("github.com")+":"+asciiCaseInsensitiveGlob("acme")+"/**")
+		assert.Contains(t, rendered, "hasconfig:remote.*.url:git+ssh://*@"+asciiCaseInsensitiveGlob("github.com")+"/"+asciiCaseInsensitiveGlob("acme")+"/**")
+		assert.Contains(t, rendered, "hasconfig:remote.*.url:*@"+asciiCaseInsensitiveGlob("github-work")+":"+asciiCaseInsensitiveGlob("acme")+"/**")
+		assert.Contains(t, rendered, "hasconfig:remote.*.url:ssh://*@"+asciiCaseInsensitiveGlob("ssh.github.com")+":443/"+asciiCaseInsensitiveGlob("acme")+"/**")
+		assert.Contains(t, rendered, "hasconfig:remote.*.url:*@"+asciiCaseInsensitiveGlob("ssh.github.com")+":"+asciiCaseInsensitiveGlob("acme")+"/**")
+		assert.Contains(t, rendered, "hasconfig:remote.*.url:ssh://*@"+asciiCaseInsensitiveGlob("ssh.github.com")+"/"+asciiCaseInsensitiveGlob("acme")+"/**")
+		// Tenancy host emits ssh.<tenant>.ghe.com SCP, port-less, and :443 patterns.
+		tenancyPatterns := ownerSSHIncludePatterns("corp.ghe.com", "acme", "ghe-work")
+		assert.Contains(t, tenancyPatterns, "hasconfig:remote.*.url:*@"+asciiCaseInsensitiveGlob("ssh.corp.ghe.com")+":"+asciiCaseInsensitiveGlob("acme")+"/**")
+		assert.Contains(t, tenancyPatterns, "hasconfig:remote.*.url:ssh://*@"+asciiCaseInsensitiveGlob("ssh.corp.ghe.com")+"/"+asciiCaseInsensitiveGlob("acme")+"/**")
+		assert.Contains(t, tenancyPatterns, "hasconfig:remote.*.url:ssh://*@"+asciiCaseInsensitiveGlob("ssh.corp.ghe.com")+":443/"+asciiCaseInsensitiveGlob("acme")+"/**")
+		// https-owner must NOT emit SSH hasconfig patterns.
+		assert.NotContains(t, rendered, "hasconfig:remote.*.url:*@"+asciiCaseInsensitiveGlob("github.com")+":"+asciiCaseInsensitiveGlob("plain")+"/**")
+		// https-only repo block must NOT include credentials/ssh/config.gitconfig.
+		httpsBlockStart := indexOf(t, rendered, `[includeIf "gitdir:/work/https/.git"]`)
+		sshBlockStart := indexOf(t, rendered, `[includeIf "gitdir:/work/ssh/.git"]`)
+		assert.NotContains(t, rendered[httpsBlockStart:sshBlockStart], "credentials/ssh/config.gitconfig")
+		assert.Contains(t, rendered[sshBlockStart:], `path = "/cfg/credentials/ssh/config.gitconfig"`)
+	})
+
+	t.Run("Store lifecycle writes, updates via UpdateIdentity, prunes, and resets credentials/ssh.gitconfig", func(t *testing.T) {
+		git.IsolateConfig(t)
+		gitPath, err := exec.LookPath("git")
+		require.NoError(t, err)
+
+		tmp := t.TempDir()
+		cfgDir := filepath.Join(tmp, "gh-config")
+		globalGitCfg := filepath.Join(tmp, "global.gitconfig")
+		t.Setenv("GIT_CONFIG_GLOBAL", globalGitCfg)
+
+		gc := &git.Client{GitPath: gitPath, GhPath: "/usr/local/bin/gh"}
+		store := NewStore(StoreOptions{
+			ConfigDir: cfgDir,
+			GhPath:    "/usr/local/bin/gh",
+			GitClient: gc,
+		})
+
+		repoDir := filepath.Join(tmp, "ssh-repo")
+		unboundDir := filepath.Join(tmp, "unbound-repo")
+		for _, d := range []string{repoDir, unboundDir} {
+			require.NoError(t, os.MkdirAll(d, 0o755))
+			runGit(t, gitPath, d, "init", "-q")
+		}
+
+		// Create identity without SSHHost and bind repoDir: credentials/ssh.gitconfig must NOT exist.
+		_, err = store.CreateIdentity(t.Context(), Identity{Name: "work", Host: "github.com", Account: "bob"})
+		require.NoError(t, err)
+		require.NoError(t, store.SetBinding(t.Context(), Binding{
+			Identity: "work",
+			Host:     "github.com",
+			Kind:     ScopeRepository,
+			Path:     filepath.Join(repoDir, ".git"),
+		}))
+		_, err = os.Stat(store.SSHConfigPath())
+		require.ErrorIs(t, err, os.ErrNotExist)
+
+		// Adding SSHHost via UpdateIdentity atomically writes credentials/ssh.gitconfig and updates auth.gitconfig.
+		updated, err := store.UpdateIdentity(t.Context(), "work", func(id *Identity) error {
+			id.SSHHost = "github-work"
+			return nil
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "github-work", updated.SSHHost)
+		_, err = os.Stat(store.SSHConfigPath())
+		require.NoError(t, err)
+
+		// Live Git sees core.sshCommand and ssh.variant ONLY inside repoDir, NEVER inside unboundDir!
+		assert.Equal(t, `'/usr/local/bin/gh' auth git-ssh`, gitConfigGet(t, gitPath, repoDir, "core.sshCommand"))
+		assert.Equal(t, "ssh", gitConfigGet(t, gitPath, repoDir, "ssh.variant"))
+		cmdUnbound := exec.Command(gitPath, "config", "--get", "core.sshCommand")
+		cmdUnbound.Dir = unboundDir
+		_, unboundErr := cmdUnbound.CombinedOutput()
+		require.Error(t, unboundErr, "unbound repo must never receive core.sshCommand")
+
+		// Verify FindSSHHostCollisions flags different account/host sharing same alias, allows same (host, account).
+		_, err = store.CreateIdentity(t.Context(), Identity{Name: "work-email2", Host: "github.com", Account: "bob", SSHHost: "github-work"})
+		require.NoError(t, err)
+		_, err = store.CreateIdentity(t.Context(), Identity{Name: "other-acct", Host: "github.com", Account: "carol", SSHHost: "GitHub-Work"})
+		require.NoError(t, err)
+		collisions, err := store.FindSSHHostCollisions(updated)
+		require.NoError(t, err)
+		require.Len(t, collisions, 1)
+		assert.Equal(t, "other-acct", collisions[0].Name)
+
+		// Clearing SSHHost via UpdateIdentity prunes credentials/ssh.gitconfig and removes it from auth.gitconfig.
+		cleared, err := store.UpdateIdentity(t.Context(), "work", func(id *Identity) error {
+			id.SSHHost = ""
+			return nil
+		})
+		require.NoError(t, err)
+		assert.Empty(t, cleared.SSHHost)
+		_, err = os.Stat(store.SSHConfigPath())
+		require.ErrorIs(t, err, os.ErrNotExist)
+		cmdAfterClear := exec.Command(gitPath, "config", "--get", "core.sshCommand")
+		cmdAfterClear.Dir = repoDir
+		_, clearErr := cmdAfterClear.CombinedOutput()
+		require.Error(t, clearErr)
+
+		// Re-enable SSHHost and verify InspectReset + Reset detect and remove credentials/ssh.gitconfig.
+		_, err = store.UpdateIdentity(t.Context(), "work", func(id *Identity) error {
+			id.SSHHost = "github-work"
+			return nil
+		})
+		require.NoError(t, err)
+		inspect, err := store.InspectReset(t.Context())
+		require.NoError(t, err)
+		assert.Contains(t, inspect.CredentialFiles, "ssh/config.gitconfig")
+		res, err := store.Reset(t.Context())
+		require.NoError(t, err)
+		assert.Contains(t, res.RemovedCredentials, "ssh/config.gitconfig")
+		_, err = os.Stat(store.SSHConfigPath())
+		require.ErrorIs(t, err, os.ErrNotExist)
+	})
+
+	t.Run("RepoSSHRemoteOwners rejects non-default SSH ports and accepts :22 and ssh.<host>:443", func(t *testing.T) {
+		git.IsolateConfig(t)
+		gitPath, err := exec.LookPath("git")
+		require.NoError(t, err)
+		tmp := t.TempDir()
+		repoDir := filepath.Join(tmp, "ports")
+		require.NoError(t, os.MkdirAll(repoDir, 0o755))
+		runGit(t, gitPath, repoDir, "init", "-q")
+		runGit(t, gitPath, repoDir, "remote", "add", "ok-22", "ssh://git@github.com:22/owner22/app.git")
+		runGit(t, gitPath, repoDir, "remote", "add", "ok-443", "ssh://git@ssh.github.com:443/owner443/app.git")
+		runGit(t, gitPath, repoDir, "remote", "add", "ok-ssh-scp", "git@ssh.github.com:ownerscp/app.git")
+		runGit(t, gitPath, repoDir, "remote", "add", "bad-2222", "ssh://git@github.com:2222/bad2222/app.git")
+		runGit(t, gitPath, repoDir, "remote", "add", "bad-443", "ssh://git@github.com:443/bad443/app.git")
+
+		gc := &git.Client{GitPath: gitPath}
+		owners, err := RepoSSHRemoteOwners(t.Context(), gc, repoDir, "github.com", "")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"owner22", "owner443", "ownerscp"}, owners)
+	})
+
+	t.Run("SSH owner matching isolates each binding's own SSHHost alias in ScopeProvider and Explain", func(t *testing.T) {
+		git.IsolateConfig(t)
+		gitPath, err := exec.LookPath("git")
+		require.NoError(t, err)
+		ctx := t.Context()
+
+		store, tmp, _ := newIsolatedTestStore(t)
+		gc := &git.Client{GitPath: gitPath, GhPath: "/usr/local/bin/gh"}
+		cfg, _ := config.NewIsolatedTestConfig(t, "")
+		_, err = cfg.Authentication().Login("github.com", "alice", "ALICE_TOK", "ssh", false)
+		require.NoError(t, err)
+		_, err = cfg.Authentication().Login("github.com", "bob", "BOB_TOK", "ssh", false)
+		require.NoError(t, err)
+		require.NoError(t, cfg.Authentication().SwitchUser("github.com", "alice"))
+
+		_, err = store.CreateIdentity(ctx, Identity{Name: "acme-work", Host: "github.com", Account: "bob", SSHHost: "github-work"})
+		require.NoError(t, err)
+		_, err = store.CreateIdentity(ctx, Identity{Name: "personal-home", Host: "github.com", Account: "alice", SSHHost: "github-home"})
+		require.NoError(t, err)
+		require.NoError(t, store.SetBinding(ctx, Binding{Identity: "acme-work", Host: "github.com", Kind: ScopeOwner, Path: "acme"}))
+		require.NoError(t, store.SetBinding(ctx, Binding{Identity: "personal-home", Host: "github.com", Kind: ScopeOwner, Path: "personal"}))
+
+		// Remote uses personal's alias (github-home) with acme's owner path: Git matches neither, so gh must match neither!
+		mismatchRepo := filepath.Join(tmp, "mismatch-alias")
+		require.NoError(t, os.MkdirAll(mismatchRepo, 0o755))
+		runGit(t, gitPath, mismatchRepo, "init", "-q")
+		runGit(t, gitPath, mismatchRepo, "remote", "add", "origin", "git@github-home:acme/app.git")
+
+		spMismatch := NewScopeProvider(store, gc, func() (string, error) { return mismatchRepo, nil })
+		_, matched, err := spMismatch.ResolveScope(ctx, "github.com")
+		require.NoError(t, err)
+		assert.False(t, matched, "acme binding must not match another binding's SSH alias (github-home)")
+
+		report, err := Explain(ctx, ExplainOptions{
+			Store:      store,
+			AuthConfig: cfg.Authentication(),
+			GitClient:  gc,
+			Cwd:        func() (string, error) { return mismatchRepo, nil },
+			Hostname:   "github.com",
+			EnvLookup:  func(string) (string, bool) { return "", false },
+			RepoRemoteHosts: func(ctx context.Context, client *git.Client, d string) ([]string, error) {
+				return RepoRemoteHosts(ctx, client, d, mapSSHTranslator{})
+			},
+			DetectSSHRemotes: func(ctx context.Context, client *git.Client, d, h string) ([]SSHRemote, error) {
+				return DetectSSHRemotes(ctx, client, d, h, mapSSHTranslator{})
+			},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, ExplainLevelActiveAccount, report.Effective.Source)
+
+		// Concurrent SSH-only change produces distinct before/after details in errIdentityChanged.
+		sshChangeErr := errIdentityChanged("acme-work",
+			Identity{Name: "acme-work", Host: "github.com", Account: "bob", SSHHost: "github-old"},
+			Identity{Name: "acme-work", Host: "github.com", Account: "bob", SSHHost: "github-work"},
+		)
+		assert.ErrorIs(t, sshChangeErr, ErrIdentityChanged)
+		assert.Contains(t, sshChangeErr.Error(), `ssh="github-old"`)
+		assert.Contains(t, sshChangeErr.Error(), `ssh="github-work"`)
+
+		// Matching the binding's OWN alias (github-work + acme) DOES match acme-work.
+		matchRepo := filepath.Join(tmp, "match-alias")
+		require.NoError(t, os.MkdirAll(matchRepo, 0o755))
+		runGit(t, gitPath, matchRepo, "init", "-q")
+		runGit(t, gitPath, matchRepo, "remote", "add", "origin", "git@github-work:acme/app.git")
+
+		spMatch := NewScopeProvider(store, gc, func() (string, error) { return matchRepo, nil })
+		m, matched, err := spMatch.ResolveScope(ctx, "github.com")
+		require.NoError(t, err)
+		require.True(t, matched)
+		assert.Equal(t, "acme-work", m.Identity)
+	})
+
+	t.Run("FormatSSHCommandDisplay redacts env/unrecognized tokens and ParseUnderlyingSSHCommand validates prefixes and Windows escaped spaces", func(t *testing.T) {
+		assert.Equal(t, "<configured command>", formatSSHCommandDisplayFor(false, "SSHPASS=topsecret ssh"))
+		assert.Equal(t, "<configured command>", formatSSHCommandDisplayFor(false, "-oProxyCommand=bad"))
+		assert.Equal(t, "<configured command>", formatSSHCommandDisplayFor(false, "/tmp/my-custom-wrapper --secret=abc"))
+		assert.Equal(t, "ssh ...", formatSSHCommandDisplayFor(false, "/usr/bin/ssh -i /secret/key"))
+		assert.Equal(t, "gh auth git-ssh", formatSSHCommandDisplayFor(false, `'/usr/local/bin/gh' auth git-ssh`))
+
+		// Positional destination, dangling flag operand, and `--` are rejected.
+		_, err := parseUnderlyingSSHCommandFor(false, "ssh git@evil.com")
+		require.Error(t, err)
+		_, err = parseUnderlyingSSHCommandFor(false, "ssh -i")
+		require.Error(t, err)
+		_, err = parseUnderlyingSSHCommandFor(false, "ssh -v --")
+		require.Error(t, err)
+		_, err = parseUnderlyingSSHCommandFor(false, "SSHPASS=secret ssh")
+		require.Error(t, err)
+		// Relative executable paths containing separators are rejected so untrusted checkouts cannot hijack cwd.
+		_, err = parseUnderlyingSSHCommandFor(false, "./ssh -o BatchMode=yes")
+		require.ErrorContains(t, err, "relative path")
+		_, err = parseUnderlyingSSHCommandFor(false, "bin/ssh")
+		require.ErrorContains(t, err, "relative path")
+		_, err = parseUnderlyingSSHCommandFor(true, `.\ssh.exe`)
+		require.ErrorContains(t, err, "relative path")
+		// Known non-OpenSSH Plink executables are rejected.
+		for _, plinkCmd := range []string{"plink", "plink.exe", "/usr/bin/plink", "tortoiseplink", "TortoisePlink.exe"} {
+			_, err = parseUnderlyingSSHCommandFor(false, plinkCmd)
+			require.ErrorContains(t, err, "unsupported", plinkCmd)
+		}
+		_, err = parseUnderlyingSSHCommandFor(true, `C:\PuTTY\PLINK.EXE`)
+		require.ErrorContains(t, err, "unsupported")
+
+		// Windows backslash-escaped spaces are preserved cleanly.
+		toks, err := parseUnderlyingSSHCommandFor(true, `C:/Program\ Files/OpenSSH/ssh.exe -o BatchMode=yes`)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"C:/Program Files/OpenSSH/ssh.exe", "-o", "BatchMode=yes"}, toks)
+	})
+
+	t.Run("commitBindingsLocked relocates global include past trailing core.sshCommand and fails closed on unreadable retained identity", func(t *testing.T) {
+		git.IsolateConfig(t)
+		gitPath, err := exec.LookPath("git")
+		require.NoError(t, err)
+		store, tmp, globalGitCfg := newIsolatedTestStore(t)
+		gc := &git.Client{GitPath: gitPath, GhPath: "/usr/local/bin/gh"}
+		store.gitClient = gc
+
+		repo1 := filepath.Join(tmp, "repo1")
+		repo2 := filepath.Join(tmp, "repo2")
+		for _, r := range []string{repo1, repo2} {
+			require.NoError(t, os.MkdirAll(r, 0o755))
+			runGit(t, gitPath, r, "init", "-q")
+		}
+		_, err = store.CreateIdentity(t.Context(), Identity{Name: "work1", Host: "github.com", Account: "bob", SSHHost: "github-work"})
+		require.NoError(t, err)
+		_, err = store.CreateIdentity(t.Context(), Identity{Name: "work2", Host: "github.com", Account: "alice"})
+		require.NoError(t, err)
+		require.NoError(t, store.SetBinding(t.Context(), Binding{Identity: "work1", Host: "github.com", Kind: ScopeRepository, Path: filepath.Join(repo1, ".git")}))
+
+		// Append trailing core.sshCommand AFTER auth.gitconfig in global config; next commit must relocate auth.gitconfig past it.
+		existingGlobal, err := os.ReadFile(globalGitCfg)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(globalGitCfg, append(existingGlobal, []byte("\n[core]\n\tsshCommand = ssh -o BatchMode=yes\n")...), 0o600))
+		require.NoError(t, store.SetBinding(t.Context(), Binding{Identity: "work2", Host: "github.com", Kind: ScopeRepository, Path: filepath.Join(repo2, ".git")}))
+		assert.Equal(t, `'/usr/local/bin/gh' auth git-ssh`, gitConfigGet(t, gitPath, repo1, "core.sshCommand"))
+
+		// Corrupt retained identity work1 and attempt to unset work2: must fail closed and preserve credentials/ssh/config.gitconfig!
+		require.NoError(t, os.WriteFile(store.IdentityPath("work1"), []byte("[broken\n"), 0o600))
+		_, err = store.UnsetBinding(t.Context(), ScopeRepository, filepath.Join(repo2, ".git"), "github.com")
+		require.Error(t, err)
+		_, statErr := os.Stat(store.SSHConfigPath())
+		require.NoError(t, statErr, "credentials/ssh/config.gitconfig must not be dropped when a retained identity is unreadable")
+
+		// Unsetting the broken binding itself (work1) succeeds because work1 is removed from next.
+		_, err = store.UnsetBinding(t.Context(), ScopeRepository, filepath.Join(repo1, ".git"), "github.com")
+		require.NoError(t, err)
+	})
+
+	t.Run("InspectSSHConfig detects blocking overrides and validates underlying core.sshCommand", func(t *testing.T) {
+		git.IsolateConfig(t)
+		gitPath, err := exec.LookPath("git")
+		require.NoError(t, err)
+		t.Setenv("GIT_SSH_COMMAND", "")
+		t.Setenv("GIT_SSH_VARIANT", "")
+
+		store, tmp, globalGitCfg := newIsolatedTestStore(t)
+		gc := &git.Client{GitPath: gitPath, GhPath: "/usr/local/bin/gh"}
+		repoDir := filepath.Join(tmp, "repo")
+		require.NoError(t, os.MkdirAll(repoDir, 0o755))
+		runGit(t, gitPath, repoDir, "init", "-q")
+
+		// Compatible global core.sshCommand (no shell metachars) passes cleanly.
+		require.NoError(t, os.WriteFile(globalGitCfg, []byte("[core]\n\tsshCommand = ssh -o BatchMode=yes\n"), 0o600))
+		rep, err := InspectSSHConfig(t.Context(), store, gc, InspectSSHOptions{ScopeDirs: []string{repoDir}, EnvLookup: os.LookupEnv})
+		require.NoError(t, err)
+		assert.True(t, rep.Clean())
+
+		// Shell expression in global core.sshCommand is blocked and sanitized.
+		require.NoError(t, os.WriteFile(globalGitCfg, []byte("[core]\n\tsshCommand = ssh -i /secret/key && echo leaked\n"), 0o600))
+		rep, err = InspectSSHConfig(t.Context(), store, gc, InspectSSHOptions{ScopeDirs: []string{repoDir}, EnvLookup: os.LookupEnv})
+		require.NoError(t, err)
+		require.Len(t, rep.Blocking, 1)
+		assert.Equal(t, "<shell command>", rep.Blocking[0].Value)
+		assert.NotContains(t, rep.Blocking[0].Value, "/secret/key")
+
+		// Recursive gh auth git-ssh in global core.sshCommand is blocked.
+		require.NoError(t, os.WriteFile(globalGitCfg, []byte("[core]\n\tsshCommand = gh auth git-ssh\n"), 0o600))
+		rep, err = InspectSSHConfig(t.Context(), store, gc, InspectSSHOptions{ScopeDirs: []string{repoDir}, EnvLookup: os.LookupEnv})
+		require.NoError(t, err)
+		require.Len(t, rep.Blocking, 1)
+		assert.Contains(t, rep.Blocking[0].Reason, "recursively")
+
+		// Local core.sshCommand and unsupported ssh.variant are blocked, while GIT_SSH_COMMAND env override is caught.
+		require.NoError(t, os.WriteFile(globalGitCfg, []byte(""), 0o600))
+		runGit(t, gitPath, repoDir, "config", "--local", "core.sshCommand", "ssh -i /local/secret")
+		runGit(t, gitPath, repoDir, "config", "--local", "ssh.variant", "plink")
+		rep, err = InspectSSHConfig(t.Context(), store, gc, InspectSSHOptions{
+			ScopeDirs: []string{repoDir},
+			EnvLookup: func(k string) (string, bool) {
+				if k == "GIT_SSH_COMMAND" {
+					return "ssh -i /env/secret", true
+				}
+				return "", false
+			},
+		})
+		require.NoError(t, err)
+		require.Len(t, rep.Blocking, 3)
+		for _, issue := range rep.Blocking {
+			assert.NotContains(t, issue.Value, "/local/secret")
+			assert.NotContains(t, issue.Value, "/env/secret")
+		}
 	})
 }

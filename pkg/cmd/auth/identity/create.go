@@ -31,6 +31,7 @@ type CreateOptions struct {
 	Account  string
 	GitName  string
 	GitEmail string
+	SSHHost  string
 }
 
 // NewCmdCreate returns the `gh auth identity create` command.
@@ -61,9 +62,12 @@ func NewCmdCreate(f *cmdutil.Factory, runF func(*CreateOptions) error) *cobra.Co
 			identity. When omitted, existing Git %[1]suser.name%[1]s and %[1]suser.email%[1]s settings
 			are untouched.
 
+			Optionally set %[1]s--ssh-host%[1]s to route SSH remotes inside scopes bound to this
+			identity through an SSH host alias configured in %[1]s~/.ssh/config%[1]s.
+
 			Both host and account are immutable after creation. Optional Git attribution
-			can be updated later with %[1]sgh auth identity edit <name>%[1]s. To bind an
-			identity to a repository or directory tree, run %[1]sgh auth use <name>%[1]s.
+			and SSH host aliases can be updated later with %[1]sgh auth identity edit <name>%[1]s.
+			To bind an identity to a repository or directory tree, run %[1]sgh auth use <name>%[1]s.
 		`, "`"),
 		Example: heredoc.Doc(`
 			# Create an identity for a saved account on the default host
@@ -71,6 +75,9 @@ func NewCmdCreate(f *cmdutil.Factory, runF func(*CreateOptions) error) *cobra.Co
 
 			# Create an identity with scoped Git commit attribution
 			$ gh auth identity create work --account monalisa --git-name "Mona Lisa" --git-email mona@corp.example
+
+			# Create an identity with an SSH host alias from ~/.ssh/config
+			$ gh auth identity create work --account monalisa --ssh-host github-work
 
 			# Create an identity for an enterprise host
 			$ gh auth identity create corp --hostname enterprise.internal --account octocat
@@ -109,6 +116,14 @@ func NewCmdCreate(f *cmdutil.Factory, runF func(*CreateOptions) error) *cobra.Co
 				}
 				opts.GitEmail = norm
 			}
+			if cmd.Flags().Changed("ssh-host") {
+				if strings.TrimSpace(opts.SSHHost) == "" {
+					return cmdutil.FlagErrorf("`--ssh-host` cannot be empty")
+				}
+				if err := idstore.ValidateSSHHost(opts.SSHHost); err != nil {
+					return cmdutil.FlagErrorWrap(err)
+				}
+			}
 			if !opts.IO.CanPrompt() && strings.TrimSpace(opts.Account) == "" {
 				return cmdutil.FlagErrorf("`--account` is required when not running interactively")
 			}
@@ -124,6 +139,7 @@ func NewCmdCreate(f *cmdutil.Factory, runF func(*CreateOptions) error) *cobra.Co
 	cmd.Flags().StringVar(&opts.Account, "account", "", "Saved GitHub account login to associate with the identity")
 	cmd.Flags().StringVar(&opts.GitName, "git-name", "", "Git user.name to set inside scopes bound to this identity")
 	cmd.Flags().StringVar(&opts.GitEmail, "git-email", "", "Git user.email to set inside scopes bound to this identity")
+	cmd.Flags().StringVar(&opts.SSHHost, "ssh-host", "", "SSH host alias from ~/.ssh/config to use inside scopes bound to this identity")
 
 	return cmd
 }
@@ -191,6 +207,7 @@ func createRun(opts *CreateOptions) error {
 		Account:  account,
 		GitName:  opts.GitName,
 		GitEmail: opts.GitEmail,
+		SSHHost:  opts.SSHHost,
 	})
 	if err != nil {
 		return err
@@ -204,6 +221,16 @@ func createRun(opts *CreateOptions) error {
 	}
 	if created.GitEmail != "" {
 		fmt.Fprintf(opts.IO.ErrOut, "  Git email: %s\n", created.GitEmail)
+	}
+	if created.SSHHost != "" {
+		fmt.Fprintf(opts.IO.ErrOut, "  SSH host:  %s\n", created.SSHHost)
+		fmt.Fprintln(opts.IO.ErrOut, "  Note: SSH host aliases are connection names configured in ~/.ssh/config.")
+		if collisions, colErr := opts.Store.FindSSHHostCollisions(created); colErr == nil && len(collisions) > 0 {
+			for _, other := range collisions {
+				fmt.Fprintf(opts.IO.ErrOut, "%s SSH host alias %q is already used by identity %q (%s account %s); SSH routing will fail closed until distinct aliases are configured.\n",
+					cs.WarningIcon(), created.SSHHost, other.Name, other.Host, other.Account)
+			}
+		}
 	}
 	fmt.Fprintf(opts.IO.ErrOut, "  Config file: %s\n", opts.Store.IdentityPath(created.Name))
 	fmt.Fprintf(opts.IO.ErrOut, "  To bind it to a repository or directory, run: %s\n",

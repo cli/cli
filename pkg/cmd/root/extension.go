@@ -15,9 +15,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-type ExternalCommandExitError struct {
-	*exec.ExitError
-}
+type ExternalCommandExitError = cmdutil.ExternalCommandExitError
 
 func NewCmdExtension(io *iostreams.IOStreams, em extensions.ExtensionManager, ext extensions.Extension, checkExtensionReleaseInfo func(extensions.ExtensionManager, extensions.Extension) (*update.ReleaseInfo, error)) *cobra.Command {
 	updateMessageChan := make(chan *update.ReleaseInfo)
@@ -44,7 +42,7 @@ func NewCmdExtension(io *iostreams.IOStreams, em extensions.ExtensionManager, ex
 			args = append([]string{ext.Name()}, args...)
 			if _, err := em.Dispatch(args, io.In, io.Out, io.ErrOut); err != nil {
 				if execError, ok := errors.AsType[*exec.ExitError](err); ok {
-					return &ExternalCommandExitError{execError}
+					return &ExternalCommandExitError{ExitError: execError}
 				}
 				return fmt.Errorf("failed to run extension: %w\n", err)
 			}
