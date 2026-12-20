@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 
 	"github.com/MakeNowJust/heredoc"
 	"github.com/cli/cli/v2/api"
@@ -56,6 +57,13 @@ type MergeOptions struct {
 
 // ErrAlreadyInMergeQueue indicates that the pull request is already in a merge queue
 var ErrAlreadyInMergeQueue = errors.New("already in merge queue")
+
+// fullCommitSHARegexp matches a full 40-character lowercase or uppercase hex SHA.
+var fullCommitSHARegexp = regexp.MustCompile(`\A[0-9a-fA-F]{40}\z`)
+
+func isFullCommitSHA(value string) bool {
+	return fullCommitSHARegexp.MatchString(value)
+}
 
 func NewCmdMerge(f *cmdutil.Factory, runF func(*MergeOptions) error) *cobra.Command {
 	opts := &MergeOptions{
@@ -154,6 +162,12 @@ func NewCmdMerge(f *cmdutil.Factory, runF func(*MergeOptions) error) *cobra.Comm
 				}
 			}
 
+			if opts.MatchHeadCommit != "" {
+				if !isFullCommitSHA(opts.MatchHeadCommit) {
+					return cmdutil.FlagErrorf("invalid value %q for --match-head-commit: the GitHub API requires the full 40-character commit SHA", opts.MatchHeadCommit)
+				}
+			}
+
 			opts.Editor = &userEditor{
 				io:     opts.IO,
 				config: f.Config,
@@ -181,7 +195,7 @@ func NewCmdMerge(f *cmdutil.Factory, runF func(*MergeOptions) error) *cobra.Comm
 	cmd.Flags().BoolVarP(&flagSquash, "squash", "s", false, "Squash the commits into one commit and merge it into the base branch")
 	cmd.Flags().BoolVar(&opts.AutoMergeEnable, "auto", false, "Automatically merge only after necessary requirements are met")
 	cmd.Flags().BoolVar(&opts.AutoMergeDisable, "disable-auto", false, "Disable auto-merge for this pull request")
-	cmd.Flags().StringVar(&opts.MatchHeadCommit, "match-head-commit", "", "Commit `SHA` that the pull request head must match to allow merge")
+	cmd.Flags().StringVar(&opts.MatchHeadCommit, "match-head-commit", "", "Full 40-character commit `SHA` that the pull request head must match to allow merge")
 	cmd.Flags().StringVarP(&opts.AuthorEmail, "author-email", "A", "", "Email `text` for merge commit author")
 	return cmd
 }
