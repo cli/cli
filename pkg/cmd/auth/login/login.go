@@ -101,6 +101,9 @@ func NewCmdLogin(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder, r
 			or during the interactive prompting. Although login is for a single account on a host, setting
 			the git protocol will take effect for all users on the host.
 
+			Authenticating Git adds or updates only the account being logged in.
+			Other accounts' saved Git credentials are left unchanged.
+
 			Specifying %[1]sssh%[1]s for the git protocol will detect existing SSH keys to upload,
 			prompting to create and upload a new key if one is not found. This can be skipped with
 			%[1]s--skip-ssh-key%[1]s flag.
