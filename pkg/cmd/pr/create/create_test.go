@@ -645,7 +645,11 @@ func Test_createRun(t *testing.T) {
 			cmdStubs: func(cs *run.CommandStubber) {
 				cs.Register("git rev-parse --symbolic-full-name feature@{push}", 0, "refs/remotes/origin/feature")
 				cs.Register(`git show-ref --verify -- HEAD refs/remotes/origin/feature`, 1, "")
+				cs.Register(`git show-ref --verify -- HEAD$`, 0, "deadbeef HEAD")
+				cs.Register(`git show-ref --verify -- refs/remotes/origin/feature$`, 1, "")
 				cs.Register("git show-ref --verify -- HEAD refs/remotes/origin/feature", 1, "")
+				cs.Register(`git show-ref --verify -- HEAD$`, 0, "deadbeef HEAD")
+				cs.Register(`git show-ref --verify -- refs/remotes/origin/feature$`, 1, "")
 				cs.Register(`git push --set-upstream origin HEAD:refs/heads/feature`, 0, "")
 			},
 			promptStubs: func(pm *prompter.PrompterMock) {
@@ -692,7 +696,11 @@ func Test_createRun(t *testing.T) {
 			cmdStubs: func(cs *run.CommandStubber) {
 				cs.Register("git rev-parse --symbolic-full-name feature@{push}", 0, "refs/remotes/origin/feature")
 				cs.Register(`git show-ref --verify -- HEAD refs/remotes/origin/feature`, 1, "")
+				cs.Register(`git show-ref --verify -- HEAD$`, 0, "deadbeef HEAD")
+				cs.Register(`git show-ref --verify -- refs/remotes/origin/feature$`, 1, "")
 				cs.Register("git show-ref --verify -- HEAD refs/remotes/origin/feature", 1, "")
+				cs.Register(`git show-ref --verify -- HEAD$`, 0, "deadbeef HEAD")
+				cs.Register(`git show-ref --verify -- refs/remotes/origin/feature$`, 1, "")
 			},
 			promptStubs: func(pm *prompter.PrompterMock) {
 				pm.SelectFunc = func(p, _ string, opts []string) (int, error) {
@@ -756,7 +764,11 @@ func Test_createRun(t *testing.T) {
 			cmdStubs: func(cs *run.CommandStubber) {
 				cs.Register("git rev-parse --symbolic-full-name feature@{push}", 0, "refs/remotes/origin/feature")
 				cs.Register(`git show-ref --verify -- HEAD refs/remotes/origin/feature`, 1, "")
+				cs.Register(`git show-ref --verify -- HEAD$`, 0, "deadbeef HEAD")
+				cs.Register(`git show-ref --verify -- refs/remotes/origin/feature$`, 1, "")
 				cs.Register(`git show-ref --verify -- HEAD refs/remotes/origin/feature`, 1, "")
+				cs.Register(`git show-ref --verify -- HEAD$`, 0, "deadbeef HEAD")
+				cs.Register(`git show-ref --verify -- refs/remotes/origin/feature$`, 1, "")
 				cs.Register(`git push --set-upstream origin HEAD:refs/heads/feature`, 0, "")
 			},
 			promptStubs: func(pm *prompter.PrompterMock) {
@@ -804,7 +816,11 @@ func Test_createRun(t *testing.T) {
 			cmdStubs: func(cs *run.CommandStubber) {
 				cs.Register("git rev-parse --symbolic-full-name feature@{push}", 0, "refs/remotes/origin/feature")
 				cs.Register(`git show-ref --verify -- HEAD refs/remotes/origin/feature`, 1, "")
+				cs.Register(`git show-ref --verify -- HEAD$`, 0, "deadbeef HEAD")
+				cs.Register(`git show-ref --verify -- refs/remotes/origin/feature$`, 1, "")
 				cs.Register(`git show-ref --verify -- HEAD refs/remotes/origin/feature`, 1, "")
+				cs.Register(`git show-ref --verify -- HEAD$`, 0, "deadbeef HEAD")
+				cs.Register(`git show-ref --verify -- refs/remotes/origin/feature$`, 1, "")
 				cs.Register(`git push --set-upstream origin HEAD:refs/heads/feature`, 0, "")
 			},
 			promptStubs: func(pm *prompter.PrompterMock) {
@@ -859,6 +875,8 @@ func Test_createRun(t *testing.T) {
 				cs.Register("git config remote.pushDefault", 1, "")
 				cs.Register("git config push.default", 1, "")
 				cs.Register(`git show-ref --verify -- HEAD refs/remotes/origin/feature`, 1, "")
+				cs.Register(`git show-ref --verify -- HEAD$`, 0, "deadbeef HEAD")
+				cs.Register(`git show-ref --verify -- refs/remotes/origin/feature$`, 1, "")
 				cs.Register("git remote rename origin upstream", 0, "")
 				cs.Register(`git remote add origin https://github.com/monalisa/REPO.git`, 0, "")
 				cs.Register(`git push --set-upstream origin HEAD:refs/heads/feature`, 0, "")
@@ -1146,7 +1164,11 @@ func Test_createRun(t *testing.T) {
 				cs.Register(`git( .+)? log( .+)? origin/master\.\.\.feature`, 0, "")
 				cs.Register("git rev-parse --symbolic-full-name feature@{push}", 0, "refs/remotes/origin/feature")
 				cs.Register(`git show-ref --verify -- HEAD refs/remotes/origin/feature`, 1, "")
+				cs.Register(`git show-ref --verify -- HEAD$`, 0, "deadbeef HEAD")
+				cs.Register(`git show-ref --verify -- refs/remotes/origin/feature$`, 1, "")
 				cs.Register(`git show-ref --verify -- HEAD refs/remotes/origin/feature`, 1, "")
+				cs.Register(`git show-ref --verify -- HEAD$`, 0, "deadbeef HEAD")
+				cs.Register(`git show-ref --verify -- refs/remotes/origin/feature$`, 1, "")
 				cs.Register(`git push --set-upstream origin HEAD:refs/heads/feature`, 0, "")
 			},
 			promptStubs: func(pm *prompter.PrompterMock) {
@@ -1180,7 +1202,11 @@ func Test_createRun(t *testing.T) {
 				cs.Register(`git( .+)? log( .+)? origin/master\.\.\.feature`, 0, "")
 				cs.Register("git rev-parse --symbolic-full-name feature@{push}", 0, "refs/remotes/origin/feature")
 				cs.Register(`git show-ref --verify -- HEAD refs/remotes/origin/feature`, 1, "")
+				cs.Register(`git show-ref --verify -- HEAD$`, 0, "deadbeef HEAD")
+				cs.Register(`git show-ref --verify -- refs/remotes/origin/feature$`, 1, "")
 				cs.Register(`git show-ref --verify -- HEAD refs/remotes/origin/feature`, 1, "")
+				cs.Register(`git show-ref --verify -- HEAD$`, 0, "deadbeef HEAD")
+				cs.Register(`git show-ref --verify -- refs/remotes/origin/feature$`, 1, "")
 				cs.Register(`git push --set-upstream origin HEAD:refs/heads/feature`, 0, "")
 			},
 			promptStubs: func(pm *prompter.PrompterMock) {
@@ -2722,6 +2748,89 @@ func TestRemoteGuessing(t *testing.T) {
 	//
 	// This is because OTHEROWNER relates to the "origin" remote, which has a
 	// SHA that matches the HEAD ref in the `git show-ref` output.
+}
+
+func TestRemoteGuessingWithMissingUpstreamRef(t *testing.T) {
+	// Given a branch tracking upstream/master and pushed to origin without setting upstream tracking
+	cs, cmdTeardown := run.Stub()
+	defer cmdTeardown(t)
+
+	cs.Register(`git status --porcelain`, 0, "")
+	cs.Register(`git config --get-regexp \^branch\\\..+\\\.\(remote\|merge\|pushremote\|gh-merge-base\)\$`, 0, heredoc.Doc(`
+		branch.feature.remote upstream
+		branch.feature.merge refs/heads/master`))
+	cs.Register(`git rev-parse --symbolic-full-name feature@{push}`, 1, "")
+	cs.Register("git config remote.pushDefault", 1, "")
+	cs.Register("git config push.default", 1, "")
+
+	cs.Register(`git show-ref --verify -- HEAD refs/remotes/upstream/feature$`, 128, "")
+	cs.Register(`git show-ref --verify -- HEAD$`, 0, "deadbeef HEAD")
+	cs.Register(`git show-ref --verify -- refs/remotes/upstream/feature$`, 128, "")
+	cs.Register(`git show-ref --verify -- HEAD refs/remotes/upstream/feature refs/remotes/origin/feature$`, 128, "")
+	cs.Register(`git show-ref --verify -- HEAD$`, 0, "deadbeef HEAD")
+	cs.Register(`git show-ref --verify -- refs/remotes/upstream/feature$`, 128, "")
+	cs.Register(`git show-ref --verify -- refs/remotes/origin/feature$`, 0, "deadbeef refs/remotes/origin/feature")
+
+	reg := &httpmock.Registry{}
+	reg.StubRepoInfoResponse("OWNER", "REPO", "master")
+	defer reg.Verify(t)
+
+	reg.Register(
+		httpmock.GraphQL(`mutation PullRequestCreate\b`),
+		httpmock.GraphQLMutation(`
+				{ "data": { "createPullRequest": { "pullRequest": {
+					"URL": "https://github.com/OWNER/REPO/pull/12"
+				} } } }`, func(input map[string]any) {
+			assert.Equal(t, "REPOID", input["repositoryId"].(string))
+			assert.Equal(t, "master", input["baseRefName"].(string))
+			assert.Equal(t, "OTHEROWNER:feature", input["headRefName"].(string))
+		}))
+
+	ios, _, _, _ := iostreams.Test()
+
+	opts := CreateOptions{
+		HttpClient: func() (*http.Client, error) {
+			return &http.Client{Transport: reg}, nil
+		},
+		Config: func() (gh.Config, error) {
+			return config.NewMockConfig(), nil
+		},
+		Browser:  &browser.Stub{},
+		IO:       ios,
+		Prompter: &prompter.PrompterMock{},
+		GitClient: &git.Client{
+			GhPath:  "some/path/gh",
+			GitPath: "some/path/git",
+		},
+		Finder: shared.NewMockFinder("feature", nil, nil),
+		Remotes: func() (context.Remotes, error) {
+			return context.Remotes{
+				{
+					Remote: &git.Remote{
+						Name:     "upstream",
+						Resolved: "base",
+					},
+					Repo: ghrepo.New("OWNER", "REPO"),
+				},
+				{
+					Remote: &git.Remote{
+						Name: "origin",
+					},
+					Repo: ghrepo.New("OTHEROWNER", "REPO-FORK"),
+				},
+			}, nil
+		},
+		Branch: func() (string, error) {
+			return "feature", nil
+		},
+
+		TitleProvided: true,
+		BodyProvided:  true,
+		Title:         "my title",
+		Body:          "my body",
+	}
+
+	require.NoError(t, createRun(&opts))
 }
 
 func TestNoRepoCanBeDetermined(t *testing.T) {

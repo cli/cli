@@ -941,36 +941,14 @@ func NewCreateContext(opts *CreateOptions) (*CreateContext, error) {
 	}
 
 	// If we didn't determine that the git indicated repo had the correct ref, we'll take a look at the other
-	// remotes and see whether any of them have the same SHA as HEAD. Now, at this point, you might be asking yourself:
-	// "Why didn't we collect all the SHAs with a single ShowRefs command above, for use in both cases?"
-	// ...
-	// That's because the code below has a bug that I've ported from the old code, in order to preserve the existing
-	// behaviour, and to limit the scope of an already large refactor. The intention of the original code was to loop
-	// over all the returned refs. However, as it turns out, our implementation of ShowRefs doesn't do that correctly.
-	// Since it provides the --verify flag, git will return the SHAs for refs up until it hits a ref that doesn't exist,
-	// at which point it bails out.
-	//
-	// Imagine you have a remotes "upstream" and "origin", and you have pushed your branch "feature" to "origin". Since
-	// the order of remotes is always guaranteed "upstream", "github", "origin", and then everything else unstably sorted,
-	// we will never get a SHA for origin, as refs/remotes/upstream/feature doesn't exist.
-	//
-	// Furthermore, when you really think about it, this code is a bit eager. What happens if you have the same SHA on
-	// remotes "origin" and "colleague", this will always offer origin. If it were "colleague-a" and "colleague-b", no
-	// order would be guaranteed between different invocations of pr create, because the order of remotes after "origin"
-	// is unstable sorted.
-	//
-	// All that said, this has been the behaviour for a long, long time, and I do not want to make other behavioural changes
-	// in what is mostly a refactor.
+	// remotes and see whether any of them have the same SHA as HEAD.
 	refsToLookup := []string{"HEAD"}
 	for _, remote := range remotes {
 		refsToLookup = append(refsToLookup, fmt.Sprintf("refs/remotes/%s/%s", remote.Name, currentBranch))
 	}
 
-	// Ignoring the error in this case is allowed because we may get refs and an error (see: --verify flag above).
-	// Ideally there would be a typed error to allow us to distinguish between an execution error and some refs
-	// not existing. However, this is too much to take on in an already large refactor.
 	refs, _ := opts.GitClient.ShowRefs(context.Background(), refsToLookup)
-	if len(refs) > 1 {
+	if len(refs) > 1 && refs[0].Name == "HEAD" {
 		headRef := refs[0]
 		var firstMatchingRef o.Option[git.RemoteTrackingRef]
 		// Loop over all the refs, trying to find one that matches the SHA of HEAD.

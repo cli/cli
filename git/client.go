@@ -235,6 +235,9 @@ func (c *Client) CurrentBranch(ctx context.Context) (string, error) {
 
 // ShowRefs resolves fully-qualified refs to commit hashes.
 func (c *Client) ShowRefs(ctx context.Context, refs []string) ([]Ref, error) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
 	args := append([]string{"show-ref", "--verify", "--"}, refs...)
 	cmd, err := c.Command(ctx, args...)
 	if err != nil {
@@ -253,6 +256,20 @@ func (c *Client) ShowRefs(ctx context.Context, refs []string) ([]Ref, error) {
 			Hash: parts[0],
 			Name: parts[1],
 		})
+	}
+	// git show-ref --verify stops at the first missing ref, so continue
+	// resolving any remaining refs individually.
+	var gitErr *GitError
+	if err != nil && errors.As(err, &gitErr) && len(refs) > 1 {
+		start := len(verified)
+		if start > 0 {
+			// refs[start] is the ref that caused git show-ref --verify to stop.
+			start++
+		}
+		for _, ref := range refs[start:] {
+			resolved, _ := c.ShowRefs(ctx, []string{ref})
+			verified = append(verified, resolved...)
+		}
 	}
 	return verified, err
 }

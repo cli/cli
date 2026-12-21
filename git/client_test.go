@@ -301,6 +301,26 @@ func TestClientShowRefsReturnsExistingRefsAlongsideMissingRefError(t *testing.T)
 	assert.Equal(t, []Ref{{Hash: wantHash, Name: "refs/heads/trunk"}}, refs)
 }
 
+func TestClientShowRefsResolvesRefsAfterMissingRef(t *testing.T) {
+	// Given a repository with HEAD and trunk, and a missing ref listed before trunk
+	repo := newTestRepo(t)
+	repo.run(t, "commit", "--quiet", "--allow-empty", "-m", "initial commit")
+	wantHash := repo.run(t, "rev-parse", "HEAD")
+
+	// When refs are resolved with a missing ref between existing refs
+	refs, err := repo.client.ShowRefs(t.Context(), []string{"HEAD", "refs/heads/missing", "refs/heads/trunk"})
+
+	// Then all existing refs are returned alongside the semantic Git error
+	require.Error(t, err)
+	var gitError *GitError
+	require.ErrorAs(t, err, &gitError)
+	assert.NotZero(t, gitError.ExitCode)
+	assert.Equal(t, []Ref{
+		{Hash: wantHash, Name: "HEAD"},
+		{Hash: wantHash, Name: "refs/heads/trunk"},
+	}, refs)
+}
+
 func TestClientShowRefsSeparatesRefsFromOptions(t *testing.T) {
 	// Given a repository with one branch
 	repo := newTestRepo(t)
