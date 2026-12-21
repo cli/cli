@@ -203,8 +203,10 @@ func syncRemoteRepo(opts *SyncOptions) error {
 	if opts.IO.IsStdoutTTY() {
 		cs := opts.IO.ColorScheme()
 		branchName := opts.Branch
-		if _, after, ok := strings.Cut(baseBranchLabel, ":"); ok {
-			branchName = after
+		if branchName == "" {
+			if _, after, ok := strings.Cut(baseBranchLabel, ":"); ok {
+				branchName = after
+			}
 		}
 		fmt.Fprintf(opts.IO.Out, "%s Synced the \"%s:%s\" branch from \"%s\"\n",
 			cs.SuccessIcon(),
