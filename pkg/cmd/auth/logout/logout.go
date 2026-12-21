@@ -57,7 +57,7 @@ func NewCmdLogout(f *cmdutil.Factory, runF func(*LogoutOptions) error) *cobra.Co
 			Other token types and unrecognized token formats are removed locally,
 			with a warning that they were not revoked.
 
-			After local logout, saved HTTPS credentials for the host are also removed
+			After local logout, saved HTTPS credentials for the account are also removed
 			from Git credential helpers. If cleanup fails, the command prints a warning
 			but still succeeds.
 
@@ -189,7 +189,7 @@ func logoutRun(opts *LogoutOptions) error {
 
 	cs := opts.IO.ColorScheme()
 	credentialUpdater := &gitcredentials.Updater{GitClient: opts.GitClient}
-	if err := credentialUpdater.RejectExisting(hostname); err != nil {
+	if err := credentialUpdater.RejectExisting(hostname, username); err != nil {
 		fmt.Fprintf(opts.IO.ErrOut, "%s Failed to remove credentials from git credential helper: %v\n",
 			cs.WarningIcon(), err)
 	}
