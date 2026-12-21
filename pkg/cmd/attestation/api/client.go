@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -9,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cenkalti/backoff/v4"
+	"github.com/cenkalti/backoff/v7"
 	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/internal/safeurl"
 	ioconfig "github.com/cli/cli/v2/pkg/cmd/attestation/io"
@@ -150,13 +151,13 @@ func (c *LiveClient) getAttestations(params FetchParams) ([]*Attestation, error)
 
 	// if no attestation or less than limit, then keep fetching
 	for pageURL.String() != "" && len(attestations) < params.Limit {
-		err := backoff.Retry(func() error {
+		_, err := backoff.Retry(context.Background(), func() (struct{}, error) {
 			newURL, restErr := c.githubAPI.RESTWithNext(c.host, http.MethodGet, pageURL.String(), nil, &resp)
 			if restErr != nil {
 				if shouldRetry(restErr) {
-					return restErr
+					return struct{}{}, restErr
 				}
-				return backoff.Permanent(restErr)
+				return struct{}{}, backoff.Permanent(restErr)
 			}
 
 			pageURL = safeurl.NewImmutableSafeURL(newURL)
@@ -173,8 +174,9 @@ func (c *LiveClient) getAttestations(params FetchParams) ([]*Attestation, error)
 			}
 			attestations = append(attestations, resp.Attestations...)
 
-			return nil
-		}, backoff.WithMaxRetries(bo, 3))
+			return struct{}{}, nil
+		}, backoff.WithBackOff(bo), backoff.WithMaxTries(4), backoff.WithMaxElapsedTime(0))
+		err = backoff.LastError(err)
 
 		// bail if RESTWithNext errored out
 		if err != nil {
@@ -236,42 +238,43 @@ func (c *LiveClient) getBundle(url safeurl.SafeURL) (*bundle.Bundle, error) {
 
 	var sgBundle *bundle.Bundle
 	bo := backoff.NewConstantBackOff(getAttestationRetryInterval)
-	err := backoff.Retry(func() error {
+	_, err := backoff.Retry(context.Background(), func() (struct{}, error) {
 		resp, err := c.externalHttpClient.Get(url.String())
 		if err != nil {
-			return fmt.Errorf("request to fetch bundle from URL failed: %w", err)
+			return struct{}{}, fmt.Errorf("request to fetch bundle from URL failed: %w", err)
 		}
 
 		if resp.StatusCode >= 500 && resp.StatusCode <= 599 {
-			return fmt.Errorf("attestation bundle with URL %s returned status code %d", url.String(), resp.StatusCode)
+			return struct{}{}, fmt.Errorf("attestation bundle with URL %s returned status code %d", url.String(), resp.StatusCode)
 		}
 
 		defer resp.Body.Close()
 		body, err := io.ReadAll(resp.Body)
 		if err != nil {
-			return fmt.Errorf("failed to read blob storage response body: %w", err)
+			return struct{}{}, fmt.Errorf("failed to read blob storage response body: %w", err)
 		}
 
 		var out []byte
 		decompressed, err := snappy.Decode(out, body)
 		if err != nil {
-			return backoff.Permanent(fmt.Errorf("failed to decompress with snappy: %w", err))
+			return struct{}{}, backoff.Permanent(fmt.Errorf("failed to decompress with snappy: %w", err))
 		}
 
 		var pbBundle v1.Bundle
 		if err = protojson.Unmarshal(decompressed, &pbBundle); err != nil {
-			return backoff.Permanent(fmt.Errorf("failed to unmarshal to bundle: %w", err))
+			return struct{}{}, backoff.Permanent(fmt.Errorf("failed to unmarshal to bundle: %w", err))
 		}
 
 		c.logger.VerbosePrintf("Successfully fetched bundle\n\n")
 
 		sgBundle, err = bundle.NewBundle(&pbBundle)
 		if err != nil {
-			return backoff.Permanent(fmt.Errorf("failed to create new bundle: %w", err))
+			return struct{}{}, backoff.Permanent(fmt.Errorf("failed to create new bundle: %w", err))
 		}
 
-		return nil
-	}, backoff.WithMaxRetries(bo, 3))
+		return struct{}{}, nil
+	}, backoff.WithBackOff(bo), backoff.WithMaxTries(4), backoff.WithMaxElapsedTime(0))
+	err = backoff.LastError(err)
 
 	return sgBundle, err
 }
@@ -300,18 +303,19 @@ func (c *LiveClient) getTrustDomain(u safeurl.SafeURL) (string, error) {
 	var resp MetaResponse
 
 	bo := backoff.NewConstantBackOff(getAttestationRetryInterval)
-	err := backoff.Retry(func() error {
+	_, err := backoff.Retry(context.Background(), func() (struct{}, error) {
 		restErr := c.githubAPI.REST(c.host, http.MethodGet, u.String(), nil, &resp)
 		if restErr != nil {
 			if shouldRetry(restErr) {
-				return restErr
+				return struct{}{}, restErr
 			} else {
-				return backoff.Permanent(restErr)
+				return struct{}{}, backoff.Permanent(restErr)
 			}
 		}
 
-		return nil
-	}, backoff.WithMaxRetries(bo, 3))
+		return struct{}{}, nil
+	}, backoff.WithBackOff(bo), backoff.WithMaxTries(4), backoff.WithMaxElapsedTime(0))
+	err = backoff.LastError(err)
 
 	if err != nil {
 		return "", err

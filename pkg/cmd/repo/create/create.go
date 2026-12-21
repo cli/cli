@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/MakeNowJust/heredoc"
-	"github.com/cenkalti/backoff/v4"
+	"github.com/cenkalti/backoff/v7"
 	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/git"
 	"github.com/cli/cli/v2/internal/gh"
@@ -763,19 +763,21 @@ func cloneWithRetry(opts *CreateOptions, remoteURL, branch string) error {
 	}
 
 	ctx := context.Background()
-	return backoff.Retry(func() error {
+	_, err := backoff.Retry(ctx, func() (struct{}, error) {
 		stderr := &bytes.Buffer{}
 		_, err := opts.GitClient.Clone(ctx, remoteURL, args, git.WithStderr(stderr))
 
 		var execError errWithExitCode
 		if errors.As(err, &execError) && execError.ExitCode() == 128 {
-			return err
+			return struct{}{}, err
 		} else {
 			_, _ = io.Copy(opts.IO.ErrOut, stderr)
 		}
 
-		return backoff.Permanent(err)
-	}, backoff.WithContext(backoff.WithMaxRetries(opts.BackOff, 3), ctx))
+		return struct{}{}, backoff.Permanent(err)
+	}, backoff.WithBackOff(opts.BackOff), backoff.WithMaxTries(4), backoff.WithMaxElapsedTime(0))
+	err = backoff.LastError(err)
+	return err
 }
 
 func sourceInit(gitClient *git.Client, io *iostreams.IOStreams, remoteURL, baseRemote string) error {

@@ -8,19 +8,21 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/cenkalti/backoff/v4"
+	"github.com/cenkalti/backoff/v7"
 	"github.com/cli/cli/v2/internal/codespaces/api"
 	"github.com/cli/cli/v2/internal/codespaces/connection"
 )
 
 // codespaceStatePollingBackoff is the delay between state polls while waiting for codespaces to become
 // available. It's only exposed so that it can be shortened for testing, otherwise it should not be changed
-var codespaceStatePollingBackoff backoff.BackOff = backoff.NewExponentialBackOff(
-	backoff.WithInitialInterval(1*time.Second),
-	backoff.WithMultiplier(1.02),
-	backoff.WithMaxInterval(10*time.Second),
-	backoff.WithMaxElapsedTime(5*time.Minute),
-)
+var codespaceStatePollingBackoff backoff.BackOff = &backoff.ExponentialBackOff{
+	InitialInterval:     1 * time.Second,
+	RandomizationFactor: backoff.DefaultRandomizationFactor,
+	Multiplier:          1.02,
+	MaxInterval:         10 * time.Second,
+}
+
+const codespaceStatePollingTimeout = 5 * time.Minute
 
 func connectionReady(codespace *api.Codespace) bool {
 	// If the codespace is not available, it is not ready
@@ -86,19 +88,19 @@ func waitUntilCodespaceConnectionReady(ctx context.Context, progress progressInd
 	lastState := ""
 	firstRetry := true
 
-	err := backoff.Retry(func() error {
+	_, err := backoff.Retry(ctx, func() (struct{}, error) {
 		var err error
 		if firstRetry {
 			firstRetry = false
 		} else {
 			codespace, err = apiClient.GetCodespace(ctx, codespace.Name, true)
 			if err != nil {
-				return backoff.Permanent(fmt.Errorf("error getting codespace: %w", err))
+				return struct{}{}, backoff.Permanent(fmt.Errorf("error getting codespace: %w", err))
 			}
 		}
 
 		if connectionReady(codespace) {
-			return nil
+			return struct{}{}, nil
 		}
 
 		// Only react to changes in the state (so that we don't try to start the codespace twice)
@@ -106,21 +108,21 @@ func waitUntilCodespaceConnectionReady(ctx context.Context, progress progressInd
 			if codespace.State == api.CodespaceStateShutdown {
 				err = apiClient.StartCodespace(ctx, codespace.Name)
 				if err != nil {
-					return backoff.Permanent(fmt.Errorf("error starting codespace: %w", err))
+					return struct{}{}, backoff.Permanent(fmt.Errorf("error starting codespace: %w", err))
 				}
 			}
 		}
 
 		lastState = codespace.State
 
-		return &TimeoutError{message: "codespace not ready yet"}
-	}, backoff.WithContext(codespaceStatePollingBackoff, ctx))
+		return struct{}{}, &TimeoutError{message: "codespace not ready yet"}
+	}, backoff.WithBackOff(codespaceStatePollingBackoff), backoff.WithMaxElapsedTime(codespaceStatePollingTimeout))
 
 	if err != nil {
 		if _, ok := errors.AsType[*TimeoutError](err); ok {
 			return nil, errors.New("timed out while waiting for the codespace to start")
 		}
-
+		err = backoff.LastError(err)
 		return nil, err
 	}
 

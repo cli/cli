@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cenkalti/backoff/v4"
+	"github.com/cenkalti/backoff/v7"
 
 	"github.com/MakeNowJust/heredoc"
 	"github.com/cli/cli/v2/internal/gh"
@@ -35,7 +35,7 @@ type CreateOptions struct {
 
 	ProblemStatement     string
 	CustomAgent          string
-	BackOff              backoff.BackOff
+	RetryOptions         []backoff.RetryOption
 	BaseBranch           string
 	Prompter             prompter.Prompter
 	ProblemStatementFile string
@@ -176,7 +176,7 @@ func createRun(opts *CreateOptions) error {
 		return followLogs(opts, client, job.SessionID)
 	}
 
-	sessionURL, err := fetchJobSessionURL(ctx, client, repo, job, opts.BackOff)
+	sessionURL, err := fetchJobSessionURL(ctx, client, repo, job, opts.RetryOptions)
 	opts.IO.StopProgressIndicator()
 
 	if sessionURL != "" {
@@ -206,23 +206,22 @@ func agentSessionWebURL(repo ghrepo.Interface, j *capi.Job) string {
 
 // fetchJobSessionURL tries to return the agent session URL for a job. If the pull
 // request is not yet available, ("", nil) is returned.
-func fetchJobSessionURL(ctx context.Context, client capi.CapiClient, repo ghrepo.Interface, job *capi.Job, bo backoff.BackOff) (string, error) {
+func fetchJobSessionURL(ctx context.Context, client capi.CapiClient, repo ghrepo.Interface, job *capi.Job, retryOpts []backoff.RetryOption) (string, error) {
 	if job.PullRequest != nil && job.PullRequest.Number > 0 {
 		// Return the agent session URL if we happen to get it.
 		// Right now, this never happens.
 		return agentSessionWebURL(repo, job), nil
 	}
 
-	if bo == nil {
-		bo = backoff.NewExponentialBackOff(
-			backoff.WithMaxElapsedTime(10*time.Second),
-			backoff.WithInitialInterval(300*time.Millisecond),
-			backoff.WithMaxInterval(10*time.Second),
-			backoff.WithMultiplier(1.5),
-		)
+	if retryOpts == nil {
+		bo := backoff.NewExponentialBackOff()
+		bo.InitialInterval = 300 * time.Millisecond
+		bo.MaxInterval = 10 * time.Second
+		bo.Multiplier = 1.5
+		retryOpts = []backoff.RetryOption{backoff.WithBackOff(bo), backoff.WithMaxElapsedTime(10 * time.Second)}
 	}
 
-	jobWithPR, err := fetchJobWithBackoff(ctx, client, repo, job.ID, bo)
+	jobWithPR, err := fetchJobWithBackoff(ctx, client, repo, job.ID, retryOpts)
 	if jobWithPR != nil {
 		return agentSessionWebURL(repo, jobWithPR), nil
 	}
@@ -232,29 +231,30 @@ func fetchJobSessionURL(ctx context.Context, client capi.CapiClient, repo ghrepo
 // fetchJobWithBackoff polls the job resource until a PR number is present or the overall
 // timeout elapses. It returns the updated Job on success, (nil, nil) on timeout,
 // and (nil, error) only for non-retryable failures.
-func fetchJobWithBackoff(ctx context.Context, client capi.CapiClient, repo ghrepo.Interface, jobID string, bo backoff.BackOff) (*capi.Job, error) {
+func fetchJobWithBackoff(ctx context.Context, client capi.CapiClient, repo ghrepo.Interface, jobID string, retryOpts []backoff.RetryOption) (*capi.Job, error) {
 	// sentinel error to signal timeout
 	var errPRNotReady = errors.New("job not ready")
 
 	var result *capi.Job
-	retryErr := backoff.Retry(func() error {
+	_, retryErr := backoff.Retry(ctx, func() (struct{}, error) {
 		j, err := client.GetJob(ctx, repo.RepoOwner(), repo.RepoName(), jobID)
 		if err != nil {
 			// Do not retry on GetJob errors; surface immediately.
-			return backoff.Permanent(err)
+			return struct{}{}, backoff.Permanent(err)
 		}
 		if j.PullRequest != nil && j.PullRequest.Number > 0 {
 			result = j
-			return nil
+			return struct{}{}, nil
 		}
-		return errPRNotReady
-	}, backoff.WithContext(bo, ctx))
+		return struct{}{}, errPRNotReady
+	}, retryOpts...)
 
 	if retryErr != nil {
 		if errors.Is(retryErr, errPRNotReady) {
 			// Timed out
 			return nil, nil
 		}
+		retryErr = backoff.LastError(retryErr)
 		return nil, retryErr
 	}
 	return result, nil
