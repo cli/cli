@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	"github.com/cli/cli/v2/internal/skills/source"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 )
 
 const delimiter = "---"
