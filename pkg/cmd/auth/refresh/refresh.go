@@ -79,6 +79,7 @@ func NewCmdRefresh(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder,
 			If you have multiple accounts in %[1]sgh auth status%[1]s and want to refresh the credentials for an
 			inactive account, you will have to use %[1]sgh auth switch%[1]s to that account first before using
 			this command, and then switch back when you are done.
+			Other accounts' saved Git credentials are left unchanged.
 
 			Use %[1]s--expiring%[1]s to prefer expiring credentials that gh refreshes automatically, or
 			%[1]s--expiring=false%[1]s to prefer a non-expiring token. This is a preference, not a guarantee:

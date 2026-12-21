@@ -2,7 +2,9 @@ package refresh
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -11,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cli/cli/v2/git"
 	"github.com/cli/cli/v2/internal/authflow"
 	"github.com/cli/cli/v2/internal/config"
 	"github.com/cli/cli/v2/internal/gh"
@@ -271,6 +274,8 @@ func Test_refreshRun(t *testing.T) {
 		wantStoredRefreshToken string
 		wantStderrContains     string
 		wantStderrOmits        string
+		gitCredentials         string
+		wantGitCredentials     []string
 	}{
 		{
 			name:    "no hosts configured",
@@ -731,6 +736,69 @@ func Test_refreshRun(t *testing.T) {
 			wantStderrOmits:        "Could not read the current token's scopes",
 		},
 		{
+			name:     "updates only the active account's Git credential",
+			cfgHosts: []string{"github.com"},
+			opts: &RefreshOptions{
+				Hostname:    "github.com",
+				Interactive: true,
+			},
+			prompterStubs: func(pm *prompter.PrompterMock) {
+				pm.ConfirmFunc = func(_ string, _ bool) (bool, error) {
+					return true, nil
+				}
+			},
+			gitCredentials: "https://test-user:old-token@github.com\n" +
+				"https://hubot:hubot-token@github.com\n",
+			wantGitCredentials: []string{
+				"https://test-user:xyz456@github.com",
+				"https://hubot:hubot-token@github.com",
+			},
+			wantAuthArgs: authArgs{
+				hostname:      "github.com",
+				scopes:        []string{"workflow"},
+				interactive:   true,
+				secureStorage: true,
+				clipboard:     true,
+			},
+		},
+		{
+			name:     "declining helper setup removes only the refreshed account's Git credential",
+			cfgHosts: []string{"enterprise.example.com"},
+			opts: &RefreshOptions{
+				Hostname:    "enterprise.example.com",
+				Interactive: true,
+				Expiring:    new(true),
+			},
+			prompterStubs: func(pm *prompter.PrompterMock) {
+				pm.ConfirmFunc = func(prompt string, _ bool) (bool, error) {
+					return prompt == "Authenticate Git with your GitHub credentials?", nil
+				}
+			},
+			authOut: authOut{
+				username:    "test-user",
+				token:       "gho_new",
+				refreshable: &gh.Credential{Token: "gho_new", RefreshToken: "ghr_new"},
+			},
+			gitCredentials: "https://test-user:old-token@enterprise.example.com\n" +
+				"https://hubot:hubot-token@enterprise.example.com\n" +
+				"https://test-user:other-host-token@github.com\n",
+			wantGitCredentials: []string{
+				"https://hubot:hubot-token@enterprise.example.com",
+				"https://test-user:other-host-token@github.com",
+			},
+			wantAuthArgs: authArgs{
+				hostname:      "enterprise.example.com",
+				scopes:        []string{"workflow"},
+				interactive:   true,
+				secureStorage: true,
+				clipboard:     true,
+				expiring:      true,
+			},
+			wantStoredToken:        "gho_new",
+			wantStoredRefreshToken: "ghr_new",
+			wantStderrContains:     "the new credential was not stored in it",
+		},
+		{
 			name: "errors when active user does not match user returned by auth flow",
 			cfgHosts: []string{
 				"github.com",
@@ -773,6 +841,10 @@ func Test_refreshRun(t *testing.T) {
 				cfg.Set("", "expiring_credentials", tt.expiringCredentialsCfg)
 			}
 			for _, hostname := range tt.cfgHosts {
+				if tt.gitCredentials != "" {
+					_, err := cfg.Authentication().Login(hostname, "hubot", "hubot-token", "https", false)
+					require.NoError(t, err)
+				}
 				switch {
 				case tt.cfgRefreshableExpired:
 					// Store a refreshable credential whose access token has already expired and wire the refresher the
@@ -797,7 +869,7 @@ func Test_refreshRun(t *testing.T) {
 				return cfg, nil
 			}
 
-			ios, _, _, stderr := iostreams.Test()
+			ios, _, stdout, stderr := iostreams.Test()
 			ios.SetStdinTTY(!tt.nontty)
 			ios.SetStdoutTTY(!tt.nontty)
 			tt.opts.IO = ios
@@ -834,9 +906,23 @@ func Test_refreshRun(t *testing.T) {
 
 			// Helper detection now runs for every refresh, so provide a fake helper config to keep the read hermetic
 			// instead of shelling out to git.
-			tt.opts.helperConfig = &gitcredentials.FakeHelperConfig{
+			helperConfig := &gitcredentials.FakeHelperConfig{
 				SelfExecutablePath: "/path/to/gh",
 				Helpers:            map[string]gitcredentials.Helper{},
+			}
+			tt.opts.helperConfig = helperConfig
+			var credentialsFile string
+			if tt.gitCredentials != "" {
+				git.IsolateConfig(t)
+				t.Chdir(t.TempDir())
+				credentialsFile = filepath.Join(t.TempDir(), "credentials")
+				require.NoError(t, os.WriteFile(credentialsFile, []byte(tt.gitCredentials), 0600))
+				tt.opts.GitClient = &git.Client{}
+				cmd, err := tt.opts.GitClient.Command(context.Background(), "config", "--global", "credential.helper",
+					fmt.Sprintf("store --file=%q", filepath.ToSlash(credentialsFile)))
+				require.NoError(t, err)
+				require.NoError(t, cmd.Run())
+				helperConfig.Helpers["credential.helper"] = gitcredentials.Helper{Cmd: "store"}
 			}
 
 			err := refreshRun(tt.opts)
@@ -846,6 +932,7 @@ func Test_refreshRun(t *testing.T) {
 			}
 
 			require.NoError(t, err)
+			require.Empty(t, stdout.String())
 
 			require.Equal(t, tt.wantAuthArgs.hostname, aa.hostname)
 			require.Equal(t, tt.wantAuthArgs.scopes, aa.scopes)
@@ -863,6 +950,14 @@ func Test_refreshRun(t *testing.T) {
 			}
 			require.Equal(t, wantStoredToken, activeToken)
 			require.Equal(t, tt.wantStoredRefreshToken, authCfg.ActiveToken(aa.hostname).RefreshToken)
+			if credentialsFile != "" {
+				got, err := os.ReadFile(credentialsFile)
+				require.NoError(t, err)
+				require.ElementsMatch(t, tt.wantGitCredentials, strings.Fields(string(got)))
+				otherCredential, err := authCfg.TokenForUser(aa.hostname, "hubot")
+				require.NoError(t, err)
+				require.Equal(t, "hubot-token", otherCredential.Token)
+			}
 
 			if tt.wantStderrContains != "" {
 				require.Contains(t, stderr.String(), tt.wantStderrContains)
