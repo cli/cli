@@ -519,6 +519,38 @@ func Test_createRun(t *testing.T) {
 			wantsStderr: "Opening https://github.com/OWNER/REPO/issues/new in your browser.\n",
 		},
 		{
+			name: "cross-owner project",
+			opts: CreateOptions{
+				Detector: &fd.EnabledDetectorMock{},
+				WebMode:  true,
+				Projects: []string{"Monalisa"},
+			},
+			httpStubs: func(t *testing.T, r *httpmock.Registry) {
+				r.Register(
+					httpmock.GraphQL(`query RepositoryProjectList\b`),
+					httpmock.StringResponse(`{ "data": { "repository": { "projects": { "nodes": [], "pageInfo": { "hasNextPage": false } } } } }`))
+				r.Register(
+					httpmock.GraphQL(`query OrganizationProjectList\b`),
+					httpmock.StringResponse(`{ "data": { "organization": { "projects": { "nodes": [], "pageInfo": { "hasNextPage": false } } } } }`))
+				r.Register(
+					httpmock.GraphQL(`query RepositoryProjectV2List\b`),
+					httpmock.StringResponse(`{ "data": { "repository": { "projectsV2": { "nodes": [], "pageInfo": { "hasNextPage": false } } } } }`))
+				r.Register(
+					httpmock.GraphQL(`query OrganizationProjectV2List\b`),
+					httpmock.StringResponse(`{ "data": { "organization": { "projectsV2": { "nodes": [], "pageInfo": { "hasNextPage": false } } } } }`))
+				r.Register(
+					httpmock.GraphQL(`query UserProjectV2List\b`),
+					httpmock.StringResponse(`
+					{ "data": { "viewer": { "projectsV2": {
+						"nodes": [
+							{ "title": "Monalisa", "id": "MONALISAID", "resourcePath": "/users/MONALISA/projects/1" }
+						],
+						"pageInfo": { "hasNextPage": false }
+					} } } }`))
+			},
+			wantsErr: `cannot add to project "MONALISA/1" with --web: project owner "MONALISA" does not match repository owner "OWNER"; omit --web to add it via the CLI`,
+		},
+		{
 			name: "has templates",
 			opts: CreateOptions{
 				Detector: &fd.EnabledDetectorMock{},
@@ -1472,6 +1504,7 @@ func Test_createRun(t *testing.T) {
 				require.NoError(t, err)
 			} else {
 				assert.EqualError(t, err, tt.wantsErr)
+				browser.Verify(t, tt.wantsBrowse)
 				return
 			}
 

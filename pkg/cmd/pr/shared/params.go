@@ -41,6 +41,12 @@ func WithPrAndIssueQueryParams(client *api.Client, baseRepo ghrepo.Interface, ba
 		if err != nil {
 			return "", fmt.Errorf("could not add to project: %w", err)
 		}
+		for _, projectPath := range projectPaths {
+			owner, _, _ := strings.Cut(projectPath, "/")
+			if !strings.EqualFold(owner, baseRepo.RepoOwner()) {
+				return "", fmt.Errorf("cannot add to project %q with --web: project owner %q does not match repository owner %q; omit --web to add it via the CLI", projectPath, owner, baseRepo.RepoOwner())
+			}
+		}
 		q.Set("projects", strings.Join(projectPaths, ","))
 	}
 	if len(state.Milestones) > 0 {

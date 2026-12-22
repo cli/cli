@@ -1193,7 +1193,59 @@ func Test_createRun(t *testing.T) {
 				}
 			},
 			expectedErrOut: "Opening https://github.com/OWNER/REPO/compare/master...feature in your browser.\n",
-			expectedBrowse: "https://github.com/OWNER/REPO/compare/master...feature?body=&expand=1&projects=ORG%2F1",
+			expectedBrowse: "https://github.com/OWNER/REPO/compare/master...feature?body=&expand=1&projects=OWNER%2F1",
+		},
+		{
+			name: "web cross-owner project",
+			tty:  true,
+			setup: func(opts *CreateOptions, t *testing.T) func() {
+				opts.WebMode = true
+				opts.Projects = []string{"Personal"}
+				return func() {}
+			},
+			httpStubs: func(reg *httpmock.Registry, t *testing.T) {
+				reg.StubRepoResponse("OWNER", "REPO")
+				reg.Register(
+					httpmock.GraphQL(`query UserCurrent\b`),
+					httpmock.StringResponse(`{"data": {"viewer": {"login": "otheruser"} } }`))
+				reg.Register(
+					httpmock.GraphQL(`query RepositoryProjectList\b`),
+					httpmock.StringResponse(`{ "data": { "repository": { "projects": { "nodes": [], "pageInfo": { "hasNextPage": false } } } } }`))
+				reg.Register(
+					httpmock.GraphQL(`query RepositoryProjectV2List\b`),
+					httpmock.StringResponse(`{ "data": { "repository": { "projectsV2": { "nodes": [], "pageInfo": { "hasNextPage": false } } } } }`))
+				reg.Register(
+					httpmock.GraphQL(`query OrganizationProjectList\b`),
+					httpmock.StringResponse(`{ "data": { "organization": { "projects": { "nodes": [], "pageInfo": { "hasNextPage": false } } } } }`))
+				reg.Register(
+					httpmock.GraphQL(`query OrganizationProjectV2List\b`),
+					httpmock.StringResponse(`{ "data": { "organization": { "projectsV2": { "nodes": [], "pageInfo": { "hasNextPage": false } } } } }`))
+				reg.Register(
+					httpmock.GraphQL(`query UserProjectV2List\b`),
+					httpmock.StringResponse(`{ "data": { "viewer": { "projectsV2": {
+						"nodes": [
+							{ "title": "Personal", "id": "PERSONALID", "resourcePath": "/users/otheruser/projects/5" }
+						],
+						"pageInfo": { "hasNextPage": false }
+					} } } }`))
+			},
+			cmdStubs: func(cs *run.CommandStubber) {
+				cs.Register(`git( .+)? log( .+)? origin/master\.\.\.feature`, 0, "")
+				cs.Register("git rev-parse --symbolic-full-name feature@{push}", 0, "refs/remotes/origin/feature")
+				cs.Register(`git show-ref --verify -- HEAD refs/remotes/origin/feature`, 1, "")
+				cs.Register(`git show-ref --verify -- HEAD refs/remotes/origin/feature`, 1, "")
+				cs.Register(`git push --set-upstream origin HEAD:refs/heads/feature`, 0, "")
+			},
+			promptStubs: func(pm *prompter.PrompterMock) {
+				pm.SelectFunc = func(p, _ string, opts []string) (int, error) {
+					if p == "Where should we push the 'feature' branch?" {
+						return 0, nil
+					} else {
+						return -1, prompter.NoSuchPromptErr(p)
+					}
+				}
+			},
+			wantErr: `cannot add to project "otheruser/5" with --web: project owner "otheruser" does not match repository owner "OWNER"; omit --web to add it via the CLI`,
 		},
 		{
 			name: "draft",
@@ -2103,6 +2155,7 @@ func Test_createRun(t *testing.T) {
 				if tt.expectedOut != "" {
 					assert.Equal(t, tt.expectedOut, output.String())
 				}
+				browser.Verify(t, tt.expectedBrowse)
 			} else {
 				assert.NoError(t, err)
 				if tt.expectedOut != "" {
@@ -3045,7 +3098,7 @@ func mockRetrieveProjects(_ *testing.T, reg *httpmock.Registry) {
 		httpmock.StringResponse(`
 				{ "data": { "organization": { "projects": {
 					"nodes": [
-						{ "name": "Triage", "id": "TRIAGEID", "resourcePath": "/orgs/ORG/projects/1" }
+						{ "name": "Triage", "id": "TRIAGEID", "resourcePath": "/orgs/OWNER/projects/1" }
 					],
 					"pageInfo": { "hasNextPage": false }
 				} } } }
@@ -3055,7 +3108,7 @@ func mockRetrieveProjects(_ *testing.T, reg *httpmock.Registry) {
 		httpmock.StringResponse(`
 				{ "data": { "organization": { "projectsV2": {
 					"nodes": [
-						{ "title": "TriageV2", "id": "TRIAGEV2ID", "resourcePath": "/orgs/ORG/projects/2" }
+						{ "title": "TriageV2", "id": "TRIAGEV2ID", "resourcePath": "/orgs/OWNER/projects/2" }
 					],
 					"pageInfo": { "hasNextPage": false }
 				} } } }

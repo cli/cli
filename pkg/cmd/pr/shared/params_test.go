@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/cli/cli/v2/api"
@@ -508,7 +509,7 @@ func TestWithPrAndIssueQueryParamsProjectsV1Deprecation(t *testing.T) {
 			httpmock.StringResponse(`
 		{ "data": { "organization": { "projects": {
 			"nodes": [
-				{ "name": "Triage", "id": "TRIAGEID", "resourcePath": "/orgs/ORG/projects/1"  }
+				{ "name": "Triage", "id": "TRIAGEID", "resourcePath": "/orgs/OWNER/projects/1"  }
 			],
 			"pageInfo": { "hasNextPage": false }
 		} } } }
@@ -555,7 +556,7 @@ func TestWithPrAndIssueQueryParamsProjectsV1Deprecation(t *testing.T) {
 		require.Equal(
 			t,
 			url.Query().Get("projects"),
-			"ORG/1",
+			"OWNER/1",
 		)
 	})
 
@@ -589,7 +590,7 @@ func TestWithPrAndIssueQueryParamsProjectsV1Deprecation(t *testing.T) {
 			httpmock.StringResponse(`
 		{ "data": { "organization": { "projectsV2": {
 			"nodes": [
-				{ "title": "TriageV2", "id": "TRIAGEV2ID", "resourcePath": "/orgs/ORG/projects/2"  }
+				{ "title": "TriageV2", "id": "TRIAGEV2ID", "resourcePath": "/orgs/OWNER/projects/2"  }
 			],
 			"pageInfo": { "hasNextPage": false }
 		} } } }
@@ -620,7 +621,214 @@ func TestWithPrAndIssueQueryParamsProjectsV1Deprecation(t *testing.T) {
 		require.Equal(
 			t,
 			url.Query().Get("projects"),
-			"ORG/2",
+			"OWNER/2",
 		)
 	})
+}
+
+func TestWithPrAndIssueQueryParamsProjectOwnership(t *testing.T) {
+	tests := []struct {
+		name             string
+		repo             string
+		projectTitle     string
+		orgProjectsResp  string
+		repoProjectsResp string
+		userProjectsResp string
+		wantProjects     string
+		wantErr          string
+	}{
+		{
+			name:         "rejects personal project for org repo",
+			repo:         "my-org/repo",
+			projectTitle: "my-project",
+			orgProjectsResp: `{ "data": { "organization": { "projectsV2": {
+				"nodes": [],
+				"pageInfo": { "hasNextPage": false }
+			} } } }`,
+			repoProjectsResp: `{ "data": { "repository": { "projectsV2": {
+				"nodes": [],
+				"pageInfo": { "hasNextPage": false }
+			} } } }`,
+			userProjectsResp: `{ "data": { "viewer": { "projectsV2": {
+				"nodes": [
+					{ "title": "my-project", "id": "PROJID", "resourcePath": "/users/williammartin/projects/5" }
+				],
+				"pageInfo": { "hasNextPage": false }
+			} } } }`,
+			wantErr: `cannot add to project "williammartin/5" with --web: project owner "williammartin" does not match repository owner "my-org"; omit --web to add it via the CLI`,
+		},
+		{
+			name:         "allows same-owner org project",
+			repo:         "my-org/repo",
+			projectTitle: "Roadmap",
+			orgProjectsResp: `{ "data": { "organization": { "projectsV2": {
+				"nodes": [
+					{ "title": "Roadmap", "id": "PROJID", "resourcePath": "/orgs/my-org/projects/2" }
+				],
+				"pageInfo": { "hasNextPage": false }
+			} } } }`,
+			repoProjectsResp: `{ "data": { "repository": { "projectsV2": {
+				"nodes": [],
+				"pageInfo": { "hasNextPage": false }
+			} } } }`,
+			userProjectsResp: `{ "data": { "viewer": { "projectsV2": {
+				"nodes": [],
+				"pageInfo": { "hasNextPage": false }
+			} } } }`,
+			wantProjects: "my-org/2",
+		},
+		{
+			name:         "allows repo-owned project",
+			repo:         "my-org/repo",
+			projectTitle: "Backlog",
+			orgProjectsResp: `{ "data": { "organization": { "projectsV2": {
+				"nodes": [],
+				"pageInfo": { "hasNextPage": false }
+			} } } }`,
+			repoProjectsResp: `{ "data": { "repository": { "projectsV2": {
+				"nodes": [
+					{ "title": "Backlog", "id": "PROJID", "resourcePath": "/my-org/repo/projects/4" }
+				],
+				"pageInfo": { "hasNextPage": false }
+			} } } }`,
+			userProjectsResp: `{ "data": { "viewer": { "projectsV2": {
+				"nodes": [],
+				"pageInfo": { "hasNextPage": false }
+			} } } }`,
+			wantProjects: "my-org/repo/4",
+		},
+		{
+			name:         "matches owner case-insensitively",
+			repo:         "My-Org/repo",
+			projectTitle: "Triage",
+			orgProjectsResp: `{ "data": { "organization": { "projectsV2": {
+				"nodes": [
+					{ "title": "Triage", "id": "PROJID", "resourcePath": "/orgs/my-org/projects/1" }
+				],
+				"pageInfo": { "hasNextPage": false }
+			} } } }`,
+			repoProjectsResp: `{ "data": { "repository": { "projectsV2": {
+				"nodes": [],
+				"pageInfo": { "hasNextPage": false }
+			} } } }`,
+			userProjectsResp: `{ "data": { "viewer": { "projectsV2": {
+				"nodes": [],
+				"pageInfo": { "hasNextPage": false }
+			} } } }`,
+			wantProjects: "my-org/1",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reg := &httpmock.Registry{}
+			client := api.NewClientFromHTTP(&http.Client{
+				Transport: reg,
+			})
+
+			repo, err := ghrepo.FromFullName(tt.repo)
+			require.NoError(t, err)
+
+			reg.Register(
+				httpmock.GraphQL(`query RepositoryProjectV2List\b`),
+				httpmock.StringResponse(tt.repoProjectsResp),
+			)
+			reg.Register(
+				httpmock.GraphQL(`query OrganizationProjectV2List\b`),
+				httpmock.StringResponse(tt.orgProjectsResp),
+			)
+			reg.Register(
+				httpmock.GraphQL(`query UserProjectV2List\b`),
+				httpmock.StringResponse(tt.userProjectsResp),
+			)
+
+			u, err := WithPrAndIssueQueryParams(
+				client,
+				repo,
+				"http://example.com/hey",
+				IssueMetadataState{
+					ProjectTitles: []string{tt.projectTitle},
+				},
+				gh.ProjectsV1Unsupported,
+			)
+			if tt.wantErr != "" {
+				require.EqualError(t, err, tt.wantErr)
+				return
+			}
+
+			require.NoError(t, err)
+			parsed, err := url.Parse(u)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantProjects, parsed.Query().Get("projects"))
+		})
+	}
+}
+
+func TestWithPrAndIssueQueryParamsProjectOwnershipMixedV1V2(t *testing.T) {
+	orders := [][]string{
+		{"V2CrossOwner", "V1SameOwner"},
+		{"V1SameOwner", "V2CrossOwner"},
+	}
+
+	for _, titles := range orders {
+		t.Run(strings.Join(titles, "_then_"), func(t *testing.T) {
+			reg := &httpmock.Registry{}
+			client := api.NewClientFromHTTP(&http.Client{
+				Transport: reg,
+			})
+
+			repo, err := ghrepo.FromFullName("my-org/repo")
+			require.NoError(t, err)
+
+			reg.Register(
+				httpmock.GraphQL(`query RepositoryProjectList\b`),
+				httpmock.StringResponse(`{ "data": { "repository": { "projects": {
+					"nodes": [],
+					"pageInfo": { "hasNextPage": false }
+				} } } }`))
+			reg.Register(
+				httpmock.GraphQL(`query OrganizationProjectList\b`),
+				httpmock.StringResponse(`{ "data": { "organization": { "projects": {
+					"nodes": [
+						{ "name": "V1SameOwner", "id": "V1ID", "resourcePath": "/orgs/my-org/projects/1" }
+					],
+					"pageInfo": { "hasNextPage": false }
+				} } } }`))
+			reg.Register(
+				httpmock.GraphQL(`query RepositoryProjectV2List\b`),
+				httpmock.StringResponse(`{ "data": { "repository": { "projectsV2": {
+					"nodes": [],
+					"pageInfo": { "hasNextPage": false }
+				} } } }`))
+			reg.Register(
+				httpmock.GraphQL(`query OrganizationProjectV2List\b`),
+				httpmock.StringResponse(`{ "data": { "organization": { "projectsV2": {
+					"nodes": [],
+					"pageInfo": { "hasNextPage": false }
+				} } } }`))
+			reg.Register(
+				httpmock.GraphQL(`query UserProjectV2List\b`),
+				httpmock.StringResponse(`{ "data": { "viewer": { "projectsV2": {
+					"nodes": [
+						{ "title": "V2CrossOwner", "id": "V2ID", "resourcePath": "/users/williammartin/projects/5" }
+					],
+					"pageInfo": { "hasNextPage": false }
+				} } } }`))
+
+			_, err = WithPrAndIssueQueryParams(
+				client,
+				repo,
+				"http://example.com/hey",
+				IssueMetadataState{
+					ProjectTitles: titles,
+				},
+				gh.ProjectsV1Supported,
+			)
+			require.EqualError(
+				t,
+				err,
+				`cannot add to project "williammartin/5" with --web: project owner "williammartin" does not match repository owner "my-org"; omit --web to add it via the CLI`,
+			)
+		})
+	}
 }
