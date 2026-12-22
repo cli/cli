@@ -59,10 +59,11 @@ func TestSetsCorrectCommandInGitConfig(t *testing.T) {
 
 func TestHelperIsOurs(t *testing.T) {
 	tests := []struct {
-		name        string
-		cmd         string
-		want        bool
-		windowsOnly bool
+		name           string
+		cmd            string
+		want           bool
+		windowsOnly    bool
+		nonWindowsOnly bool
 	}{
 		{
 			name: "blank",
@@ -95,11 +96,42 @@ func TestHelperIsOurs(t *testing.T) {
 			want:        true,
 			windowsOnly: true,
 		},
+		{
+			name: "ours without bang, absolute path",
+			cmd:  "/path/to/gh auth git-credential",
+			want: true,
+		},
+		{
+			name: "not ours without bang, relative path",
+			cmd:  "path/to/gh auth git-credential",
+			want: false,
+		},
+		{
+			name:        "ours without bang, drive path on Windows",
+			cmd:         "C:/path/to/gh.exe auth git-credential",
+			want:        true,
+			windowsOnly: true,
+		},
+		{
+			name:           "not ours without bang, drive path on non-Windows",
+			cmd:            "C:/path/to/gh.exe auth git-credential",
+			want:           false,
+			nonWindowsOnly: true,
+		},
+		{
+			// Git treats this as absolute on Windows, but we deliberately ignore it until we know it's really needed.
+			name: "not ours without bang, drive relative path",
+			cmd:  "C:gh.exe auth git-credential",
+			want: false,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			if tt.windowsOnly && runtime.GOOS != "windows" {
 				t.Skip("skipping test on non-Windows platform")
+			}
+			if tt.nonWindowsOnly && runtime.GOOS == "windows" {
+				t.Skip("skipping test on Windows platform")
 			}
 
 			h := gitcredentials.Helper{Cmd: tt.cmd}

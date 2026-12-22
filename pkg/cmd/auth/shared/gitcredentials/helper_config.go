@@ -76,16 +76,35 @@ func (h Helper) IsConfigured() bool {
 
 // IsOurs returns true if the helper command is the GitHub CLI credential helper
 func (h Helper) IsOurs() bool {
-	if !strings.HasPrefix(h.Cmd, "!") {
+	// Git runs a helper value as a shell command if it starts with "!" or is an absolute path. Otherwise, it runs
+	// git-credential-<value>, which cannot be us.
+	cmdLine := h.Cmd
+	if strings.HasPrefix(cmdLine, "!") {
+		cmdLine = cmdLine[1:]
+	} else if !isGitAbsolutePath(cmdLine) {
 		return false
 	}
 
-	args, err := shlex.Split(h.Cmd[1:])
+	args, err := shlex.Split(cmdLine)
 	if err != nil || len(args) == 0 {
 		return false
 	}
 
 	return strings.TrimSuffix(filepath.Base(args[0]), ".exe") == "gh"
+}
+
+// isGitAbsolutePath reports whether p is in a common absolute path form that git runs as a command line.
+//
+// When gh configures the helper itself, the value always starts with "!" followed by the path to the gh executable,
+// so it never gets here. This is for users who configured gh as their helper by hand, possibly in a form we would not
+// write ourselves. Git still runs gh for them, so we should treat it as ours rather than ask them to replace a working
+// setup.
+func isGitAbsolutePath(p string) bool {
+	// On Windows, filepath.IsAbs rejects paths without a drive or UNC volume, but git accepts them. Git for Windows
+	// runs helpers through its MSYS shell, so a leading "/", as in "/c/Users/...", is the only such form that works
+	// there. We deliberately skip the rarer forms git also accepts, such as "C:gh.exe" or a leading "\", which the
+	// shell would mangle anyway.
+	return filepath.IsAbs(p) || strings.HasPrefix(p, "/")
 }
 
 // ConfiguredHelper returns the configured git credential helper for a given hostname.
