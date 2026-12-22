@@ -3,7 +3,6 @@ package gitcredentials_test
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,14 +16,16 @@ import (
 
 func configureStoreCredentialHelper(t *testing.T) string {
 	t.Helper()
-	t.Chdir(t.TempDir())
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("GIT_CEILING_DIRECTORIES", filepath.Dir(dir))
 	t.Setenv("GIT_TERMINAL_PROMPT", "0")
 	t.Setenv("GIT_ASKPASS", "")
 	t.Setenv("SSH_ASKPASS", "")
-	tmpCredentialsFile := filepath.Join(t.TempDir(), "credentials")
+	tmpCredentialsFile := filepath.Join(dir, "credentials")
 
 	gc := &git.Client{}
-	cmd, err := gc.Command(context.Background(), "config", "--global", "--add", "credential.helper", fmt.Sprintf("store --file=%q", filepath.ToSlash(tmpCredentialsFile)))
+	cmd, err := gc.Command(context.Background(), "config", "--global", "--add", "credential.helper", "store --file=credentials")
 	require.NoError(t, err)
 	require.NoError(t, cmd.Run())
 	return tmpCredentialsFile

@@ -1138,12 +1138,14 @@ func Test_loginRun_Survey(t *testing.T) {
 			var credentialsFile string
 			if tt.gitCredentials != "" {
 				git.IsolateConfig(t)
-				t.Chdir(t.TempDir())
-				credentialsFile = filepath.Join(t.TempDir(), "credentials")
+				dir := t.TempDir()
+				t.Chdir(dir)
+				t.Setenv("GIT_CEILING_DIRECTORIES", filepath.Dir(dir))
+				credentialsFile = filepath.Join(dir, "credentials")
 				require.NoError(t, os.WriteFile(credentialsFile, []byte(tt.gitCredentials), 0600))
 				tt.opts.GitClient = &git.Client{}
 				cmd, err := tt.opts.GitClient.Command(context.Background(), "config", "--global", "credential.helper",
-					fmt.Sprintf("store --file=%q", filepath.ToSlash(credentialsFile)))
+					"store --file=credentials")
 				require.NoError(t, err)
 				require.NoError(t, cmd.Run())
 				helperConfig.Helpers["credential.helper"] = gitcredentials.Helper{Cmd: "store"}
