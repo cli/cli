@@ -128,6 +128,7 @@ safe-outputs:
       - priority-2
       - priority-3
       - enhancement
+      - new-arch
       - more-info-needed
       - unable-to-reproduce
       - off-topic
@@ -512,6 +513,12 @@ specific matching `gh-*` command label as one of the labels. Apply at most one
 command label, choosing the primary affected command when several are mentioned. The
 command label counts toward the existing three-label maximum; do not omit it merely to
 leave an unused slot.
+
+When an issue requests `gh` build support for an additional operating system or CPU
+architecture, include `new-arch`. Source-build-only support also qualifies.
+Do not apply it to requests limited to packaging changes or bug fixes on existing
+build targets. The label categorizes the request; it does not mean the target is
+accepted for support.
 
 Submit label decisions before `publish_triage`. Its **Label reasoning** artifact
 is generated from these same reasons and confidence values. Do not repeat them in
