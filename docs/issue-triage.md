@@ -32,7 +32,7 @@ The publisher accepts either form and rejects `suggest: true`.
 Native label updates disable issue intents and use REST with label name strings.
 Rationale and confidence remain in **Label reasoning**, not GitHub's issue-intent
 metadata.
-The existing allowlist and three-label maximum are unchanged. A matching `gh-*`
+The workflow applies at most three labels from its allowlist. A matching `gh-*`
 command-family label still counts toward that maximum.
 
 Existing label-driven actions remain active. `invalid` and `off-topic` close
@@ -52,6 +52,11 @@ If the behavior is supported, give a short verified answer rather than applying
 `enhancement` for it. If a gap remains, check that gap for duplicates and label
 only genuinely new work. Ask for clarification only when it would help identify
 the gap. Do not promise implementation.
+
+Requests for `gh` build support on another operating system or CPU architecture
+also receive `new-arch`, including source-build-only support. Packaging-only
+changes and bugs on existing targets do not qualify. The label does not mean
+the target has been accepted for support.
 
 Keep the checked version or ref and supporting evidence in **Investigation notes**.
 If the remaining gap is a confirmed duplicate, put the evidence in **Duplicate
