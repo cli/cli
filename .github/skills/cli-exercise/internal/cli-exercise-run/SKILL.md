@@ -1,6 +1,6 @@
 ---
 name: cli-exercise-run
-description: Internal shared execution and recording flow for cli-exercise. Uses one Go owner and a thin Tuistory adapter for exact or exploratory cases.
+description: Internal shared execution and recording flow for cli-exercise. Uses one Go owner and tui-test semantic terminal state for exact or exploratory cases.
 user-invocable: false
 license: MIT
 ---
@@ -33,15 +33,15 @@ Verify the executable checksum immediately before launch. Never fall back to a
 different `gh`, shell, or executable found on the ordinary PATH.
 
 Start the Go helper's `run` command with the skill root, contract, and preflight receipt. Keep the process
-attached to the current task. Do not use a global Tuistory daemon or start
+attached to the current task. Do not use a shared terminal daemon or start
 unrelated background agents. A bounded temporary host may remain alive while
 the current agent inspects and acts; it must be shut down at the end.
 
 The Go runtime isolates configuration and passes only explicitly approved
 environment values. Never type, print, or persist real credentials. These
 controls do not make the host an OS sandbox for untrusted programs.
-Node only supplies the mechanical Tuistory boundary. It must not replace Go's
-contract checks, controller decisions, capture policy, or verdicts.
+tui-test supplies terminal state and input. It does not replace Go's contract
+checks, controller decisions, capture policy, or verdicts.
 
 ## Observe, then act
 
@@ -54,7 +54,9 @@ not an automatic replay of the same action.
 
 Use condition-based waits for readiness and explicit timing for pacing when
 the case permits it. Record the actual typing, prompt redraws, spinners, editor
-transitions, and failures. Never assemble a fake terminal from selected stills.
+transitions, and failures visible in the sampled observations. Sampling can miss
+shorter-lived states; never claim an exhaustive transient-state or raw-byte
+recording. Never assemble a fake terminal from selected stills.
 
 Use semantic selector helpers only where their interpretation is supported.
 For other permitted UIs, inspect and use the caller's required raw keys or

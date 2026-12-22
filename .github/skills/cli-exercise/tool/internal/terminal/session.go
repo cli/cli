@@ -1,4 +1,4 @@
-// Package terminal provides the mechanical Tuistory bridge used by probes and execution.
+// Package terminal supplies tui-test sessions for capability probes and execution.
 package terminal
 
 import (
@@ -14,13 +14,16 @@ type LaunchOptions struct {
 	Env        map[string]string `json:"env"`
 	Columns    int               `json:"columns"`
 	Rows       int               `json:"rows"`
+	FPS        int               `json:"fps,omitempty"`
+	Foreground string            `json:"foreground,omitempty"`
+	Background string            `json:"background,omitempty"`
 }
 
 // Event carries actual terminal output or target lifecycle information.
 type Event struct {
 	Kind     string
 	Data     json.RawMessage
-	Raw      string
+	Private  map[string]string
 	ExitCode *int
 	Signal   *int
 	Err      error
@@ -32,6 +35,5 @@ type Session interface {
 	Start(context.Context, LaunchOptions) error
 	Events() <-chan Event
 	Input(context.Context, json.RawMessage) error
-	Reply(context.Context, string) error
 	Close(context.Context) error
 }

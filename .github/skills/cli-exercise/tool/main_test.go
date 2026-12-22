@@ -21,6 +21,7 @@ func TestParseOptions(t *testing.T) {
 		{name: "run", args: []string{"--skill-root", "/skill", "run", "--contract", "case"}, command: "run"},
 		{name: "client needs no source", args: []string{"client", "--run-dir", "run"}, command: "client"},
 		{name: "owned Go probe fixture", args: []string{"probe-fixture"}, command: "probe-fixture"},
+		{name: "isolated native worker", args: []string{"terminal-worker"}, command: "terminal-worker"},
 		{name: "evidence", args: []string{"--skill-root", "/skill", "evidence"}, command: "evidence"},
 		{name: "missing operation", err: "choose preflight"},
 		{name: "unknown operation", args: []string{"install"}, err: "unknown helper command"},

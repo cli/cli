@@ -20,8 +20,8 @@ import (
 )
 
 type fakeRunner struct {
-	nativeFailure, missingRaw, encoderFailure, presentationFailure bool
-	calls                                                          [][]string
+	nativeFailure, missingScreen, encoderFailure, presentationFailure bool
+	calls                                                             [][]string
 }
 
 func (runner *fakeRunner) Run(_ context.Context, args []string, cwd string, env []string, _ time.Duration) ([]byte, error) {
@@ -35,8 +35,6 @@ func (runner *fakeRunner) Run(_ context.Context, args []string, cwd string, env 
 	}
 	name := filepath.Base(args[0])
 	switch {
-	case slices.Contains(args, "--version") && name == "node":
-		return []byte("v26.7.0\n"), nil
 	case slices.Contains(args, "-version"):
 		return []byte(name + " version 9.0.1\n"), nil
 	case name == "ffmpeg":
@@ -71,10 +69,10 @@ func (runner *fakeRunner) Run(_ context.Context, args []string, cwd string, env 
 }
 
 type testSetup struct {
-	root, skill, packagePath string
-	options                  options
-	runner                   *fakeRunner
-	factory                  func(string, options) (*service, error)
+	root, skill, modulePath string
+	options                 options
+	runner                  *fakeRunner
+	factory                 func(string, options) (*service, error)
 }
 
 func setup(t *testing.T) testSetup {
@@ -82,27 +80,22 @@ func setup(t *testing.T) testSetup {
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
 	skill := filepath.Join(root, "skill")
-	require.NoError(t, os.MkdirAll(filepath.Join(skill, "scripts"), 0o700))
-	require.NoError(t, cliutil.WriteJSON(filepath.Join(skill, "scripts/package.json"),
-		map[string]any{"dependencies": map[string]string{"tuistory": version}}))
-	require.NoError(t, cliutil.WriteJSON(filepath.Join(skill, "scripts/package-lock.json"),
-		map[string]any{"lockfileVersion": 3, "packages": map[string]any{
-			"":                      map[string]any{"dependencies": map[string]string{"tuistory": version}},
-			"node_modules/tuistory": map[string]any{"version": version},
-		}}))
+	require.NoError(t, os.MkdirAll(filepath.Join(skill, "tool"), 0o700))
+	modulePath := filepath.Join(skill, "tool/go.mod")
+	require.NoError(t, os.WriteFile(modulePath,
+		[]byte("module fixture\n\nrequire (\n github.com/microsoft/tui-test/bindings/go "+version+"\n)\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(skill, "tool/go.sum"), []byte("fixture checksums\n"), 0o600))
 	binaries := map[string]string{}
-	for _, name := range []string{"node", "ffmpeg", "ffprobe"} {
+	for _, name := range []string{"ffmpeg", "ffprobe"} {
 		binaries[name] = filepath.Join(root, name)
 		require.NoError(t, os.WriteFile(binaries[name], []byte(name+" fixture"), 0o700))
 	}
-	modules := filepath.Join(root, "node_modules")
-	require.NoError(t, os.MkdirAll(filepath.Join(modules, "tuistory"), 0o700))
-	packagePath := filepath.Join(modules, "tuistory/package.json")
-	require.NoError(t, cliutil.WriteJSON(packagePath, map[string]string{"name": "tuistory", "version": version, "main": "entry"}))
-	require.NoError(t, os.WriteFile(filepath.Join(modules, "tuistory/entry"), []byte("fixture entry"), 0o600))
-	settings := options{ModuleRoot: modules,
-		Node: binaries["node"], FFmpeg: binaries["ffmpeg"], FFprobe: binaries["ffprobe"],
-		Formats: []string{"gif", "mp4"}, ProbeTimeout: 5}
+	library := filepath.Join(root, "libtui_test_ffi")
+	require.NoError(t, os.WriteFile(library, []byte("native fixture"), 0o600))
+	settings := options{
+		FFmpeg: binaries["ffmpeg"], FFprobe: binaries["ffprobe"],
+		NativeLibrary: library,
+		Formats:       []string{"gif", "mp4"}, ProbeTimeout: 5}
 	runner := &fakeRunner{}
 	factory := func(root string, options options) (*service, error) {
 		service, err := newService(root, options)
@@ -116,8 +109,8 @@ func setup(t *testing.T) testSetup {
 			if runner.nativeFailure {
 				return errors.New("synthetic native failure")
 			}
-			if runner.missingRaw {
-				return errors.New("raw fixture output was missing")
+			if runner.missingScreen {
+				return errors.New("final fixture screen was missing")
 			}
 			return nil
 		}
@@ -133,7 +126,7 @@ func setup(t *testing.T) testSetup {
 		}
 		return service, nil
 	}
-	return testSetup{root, skill, packagePath, settings, runner, factory}
+	return testSetup{root, skill, modulePath, settings, runner, factory}
 }
 
 func TestParseOptions(t *testing.T) {
@@ -144,6 +137,7 @@ func TestParseOptions(t *testing.T) {
 	}{
 		{name: "check", args: []string{"check", "--output", "receipt"}},
 		{name: "selected format", args: []string{"check", "--output", "receipt", "--format", "mp4"}},
+		{name: "selected native engine", args: []string{"check", "--output", "receipt", "--native-library", "/engine"}},
 		{name: "plan is no longer a helper operation", args: []string{"plan", "--output", "plan"}, fail: true},
 		{name: "installation is never a helper operation", args: []string{"install", "--plan", "plan", "--approve-plan", "id"}, fail: true},
 		{name: "cache management flag removed", args: []string{"check", "--output", "receipt", "--cache-dir", "cache"}, fail: true},
@@ -152,7 +146,9 @@ func TestParseOptions(t *testing.T) {
 		{name: "missing output", args: []string{"check"}, fail: true},
 		{name: "missing plan", args: []string{"install"}, fail: true},
 		{name: "unknown format", args: []string{"check", "--output", "receipt", "--format", "webm"}, fail: true},
-		{name: "blank explicit selection", args: []string{"check", "--output", "receipt", "--node", ""}, fail: true},
+		{name: "blank explicit selection", args: []string{"check", "--output", "receipt", "--ffmpeg", ""}, fail: true},
+		{name: "retired node selection", args: []string{"check", "--output", "receipt", "--node", "/node"}, fail: true},
+		{name: "retired module selection", args: []string{"check", "--output", "receipt", "--module-root", "/modules"}, fail: true},
 		{name: "font selection belongs to rendering", args: []string{"check", "--output", "receipt", "--font", "mono.ttf"}, fail: true},
 		{name: "nonfinite timeout", args: []string{"check", "--output", "receipt", "--probe-timeout", "NaN"}, fail: true},
 		{name: "old interpreter flag rejected", args: []string{"check", "--output", "receipt", "--python", "not-used"}, fail: true},
@@ -179,8 +175,8 @@ func TestRun(t *testing.T) {
 		require.Contains(t, diagnostic.String(), "probe_fixture_failed")
 	})
 	for _, name := range []string{
-		"ready", "missing", "incompatible", "native failure", "missing raw", "encoder failure", "presentation filter failure",
-		"no installation selected", "unsupported runtime", "stdout is not a file", "read only",
+		"ready", "missing encoder", "native failure", "missing screen", "encoder failure", "presentation filter failure",
+		"unsupported runtime", "stdout is not a file", "read only", "no fixed engine", "missing fixed engine",
 	} {
 		t.Run(name, func(t *testing.T) {
 			fixture := setup(t)
@@ -188,18 +184,18 @@ func TestRun(t *testing.T) {
 			switch name {
 			case "native failure":
 				fixture.runner.nativeFailure = true
-			case "missing raw":
-				fixture.runner.missingRaw = true
+			case "missing screen":
+				fixture.runner.missingScreen = true
 			case "encoder failure":
 				fixture.runner.encoderFailure = true
 			case "presentation filter failure":
 				fixture.runner.presentationFailure = true
-			case "missing":
-				require.NoError(t, os.Remove(fixture.packagePath))
-			case "incompatible":
-				require.NoError(t, cliutil.WriteJSON(fixture.packagePath, map[string]string{"name": "tuistory", "version": "0.10.0"}))
-			case "no installation selected":
-				options.ModuleRoot = ""
+			case "missing encoder":
+				require.NoError(t, os.Remove(options.FFmpeg))
+			case "no fixed engine":
+				options.NativeLibrary = ""
+			case "missing fixed engine":
+				require.NoError(t, os.Remove(options.NativeLibrary))
 			}
 			service, err := fixture.factory(fixture.skill, options)
 			require.NoError(t, err)
@@ -219,19 +215,22 @@ func TestRun(t *testing.T) {
 			want := "blocked"
 			if name == "ready" || name == "read only" {
 				want = "ready"
-			} else if name == "missing" || name == "incompatible" {
-				want = "needs-install"
 			}
 			require.Equal(t, want, result.Status)
 			require.Equal(t, before, fixtureFiles(t, fixture.root), "checking must not change installations or create management state")
 			for _, call := range fixture.runner.calls {
 				require.NotEqual(t, "npm", filepath.Base(call[0]))
 			}
-			if name == "no installation selected" {
-				require.Contains(t, result.Issues[0].Detail, "do not assume installation is missing")
-			}
+			require.Equal(t, version, result.Tools.TUITest.Version)
 		})
 	}
+	t.Run("unpinned native dependency is rejected", func(t *testing.T) {
+		fixture := setup(t)
+		require.NoError(t, os.WriteFile(fixture.modulePath, []byte("module fixture\n"), 0o600))
+		_, err := fixture.factory(fixture.skill, fixture.options)
+		require.ErrorContains(t, err, "does not pin")
+		require.Empty(t, fixture.runner.calls)
+	})
 	t.Run("install command cannot execute or write a plan", func(t *testing.T) {
 		fixture := setup(t)
 		var stdout, stderr bytes.Buffer

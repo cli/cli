@@ -44,11 +44,13 @@ func (options *OutputOptions) UnmarshalJSON(data []byte) error {
 
 // Span is a styled span of actual terminal cells.
 type Span struct {
-	Text  string `json:"text"`
-	Width *int   `json:"width"`
-	Flags int    `json:"flags"`
-	FG    string `json:"fg"`
-	BG    string `json:"bg"`
+	Text   string `json:"text"`
+	Width  *int   `json:"width"`
+	Flags  int    `json:"flags"`
+	FG     string `json:"fg"`
+	BG     string `json:"bg"`
+	Hidden bool   `json:"hidden,omitempty"`
+	Link   string `json:"link,omitempty"`
 }
 
 // UnmarshalJSON distinguishes missing or null text from an intentionally empty span.
@@ -74,20 +76,31 @@ type Line struct {
 	Spans []Span `json:"spans"`
 }
 
-// TerminalData decodes the known Tuistory fields. Capture retains the original JSON alongside it.
+// TerminalData is the backend-independent cell snapshot used for observation and rendering.
 type TerminalData struct {
-	Columns       int    `json:"cols"`
-	Rows          int    `json:"rows"`
-	Cursor        []int  `json:"cursor"`
-	CursorVisible *bool  `json:"cursorVisible"`
-	CursorStyle   string `json:"cursorStyle"`
-	Offset        *int   `json:"offset,omitempty"`
-	TotalLines    *int   `json:"totalLines,omitempty"`
-	Lines         []Line `json:"lines"`
+	Columns         int    `json:"cols"`
+	Rows            int    `json:"rows"`
+	Cursor          []int  `json:"cursor"`
+	CursorVisible   *bool  `json:"cursorVisible"`
+	CursorStyle     string `json:"cursorStyle"`
+	Offset          *int   `json:"offset,omitempty"`
+	TotalLines      *int   `json:"totalLines,omitempty"`
+	Lines           []Line `json:"lines"`
+	AlternateScreen bool   `json:"alternateScreen,omitempty"`
+	MouseMode       string `json:"mouseMode,omitempty"`
 }
 
 // VisibleText returns only the visible viewport, excluding scrollback.
 func (data TerminalData) VisibleText() (string, error) {
+	return data.text(false)
+}
+
+// ContentText includes hidden cells so privacy checks also cover nonvisible text.
+func (data TerminalData) ContentText() (string, error) {
+	return data.text(true)
+}
+
+func (data TerminalData) text(hidden bool) (string, error) {
 	if data.Rows < 1 || data.Rows > 1000 || data.Columns < 1 || data.Columns > 1000 || data.Lines == nil {
 		return "", fmt.Errorf("terminal data has invalid dimensions or lines")
 	}
@@ -98,7 +111,14 @@ func (data TerminalData) VisibleText() (string, error) {
 		}
 		var joined strings.Builder
 		for _, span := range line.Spans {
-			joined.WriteString(span.Text)
+			if span.Hidden && !hidden {
+				if span.Width == nil || *span.Width < 0 || *span.Width > data.Columns {
+					return "", fmt.Errorf("hidden terminal span has invalid width")
+				}
+				joined.WriteString(strings.Repeat(" ", *span.Width))
+			} else {
+				joined.WriteString(span.Text)
+			}
 		}
 		lines = append(lines, strings.TrimRightFunc(joined.String(), unicode.IsSpace))
 	}
@@ -112,26 +132,25 @@ type Executable struct {
 	SHA256  string `json:"sha256,omitempty"`
 }
 
-// Tuistory identifies an explicitly selected library installation.
-type Tuistory struct {
-	ModuleRoot    string `json:"moduleRoot"`
-	Version       string `json:"version,omitempty"`
-	PackageSHA256 string `json:"packageSha256,omitempty"`
-}
-
 // Tools distinguishes an unavailable tool from a selected one.
 type Tools struct {
-	Node     *Executable `json:"node,omitempty"`
-	FFmpeg   *Executable `json:"ffmpeg,omitempty"`
-	FFprobe  *Executable `json:"ffprobe,omitempty"`
-	Tuistory *Tuistory   `json:"tuistory,omitempty"`
+	TUITest       *Executable    `json:"tuiTest,omitempty"`
+	NativeLibrary *NativeLibrary `json:"nativeLibrary,omitempty"`
+	FFmpeg        *Executable    `json:"ffmpeg,omitempty"`
+	FFprobe       *Executable    `json:"ffprobe,omitempty"`
+}
+
+// NativeLibrary identifies an explicitly selected tui-test engine without running it as an executable.
+type NativeLibrary struct {
+	Path   string `json:"path"`
+	SHA256 string `json:"sha256"`
 }
 
 // Executable returns one of the known executable selections.
 func (tools Tools) Executable(name string) *Executable {
 	switch name {
-	case "node":
-		return tools.Node
+	case "tuiTest":
+		return tools.TUITest
 	case "ffmpeg":
 		return tools.FFmpeg
 	case "ffprobe":

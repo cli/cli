@@ -36,6 +36,25 @@ func presentationRaster(t *testing.T) (*rasterizer, terminalConfig) {
 }
 
 func presentationCases(t *testing.T) {
+	t.Run("hidden native cells do not appear in rendered evidence", func(t *testing.T) {
+		raster, _ := presentationRaster(t)
+		for _, style := range []string{"block", "bar", "underline"} {
+			t.Run(style, func(t *testing.T) {
+				data := testState("hidden", 0).Data
+				data.CursorVisible, data.CursorStyle, data.Cursor = new(true), style, []int{0, 0}
+				data.Lines[0].Spans[0].Hidden = true
+				data.Lines[0].Spans[0].Flags = 4 | 8
+				hidden, err := raster.draw(data)
+				require.NoError(t, err)
+				data.Lines[0].Spans[0].Text = "      "
+				data.Lines[0].Spans[0].Hidden = false
+				data.Lines[0].Spans[0].Flags = 0
+				blank, err := raster.draw(data)
+				require.NoError(t, err)
+				require.Equal(t, pixelHash(blank), pixelHash(hidden))
+			})
+		}
+	})
 	t.Run("terminal presentation keeps content inside a framed safe area", func(t *testing.T) {
 		raster, config := presentationRaster(t)
 

@@ -94,7 +94,7 @@ var reserved = []string{"HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_C
 	"XDG_DATA_HOME", "XDG_STATE_HOME", "TMPDIR", "TMP", "TEMP", "TERMCAST_DB_SUFFIX"}
 var modifiers = []string{"ctrl", "alt", "shift", "meta"}
 var namedKeys = []string{"enter", "return", "esc", "escape", "tab", "space", "backspace", "delete", "insert",
-	"up", "down", "left", "right", "home", "end", "pageup", "pagedown", "clear", "linefeed",
+	"up", "down", "left", "right", "home", "end", "pageup", "pagedown", "linefeed",
 	"f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12"}
 
 func normalizeKey(value any) (any, error) {
@@ -137,6 +137,9 @@ func normalizeKey(value any) (any, error) {
 	}
 	if seen["meta"] {
 		return nil, problem("invalid_action", "The selected terminal adapter does not encode Meta modifiers.")
+	}
+	if len(result) != 0 && (base == "+" || base == "linefeed") {
+		return nil, problem("invalid_action", "The selected terminal API does not encode this modified key.")
 	}
 	letter := len(base) == 1 && (base[0] >= 'a' && base[0] <= 'z' || base[0] >= 'A' && base[0] <= 'Z')
 	modifiedSpecial := slices.Contains([]string{"enter", "tab", "backspace", "esc"}, base)
@@ -476,7 +479,7 @@ func parseContract(options Options) (*runContract, error) {
 	}
 	for name, required := range map[string]string{"TERM": "xterm-truecolor", "COLORTERM": "truecolor"} {
 		if value, exists := result.env[name]; exists && value != required {
-			return fail("Tuistory cannot honor different terminal capability variables.")
+			return fail("The selected terminal requires the declared terminal capability variables.")
 		}
 		result.env[name] = required
 	}

@@ -18,9 +18,8 @@ type probeSession struct {
 	inputs []json.RawMessage
 }
 
-func (session *probeSession) Events() <-chan terminal.Event       { return session.events }
-func (session *probeSession) Reply(context.Context, string) error { return nil }
-func (session *probeSession) snapshot(text, raw string, columns, rows int) error {
+func (session *probeSession) Events() <-chan terminal.Event { return session.events }
+func (session *probeSession) snapshot(text string, columns, rows int) error {
 	width := any(len(text))
 	if session.stage == "missing width" {
 		width = nil
@@ -32,14 +31,14 @@ func (session *probeSession) snapshot(text, raw string, columns, rows int) error
 	if err != nil {
 		return err
 	}
-	session.events <- terminal.Event{Kind: "data", Data: data, Raw: raw}
+	session.events <- terminal.Event{Kind: "data", Data: data}
 	return nil
 }
 func (session *probeSession) Start(context.Context, terminal.LaunchOptions) error {
 	if session.stage == "start failure" {
 		return fmt.Errorf("synthetic adapter start failure")
 	}
-	return session.snapshot("CLI_EXERCISE_READY", "CLI_EXERCISE_READY\r\n", 40, 10)
+	return session.snapshot("CLI_EXERCISE_READY", 40, 10)
 }
 func (session *probeSession) Input(_ context.Context, raw json.RawMessage) error {
 	session.inputs = append(session.inputs, raw)
@@ -48,14 +47,14 @@ func (session *probeSession) Input(_ context.Context, raw json.RawMessage) error
 		return err
 	}
 	if action.Type == "resize" && session.stage != "missing resize snapshot" {
-		return session.snapshot("CLI_EXERCISE_READY", "", 44, 12)
+		return session.snapshot("CLI_EXERCISE_READY", 44, 12)
 	}
 	if action.Key == "enter" {
-		raw := "CLI_EXERCISE_ACK\r\n"
-		if session.stage == "missing raw acknowledgement" {
-			raw = ""
+		text := "CLI_EXERCISE_ACK"
+		if session.stage == "missing final screen" {
+			text = "CLI_EXERCISE_READY"
 		}
-		if err := session.snapshot("CLI_EXERCISE_ACK", raw, 44, 12); err != nil {
+		if err := session.snapshot(text, 44, 12); err != nil {
 			return err
 		}
 		code := 0
@@ -76,7 +75,7 @@ func (session *probeSession) Close(context.Context) error {
 }
 
 func sharedProbeCases(t *testing.T) {
-	for _, stage := range []string{"ready", "start failure", "missing width", "missing resize snapshot", "missing raw acknowledgement", "failed target", "cleanup failure"} {
+	for _, stage := range []string{"ready", "start failure", "missing width", "missing resize snapshot", "missing final screen", "failed target", "cleanup failure"} {
 		t.Run(stage, func(t *testing.T) {
 			session := &probeSession{events: make(chan terminal.Event, 10), stage: stage}
 			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)

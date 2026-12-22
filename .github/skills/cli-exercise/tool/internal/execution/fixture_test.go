@@ -31,6 +31,7 @@ func terminalFixture() (code int, err error) {
 	}
 	if os.Getenv("HOME") != filepath.Join(filepath.Dir(cwd), "home") ||
 		os.Getenv("GH_TOKEN") != "" || os.Getenv("GITHUB_TOKEN") != "" ||
+		os.Getenv("TUI_TEST_NATIVE_LIBRARY") != "" ||
 		!term.IsTerminal(int(os.Stdin.Fd())) {
 		return 3, fmt.Errorf("synthetic Go fixture requires its isolated owned terminal")
 	}

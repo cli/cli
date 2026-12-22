@@ -28,7 +28,7 @@ This file is for authors and reviewers, not normal exercise runs.
   `execution order unverified` warning. Presentation must not rewrite original
   contracts, captures, or historical execution order.
 - Go performs deterministic validation, policy enforcement, capture, and rendering.
-  Node is only the mechanical adapter to the Tuistory API. Agents normally run
+  An isolated Go worker calls the tui-test semantic API. Agents normally run
   them through documented interfaces rather than reading all implementation code.
 - Contracts, readiness receipts, controller sources, observed states, and
   case results are verifiable intermediate artifacts.
@@ -68,7 +68,7 @@ execution tests also use the helper for exact and hybrid cases through both
 file/stdin clients.
 The synthetic target is the Go test binary running in fixture mode, not a
 JavaScript program or `gh`. The readiness probe also uses a Go fixture.
-All executable tests and fixtures are Go; no separate Node test runner is needed.
+All executable tests and fixtures are Go; no separate scripting test runner is needed.
 The behavioral-rubric JSON is instruction evaluation data, not an executable
 test or fixture.
 No tool or package installation is permitted as an implicit test setup step.
@@ -78,6 +78,18 @@ that capture and its ready tools. It adds a separate rendering, not a new target
 invocation. Without those selections, its optional native case is skipped.
 Native integration has been exercised on macOS; other platforms require their
 own successful capability checks and are not claimed as validated.
+
+Native tests assert visible input outcomes, cell styles, resize, exit status,
+and process ownership rather than reproducing a previous backend's protocol
+bytes. The native library must include the upstream empty-buffer fix in
+[microsoft/tui-test#335](https://github.com/microsoft/tui-test/pull/335).
+Local source builds may enable only Alacritty, which is the worker's selected
+backend. Record the exact upstream revision and build features outside the repo.
+The library path and checksum belong in the explicit preflight receipt.
+
+Recordings are sampled semantic observations. No raw PTY stream is retained.
+Do not enable native traces or recordings to fill an observation gap, since
+those write data before the owner's privacy checks.
 
 ## Agent-behavior evaluations
 

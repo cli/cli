@@ -46,23 +46,39 @@ jobs:
           set -euo pipefail
           go mod download
           go -C .github/skills/cli-exercise/tool mod download
-      - name: Install cli-exercise helper, Tuistory, ffmpeg, and font
+      - name: Install cli-exercise helper, tui-test, ffmpeg, and font
         run: |
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
-          sudo mkdir -p /opt/cli-exercise/bin /opt/cli-exercise/deps
+          sudo mkdir -p /opt/cli-exercise/bin /opt/cli-exercise/native /opt/cli-exercise/native-src
           sudo chown -R "$(id -u):$(id -g)" /opt/cli-exercise
           skill=.github/skills/cli-exercise
           go -C "$skill/tool" build -mod=readonly -trimpath -buildvcs=false -o /opt/cli-exercise/bin/cli-exercise .
-          cp "$skill/scripts/package.json" "$skill/scripts/package-lock.json" /opt/cli-exercise/deps/
-          npm ci --prefix /opt/cli-exercise/deps --ignore-scripts --no-audit --no-fund
+          # v0.1.2's bundled engine has the cell-reading crash fixed by microsoft/tui-test#335.
+          # Keep the native build on that exact fix until a compatible release is available.
+          native_revision=c15614cc95a202b48945befd0fd82e061e84e221
+          native_source=/opt/cli-exercise/native-src
+          curl -fsSL "https://codeload.github.com/microsoft/tui-test/tar.gz/$native_revision" |
+            tar -xz --strip-components=1 -C "$native_source"
+          # cli-exercise uses Alacritty and its own checked renderer, not optional backends.
+          sed -i 's/^tui-test = { workspace = true, features = .* }$/tui-test = { workspace = true }/' \
+            "$native_source/crates/tui-test-ffi/Cargo.toml"
+          grep -Fxq 'tui-test = { workspace = true }' "$native_source/crates/tui-test-ffi/Cargo.toml"
+          cargo --version
+          rustc --version
+          CARGO_TARGET_DIR=/opt/cli-exercise/native-build \
+            cargo build --locked --manifest-path "$native_source/Cargo.toml" -p tui-test-ffi
+          install -m 644 /opt/cli-exercise/native-build/debug/libtui_test_ffi.so \
+            /opt/cli-exercise/native/libtui_test_ffi.so
           /opt/cli-exercise/bin/cli-exercise --skill-root "$skill" preflight check \
-            --module-root /opt/cli-exercise/deps/node_modules --format mp4 \
+            --native-library /opt/cli-exercise/native/libtui_test_ffi.so --format mp4 \
             --output /opt/cli-exercise/preflight.json
           cat > /opt/cli-exercise/README.txt <<'TXT'
           Prebuilt cli-exercise helper: /opt/cli-exercise/bin/cli-exercise
-          Tuistory module root: /opt/cli-exercise/deps/node_modules
+          tui-test Go binding: v0.1.2
+          tui-test native revision: c15614cc95a202b48945befd0fd82e061e84e221 (Alacritty only)
+          tui-test native library: /opt/cli-exercise/native/libtui_test_ffi.so
           Preflight receipt: /opt/cli-exercise/preflight.json
           golangci-lint: /usr/local/bin/golangci-lint
           TXT

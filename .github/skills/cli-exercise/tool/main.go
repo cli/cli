@@ -13,6 +13,7 @@ import (
 	"github.com/cli/cli/v2/cli-exercise/internal/evidence"
 	"github.com/cli/cli/v2/cli-exercise/internal/execution"
 	"github.com/cli/cli/v2/cli-exercise/internal/preflight"
+	"github.com/cli/cli/v2/cli-exercise/internal/terminal"
 )
 
 type options struct {
@@ -39,7 +40,7 @@ func parseOptions(args []string) (options, error) {
 		if opts.skillRoot == "" {
 			return opts, fmt.Errorf("--skill-root is required for %s", opts.command)
 		}
-	case "client", "probe-fixture":
+	case "client", "probe-fixture", "terminal-worker":
 	default:
 		return opts, fmt.Errorf("unknown helper command %q", opts.command)
 	}
@@ -70,6 +71,8 @@ func run(ctx context.Context, args []string, streams cliutil.Streams) int {
 		return execution.ClientMain(ctx, opts.args, streams)
 	case "probe-fixture":
 		return preflight.ProbeMain(ctx, opts.args, streams)
+	case "terminal-worker":
+		return terminal.WorkerMain(ctx, opts.args, streams)
 	default:
 		return evidence.Main(ctx, opts.skillRoot, opts.args, streams)
 	}

@@ -30,9 +30,8 @@ func TestDecode(t *testing.T) {
 		})
 	}
 	t.Run("receipt shape", func(t *testing.T) {
-		source := `{"schemaVersion":1,"status":"ready","manifestSha256":"manifest","tools":{
-			"node":{"path":"/node","version":"v1","sha256":"node"},
-			"tuistory":{"moduleRoot":"/modules","version":"0.11.0","packageSha256":"package"},
+		source := `{"schemaVersion":2,"status":"ready","manifestSha256":"manifest","tools":{
+			"tuiTest":{"path":"/helper","version":"v0.1.2","sha256":"helper"},
 			"ffmpeg":{"path":"/ffmpeg","version":"v1","sha256":"ffmpeg"},
 			"ffprobe":{"path":"/ffprobe","version":"v1","sha256":"ffprobe"}},
 			"checks":{"formats":{"gif":true},"nativePty":true}}`
@@ -44,11 +43,6 @@ func TestDecode(t *testing.T) {
 		require.Equal(t, receipt.Tools.FFmpeg, receipt.Tools.Executable("ffmpeg"))
 		require.Nil(t, receipt.Tools.Executable("unknown"))
 	})
-	t.Run("unselected installation remains explicit", func(t *testing.T) {
-		data, err := json.Marshal(Tools{Tuistory: &Tuistory{ModuleRoot: ""}})
-		require.NoError(t, err)
-		require.JSONEq(t, `{"tuistory":{"moduleRoot":""}}`, string(data))
-	})
 }
 
 func TestVisibleText(t *testing.T) {
@@ -59,6 +53,8 @@ func TestVisibleText(t *testing.T) {
 		{name: "viewport excludes scrollback", source: `{"cols":40,"rows":1,"lines":[
 			{"spans":[{"text":"history"}]},{"spans":[{"text":"visible "},{"text":"text   "}]}]}`, want: "visible text"},
 		{name: "empty text is valid", source: `{"cols":40,"rows":1,"lines":[{"spans":[{"text":""}]}]}`},
+		{name: "hidden cells are not visible", source: `{"cols":40,"rows":1,"lines":[{"spans":[
+			{"text":"private","width":7,"hidden":true},{"text":"shown","width":5}]}]}`, want: "       shown"},
 		{name: "missing span text", source: `{"cols":40,"rows":1,"lines":[{"spans":[{}]}]}`, bad: true},
 		{name: "null span text", source: `{"cols":40,"rows":1,"lines":[{"spans":[{"text":null}]}]}`, bad: true},
 		{name: "missing rows", source: `{"cols":40,"lines":[]}`, bad: true},

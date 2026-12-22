@@ -22,11 +22,11 @@ func NewRequestID() (string, error) {
 	return hex.EncodeToString(value[:]), nil
 }
 
-// ManifestHash binds the exact pinned Node manifest bytes used by the adapter.
+// ManifestHash binds the helper's exact pinned Go dependency manifests.
 func ManifestHash(skillRoot string) (string, error) {
 	hash := sha256.New()
-	for _, name := range []string{"package.json", "package-lock.json"} {
-		data, err := os.ReadFile(filepath.Join(skillRoot, "scripts", name))
+	for _, name := range []string{"go.mod", "go.sum"} {
+		data, err := os.ReadFile(filepath.Join(skillRoot, "tool", name))
 		if err != nil {
 			return "", err
 		}

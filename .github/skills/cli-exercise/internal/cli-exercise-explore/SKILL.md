@@ -45,7 +45,7 @@ batched execution appear sequential.
 - When a controller pauses at an uncovered state, inspect the same open
   terminal and continue within the goal. Do not restart simply to regain control.
 
-The AI makes goal-level choices. Tuistory and the host perform mechanical
+The AI makes goal-level choices. tui-test and the host perform mechanical
 operations and enforce the contract. Controllers run deterministically; they
 do not ask a model to interpret their rules.
 

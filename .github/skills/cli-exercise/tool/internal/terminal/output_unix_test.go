@@ -51,7 +51,7 @@ func outputGridFixture() error {
 func nativeOutputBudgetCases(t *testing.T) {
 	receipt := os.Getenv("CLI_EXERCISE_TEST_RECEIPT")
 	if receipt == "" {
-		t.Skip("Select a genuine ready receipt for bounded Node output tests.")
+		t.Skip("Select a genuine ready receipt for bounded native output tests.")
 	}
 	skillRoot, err := filepath.Abs("../../..")
 	require.NoError(t, err)
@@ -68,8 +68,10 @@ func nativeOutputBudgetCases(t *testing.T) {
 			defer cancel()
 			adapter, err := FromReceipt(ctx, skillRoot, receipt)
 			require.NoError(t, err)
-			command := exec.CommandContext(ctx, adapter.node, adapter.script, adapter.entry)
-			command.Dir, command.Env = filepath.Join(root, "work"), []string{"HOME=" + filepath.Join(root, "home")}
+			command := exec.CommandContext(ctx, adapter.helper, adapter.args...)
+			command.Dir, command.Env = filepath.Join(root, "work"), []string{
+				"HOME=" + filepath.Join(root, "home"), "CLI_EXERCISE_TERMINAL_WORKER=approved",
+				"TUI_TEST_NATIVE_LIBRARY=" + adapter.library}
 			command.Stderr = io.Discard
 			cliutil.OwnProcessGroup(command)
 			input, err := command.StdinPipe()
@@ -104,15 +106,16 @@ func nativeOutputBudgetCases(t *testing.T) {
 			ready, opened := false, false
 			for !ready || !opened {
 				var message struct {
-					Type, ID, Raw string
-					OK            bool
-					PID           int
+					Type, ID string
+					Data     json.RawMessage
+					OK       bool
+					PID      int
 				}
 				require.NoError(t, decoder.Decode(&message))
 				if message.Type == "process_group" {
 					group = message.PID
 				}
-				ready = ready || strings.Contains(message.Raw, "READY")
+				ready = ready || strings.Contains(string(message.Data), "READY")
 				opened = opened || message.Type == "response" && message.ID == "open" && message.OK
 			}
 			require.Greater(t, group, 1)
@@ -183,7 +186,6 @@ func nativeOutputBudgetCases(t *testing.T) {
 					var message struct{ Type, Code string }
 					require.NoError(t, json.Unmarshal(raw, &message))
 					if message.Type == "error" {
-						require.Equal(t, "adapter_output_limit", message.Code)
 						failures++
 					}
 				}

@@ -38,10 +38,10 @@ func (fake *fakeTerminal) Start(_ context.Context, launch terminal.LaunchOptions
 			return err
 		}
 	}
-	fake.emit("Ready", "Ready")
+	fake.emit("Ready")
 	return nil
 }
-func (fake *fakeTerminal) emit(text, raw string) {
+func (fake *fakeTerminal) emit(text string) {
 	fake.mu.Lock()
 	defer fake.mu.Unlock()
 	if fake.closed {
@@ -54,7 +54,7 @@ func (fake *fakeTerminal) emit(text, raw string) {
 	}
 	data, _ := json.Marshal(document{"cols": fake.launch.Columns, "rows": fake.launch.Rows,
 		"lines": lines, "cursor": []int{0, 0}, "cursorVisible": true, "cursorStyle": "block"})
-	fake.events <- terminal.Event{Kind: "data", Data: data, Raw: raw}
+	fake.events <- terminal.Event{Kind: "data", Data: data}
 }
 func (fake *fakeTerminal) Input(ctx context.Context, raw json.RawMessage) error {
 	var action document
@@ -72,7 +72,6 @@ func (fake *fakeTerminal) Input(ctx context.Context, raw json.RawMessage) error 
 	}
 	return nil
 }
-func (fake *fakeTerminal) Reply(context.Context, string) error { return nil }
 func (fake *fakeTerminal) Close(ctx context.Context) error {
 	fake.mu.Lock()
 	defer fake.mu.Unlock()
@@ -315,7 +314,7 @@ func TestRuntime(t *testing.T) {
 		original := json.RawMessage(`{"cols":80,"rows":24,"cursor":[1,0],"cursorVisible":true,"cursorStyle":"block",
 			"offset":0,"totalLines":24,"futureMetadata":{"value":"retained"},
 			"lines":[{"spans":[{"text":"Typed viewport","width":14,"flags":1,"fg":null,"futureStyle":7}]}]}`)
-		fixture.fake.events <- terminal.Event{Kind: "data", Data: original, Raw: "Typed viewport"}
+		fixture.fake.events <- terminal.Event{Kind: "data", Data: original}
 		fixture.waitText(t, "Typed viewport")
 		fixture.fake.exit(0, 0)
 		require.Equal(t, "complete", fixture.outcome(t)["captureStatus"])
@@ -334,11 +333,11 @@ func TestRuntime(t *testing.T) {
 	t.Run("duration cancels pending input", durationCancellationCase)
 	for _, name := range []string{
 		"empty exact gate", "ordering and values", "stale observation", "unsupported selector",
-		"authorized confirmation", "generated primitive denial", "partial text stops",
+		"authorized confirmation", "sampled navigation", "generated primitive denial", "partial text stops",
 		"raw text and chord", "asynchronous controller", "controller code rejected", "controller budgets",
 		"normal failure", "expected nonzero", "no assertions", "unknown and manual assertions",
 		"transport failure blocks capture",
-		"interrupted", "source changed", "split secret output", "invisible secret output",
+		"interrupted", "source changed", "split secret output", "invisible secret output", "hidden cell secret", "hyperlink secret",
 		"timing window", "isolated environment", "late pending output",
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -347,11 +346,11 @@ func TestRuntime(t *testing.T) {
 			fixture.contract["steps"] = []any{step}
 			passed := map[string]string{}
 			switch name {
-			case "empty exact gate", "normal failure", "expected nonzero", "no assertions", "unknown and manual assertions", "split secret output", "invisible secret output", "late pending output", "transport failure blocks capture":
+			case "empty exact gate", "normal failure", "expected nonzero", "no assertions", "unknown and manual assertions", "split secret output", "invisible secret output", "hidden cell secret", "hyperlink secret", "late pending output", "transport failure blocks capture":
 				fixture.contract["steps"] = []any{}
 			}
 			switch name {
-			case "split secret output", "invisible secret output", "late pending output":
+			case "split secret output", "invisible secret output", "hidden cell secret", "hyperlink secret", "late pending output":
 				fixture.contract["environment"].(document)["pass"] = []any{document{"name": "FIXTURE_SECRET", "secret": true}}
 				passed["FIXTURE_SECRET"] = "ghp_synthetic_private"
 			case "normal failure":
@@ -362,6 +361,15 @@ func TestRuntime(t *testing.T) {
 				fixture.contract["expectations"] = []any{document{"id": "one", "type": "manual"}, document{"id": "two", "type": "file_exists"}}
 			case "authorized confirmation":
 				fixture.contract["steps"] = []any{document{"type": "select", "label": "Apply"}}
+			case "sampled navigation":
+				fixture.contract["terminal"].(document)["fps"] = 1
+				fixture.contract["steps"] = []any{document{"type": "select", "label": "Blue"}}
+				fixture.fake.onInput = func(action document, fake *fakeTerminal) error {
+					if action["key"] == "down" {
+						time.AfterFunc(1100*time.Millisecond, func() { fake.emit("Choose\n  Red\n> Blue") })
+					}
+					return nil
+				}
 			case "generated primitive denial":
 				fixture.contract["steps"] = []any{document{"type": "select", "label": "Blue"}}
 				fixture.contract["constraints"] = document{"deny": []any{document{
@@ -370,7 +378,7 @@ func TestRuntime(t *testing.T) {
 				}}}
 				fixture.fake.onInput = func(action document, fake *fakeTerminal) error {
 					if action["key"] == "down" {
-						fake.emit("Choose\n  Red\n> Blue", "")
+						fake.emit("Choose\n  Red\n> Blue")
 					}
 					return nil
 				}
@@ -388,7 +396,7 @@ func TestRuntime(t *testing.T) {
 					if action["key"] == "y" {
 						next = "Uncovered"
 					}
-					time.AfterFunc(15*time.Millisecond, func() { fake.emit(next, next) })
+					time.AfterFunc(15*time.Millisecond, func() { fake.emit(next) })
 					return nil
 				}
 			case "timing window":
@@ -405,7 +413,7 @@ func TestRuntime(t *testing.T) {
 				require.Empty(t, fixture.fake.inputs)
 			case "stale observation":
 				old := fixture.request(t, document{"op": "observe"})
-				fixture.fake.emit("Changed", "Changed")
+				fixture.fake.emit("Changed")
 				fixture.waitText(t, "Changed")
 				response := fixture.request(t, document{"op": "act", "revision": old["revision"], "reason": "Use stale state.", "action": step})
 				require.Equal(t, "stale_observation", errorCode(response))
@@ -413,12 +421,17 @@ func TestRuntime(t *testing.T) {
 				require.Equal(t, "unsupported_selector", errorCode(fixture.act(t, document{"type": "select", "label": "Next"})))
 				require.Empty(t, fixture.fake.inputs)
 			case "authorized confirmation":
-				fixture.fake.emit("Choose\n> Apply\n  Leave", "")
+				fixture.fake.emit("Choose\n> Apply\n  Leave")
 				fixture.waitText(t, "Apply")
 				require.Equal(t, true, fixture.act(t, document{"type": "select", "label": "Apply"})["ok"])
 				require.Equal(t, "enter", fixture.fake.inputs[0]["key"])
+			case "sampled navigation":
+				fixture.fake.emit("Choose\n> Red\n  Blue")
+				fixture.waitText(t, "Choose")
+				require.Equal(t, true, fixture.act(t, document{"type": "select", "label": "Blue"})["ok"])
+				require.Len(t, fixture.fake.inputs, 2)
 			case "generated primitive denial":
-				fixture.fake.emit("Choose\n> Red\n  Blue", "")
+				fixture.fake.emit("Choose\n> Red\n  Blue")
 				fixture.waitText(t, "Choose")
 				require.Equal(t, "action_denied", errorCode(fixture.act(t, document{"type": "select", "label": "Blue"})))
 				require.Equal(t, "blocked", fixture.outcome(t)["caseStatus"])
@@ -477,22 +490,37 @@ func TestRuntime(t *testing.T) {
 				require.NoError(t, os.WriteFile(filepath.Join(fixture.workspace, "contract.json"), []byte("{}"), 0o600))
 				require.Equal(t, "contract_modified", errorCode(fixture.act(t, step)))
 				require.Equal(t, "failed", fixture.outcome(t)["captureStatus"])
-			case "split secret output", "invisible secret output":
+			case "split secret output", "invisible secret output", "hidden cell secret", "hyperlink secret":
 				prefix, suffix := "ghp_synthetic_", "private"
 				if name == "invisible secret output" {
-					prefix, suffix = "\x1b]0;"+prefix, suffix+"\x07"
+					fixture.runtime.mu.Lock()
+					data := append(json.RawMessage(nil), fixture.runtime.dataJSON...)
+					fixture.runtime.mu.Unlock()
+					fixture.fake.events <- terminal.Event{Kind: "data", Data: data, Private: map[string]string{"title": prefix}}
+					fixture.fake.events <- terminal.Event{Kind: "data", Data: data, Private: map[string]string{"title": prefix + suffix}}
+				} else if name == "hidden cell secret" || name == "hyperlink secret" {
+					span := document{"text": prefix + suffix, "width": 21, "flags": 0, "hidden": true}
+					if name == "hyperlink secret" {
+						span = document{"text": "safe", "width": 4, "flags": 0, "link": "https://example.invalid/" + prefix + suffix}
+					}
+					data, err := json.Marshal(document{"cols": 80, "rows": 24, "cursor": []int{0, 0},
+						"cursorVisible": true, "cursorStyle": "block", "lines": []any{document{"spans": []any{span}}}})
+					require.NoError(t, err)
+					fixture.fake.events <- terminal.Event{Kind: "data", Data: data}
+				} else {
+					fixture.fake.emit(prefix)
+					fixture.fake.emit(prefix + suffix)
 				}
-				fixture.fake.emit("Ready", prefix)
-				fixture.fake.emit("Ready", suffix)
 				require.Equal(t, "failed", fixture.outcome(t)["captureStatus"])
-				for _, file := range []string{"states.jsonl", "events.jsonl", "raw.jsonl"} {
+				for _, file := range []string{"states.jsonl", "events.jsonl"} {
 					data, err := os.ReadFile(filepath.Join(fixture.workspace, "capture", file))
 					require.NoError(t, err)
 					require.NotContains(t, string(data), "ghp_synthetic_")
 				}
+				require.NoFileExists(t, filepath.Join(fixture.workspace, "capture/raw.jsonl"))
 			case "late pending output":
-				fixture.fake.emit("g", "g")
-				fixture.fake.emit("go", "o")
+				fixture.fake.emit("g")
+				fixture.fake.emit("go")
 				fixture.fake.exit(0, 0)
 				require.Equal(t, "complete", fixture.outcome(t)["captureStatus"])
 			case "timing window":
@@ -596,7 +624,7 @@ func runtimeTimestampCases(t *testing.T) {
 		}
 		hash := sha256.Sum256(source)
 		require.Equal(t, hex.EncodeToString(hash[:]), result["contractSha256"])
-		for _, name := range []string{"states", "events", "raw"} {
+		for _, name := range []string{"states", "events"} {
 			journal, err := os.ReadFile(filepath.Join(fixture.workspace, "capture", name+".jsonl"))
 			require.NoError(t, err)
 			require.NotEmpty(t, journal)

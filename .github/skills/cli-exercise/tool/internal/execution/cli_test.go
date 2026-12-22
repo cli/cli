@@ -14,6 +14,8 @@ import (
 	"github.com/cli/cli/v2/cli-exercise/internal/cliutil"
 	"github.com/cli/cli/v2/cli-exercise/internal/recording"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/image/font/gofont/gomono"
+	"golang.org/x/image/font/gofont/gomonobold"
 )
 
 func TestParseOptions(t *testing.T) {
@@ -77,7 +79,7 @@ func TestRun(t *testing.T) {
 			require.Contains(t, output.String(), `"ok":true`)
 		})
 	}
-	t.Run("native Go owner and thin Node adapter", func(t *testing.T) {
+	t.Run("native Go owner and tui-test", func(t *testing.T) {
 		helper := os.Getenv("CLI_EXERCISE_TEST_HELPER")
 		receiptPath := os.Getenv("CLI_EXERCISE_TEST_RECEIPT")
 		if helper == "" || receiptPath == "" {
@@ -92,6 +94,10 @@ func TestRun(t *testing.T) {
 		require.NoError(t, err)
 		fixtureHash, err := cliutil.SHA256File(fixture)
 		require.NoError(t, err)
+		fonts := t.TempDir()
+		font := filepath.Join(fonts, "Mono-Regular.ttf")
+		require.NoError(t, os.WriteFile(font, gomono.TTF, 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(fonts, "Mono-Bold.ttf"), gomonobold.TTF, 0o600))
 		for _, mode := range []string{"exact", "explore"} {
 			t.Run(mode, func(t *testing.T) {
 				base := t.TempDir()
@@ -228,10 +234,10 @@ func TestRun(t *testing.T) {
 					"action": map[string]any{"type": "select", "label": "Blue"}}, false)
 				err = command.Wait()
 				finished = true
-				require.NoError(t, err, logs.String())
 				var result map[string]any
-				_, err = cliutil.ReadJSON(filepath.Join(workspace, "result.json"), 4<<20, &result)
-				require.NoError(t, err)
+				_, readErr := cliutil.ReadJSON(filepath.Join(workspace, "result.json"), 4<<20, &result)
+				require.NoError(t, readErr, logs.String())
+				require.NoError(t, err, "%s\nresult: %#v", logs.String(), result)
 				require.Equal(t, "passed", result["caseStatus"], result)
 				require.Equal(t, "complete", result["captureStatus"])
 				require.Equal(t, false, result["cleanupError"])
@@ -241,7 +247,7 @@ func TestRun(t *testing.T) {
 				after := send(map[string]any{"op": "observe"}, false)
 				require.NotNil(t, after["result"])
 				render := exec.CommandContext(ctx, helper, "--skill-root", skillRoot, "evidence",
-					"--run-dir", workspace, "--preflight", receiptPath, "--inspection", "all")
+					"--run-dir", workspace, "--preflight", receiptPath, "--inspection", "all", "--font", font)
 				render.Env, render.Dir = []string{}, base
 				rendered, err := render.CombinedOutput()
 				require.NoError(t, err, string(rendered))

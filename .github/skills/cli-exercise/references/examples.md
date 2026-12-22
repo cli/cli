@@ -80,7 +80,7 @@ exercise invocations as preparation, or add input to make it fit.
 
 Input:
 
-> Record this case. If Tuistory is missing, do not install anything.
+> Record this case. If the required tui-test engine is missing, do not install anything.
 
 Run checks only. If the required capability is missing, report blocked with the
 specific missing component and remedy. Do not invoke an installer, switch to
