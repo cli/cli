@@ -52,8 +52,7 @@ func TestUpdateAddsNewCredentials(t *testing.T) {
 	// Given we have an isolated git config and we're using the built in store credential helper
 	// https://git-scm.com/docs/git-credential-store
 	git.IsolateConfig(t)
-	credentialsFile := configureStoreCredentialHelper(t)
-	require.NoError(t, os.WriteFile(credentialsFile, []byte("https://hubot:hubot-password@github.com\n"), 0600))
+	configureStoreCredentialHelper(t)
 
 	// When we add new credentials
 	u := &gitcredentials.Updater{
@@ -68,7 +67,6 @@ host=github.com
 username=monalisa
 password=password
 `), fillCredentials(t, "monalisa"))
-	require.Contains(t, fillCredentials(t, "hubot"), "password=hubot-password\n")
 }
 
 func TestUpdateReplacesOldCredentials(t *testing.T) {

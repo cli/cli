@@ -15,6 +15,7 @@ type Updater struct {
 }
 
 // RejectExisting asks the configured git credential helper to remove credentials for the given hostname and username.
+// Matching depends on the helper. Credentials saved with different capitalization or under another username may remain.
 func (u *Updater) RejectExisting(hostname, username string) error {
 	if username == "" {
 		return errors.New("username cannot be blank")
