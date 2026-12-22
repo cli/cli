@@ -271,6 +271,7 @@ The adapter also bounds its unread event backlog to 64 events. Overflow reports
 an incomplete capture while keeping response delivery available for cleanup;
 it does not silently discard output and report success.
 The Go worker separately bounds its pending output by bytes and message count.
+A closed stdout pipe triggers cleanup even while the owner's stdin remains open.
 A stalled consumer cannot grow that queue indefinitely. Overflow stops capture
 and the owned target without waiting for the consumer, and exits unsuccessfully.
 Already queued output can drain; a final flush has a 3.5-second limit before

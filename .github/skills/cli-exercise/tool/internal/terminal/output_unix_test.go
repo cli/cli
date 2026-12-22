@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -33,6 +34,8 @@ func outputGridFixture() error {
 		!term.IsTerminal(int(os.Stdin.Fd())) {
 		return fmt.Errorf("synthetic Go fixture requires its isolated owned terminal")
 	}
+	// Losing the worker's PTY must not substitute for owned process cleanup.
+	signal.Ignore(syscall.SIGHUP)
 	var grid strings.Builder
 	for row := range 36 {
 		fmt.Fprintf(&grid, "\x1b[%d;1H", row+1)
@@ -155,12 +158,21 @@ func nativeOutputBudgetCases(t *testing.T) {
 						break
 					}
 				}
-				writes <- errors.Join(err, input.Close())
+				if name == "closed output" {
+					// Keep stdin open so EOF cannot trigger the cleanup being tested.
+					writes <- err
+				} else {
+					writes <- errors.Join(err, input.Close())
+				}
 			}()
 			if stalled || name == "closed output" {
+				timeout := 15 * time.Second
+				if name == "closed output" {
+					timeout = 3 * time.Second
+				}
 				require.Eventually(t, func() bool {
 					return errors.Is(syscall.Kill(-group, 0), syscall.ESRCH)
-				}, 15*time.Second, 10*time.Millisecond, "the owned target must stop without waiting for stdout to drain")
+				}, timeout, 10*time.Millisecond, "the owned target must stop without waiting for stdout to drain or stdin to close")
 				group = 0
 			}
 			totalBytes, failures := 0, 0

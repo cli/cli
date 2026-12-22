@@ -337,6 +337,11 @@ func snapshotCases(t *testing.T) {
 }
 
 func receiptCases(t *testing.T) {
+	if !cliutil.ManagedProcesses() {
+		_, err := FromReceipt(context.Background(), "", "")
+		require.ErrorContains(t, err, "owned terminal process cleanup is not implemented")
+		t.Skip("receipt validation requires owned process-group support")
+	}
 	for _, name := range []string{"ready", "old receipt", "changed helper", "changed native engine", "missing native engine", "changed manifests"} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()

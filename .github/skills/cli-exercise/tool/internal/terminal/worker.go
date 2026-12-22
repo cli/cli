@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/cli/cli/v2/cli-exercise/internal/cliutil"
@@ -322,6 +324,10 @@ func WorkerMain(ctx context.Context, args []string, streams cliutil.Streams) int
 		}
 		return 2
 	}
+	// Broken stdout must reach the error path so owned targets are still reaped.
+	sigpipe := make(chan os.Signal, 1)
+	signal.Notify(sigpipe, syscall.SIGPIPE)
+	defer signal.Stop(sigpipe)
 	worker := &worker{output: make(chan queuedOutput, 1028), failure: make(chan error, 1), stop: make(chan struct{})}
 	go worker.write(streams.Out)
 	requests := make(chan workerRequest)
