@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/MakeNowJust/heredoc"
-	"github.com/cenkalti/backoff/v4"
+	"github.com/cenkalti/backoff/v7"
 	"github.com/cli/cli/v2/internal/ghrepo"
 	"github.com/cli/cli/v2/internal/prompter"
 	"github.com/cli/cli/v2/pkg/cmd/agent-task/capi"
@@ -21,6 +21,48 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type testBackOff struct {
+	retries int
+}
+
+func (b *testBackOff) Reset() { b.retries = 0 }
+
+func (b *testBackOff) NextBackOff() time.Duration {
+	if b.retries >= 3 {
+		return backoff.Stop
+	}
+	b.retries++
+	return 0
+}
+
+func TestFetchJobWithBackoffCancellationAndPermanentError(t *testing.T) {
+	fetchErr := errors.New("fetch failed")
+	for _, tt := range []struct {
+		name    string
+		job     *capi.Job
+		err     error
+		wantErr error
+	}{
+		{name: "canceled while waiting", job: &capi.Job{}, wantErr: context.Canceled},
+		{name: "permanent error wins", err: fetchErr, wantErr: fetchErr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			client := &capi.CapiClientMock{
+				GetJobFunc: func(context.Context, string, string, string) (*capi.Job, error) {
+					return tt.job, tt.err
+				},
+			}
+			job, err := fetchJobWithBackoff(ctx, client, ghrepo.New("OWNER", "REPO"), "job", &backoff.ZeroBackOff{})
+			require.Nil(t, job)
+			require.ErrorIs(t, err, tt.wantErr)
+			require.EqualError(t, err, tt.wantErr.Error())
+			require.Len(t, client.GetJobCalls(), 1)
+		})
+	}
+}
 
 func TestNewCmdCreate(t *testing.T) {
 	tests := []struct {
@@ -515,7 +557,7 @@ func Test_createRun(t *testing.T) {
 			}
 
 			// fast backoff
-			tt.opts.BackOff = backoff.WithMaxRetries(&backoff.ZeroBackOff{}, 3)
+			tt.opts.BackOff = &testBackOff{}
 
 			logRenderer := &shared.LogRendererMock{}
 			if tt.logRendererStubs != nil {

@@ -15,8 +15,8 @@ require (
 	github.com/Netflix/go-expect v0.0.0-20220104043353-73e0943537d2
 	github.com/atotto/clipboard v0.1.4
 	github.com/briandowns/spinner v1.23.2
-	github.com/cenkalti/backoff/v4 v4.3.0
 	github.com/cenkalti/backoff/v5 v5.0.3
+	github.com/cenkalti/backoff/v7 v7.1.0
 	github.com/charmbracelet/x/ansi v0.12.1
 	github.com/cli/go-gh/v2 v2.17.1
 	github.com/cli/go-internal v0.0.0-20241025142207-6c48bcd5ce24
