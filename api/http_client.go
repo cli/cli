@@ -35,6 +35,13 @@ type refreshingConfig interface {
 	HostForAPIHost(string) (string, bool)
 }
 
+// requestRefreshingConfig is optionally implemented by a refreshingConfig that
+// inspects the outgoing HTTP request (for example to apply opt-in owner-based
+// multi-account routing).
+type requestRefreshingConfig interface {
+	ActiveTokenWithRefreshForRequest(ctx context.Context, host string, req *http.Request) (auth.Credential, auth.RefreshStatus, error)
+}
+
 type HTTPClientOptions struct {
 	AppVersion    string
 	InvokingAgent string
@@ -260,19 +267,27 @@ func AddAuthTokenHeader(rt http.RoundTripper, cfg config) http.RoundTripper {
 
 // AddAuthTokenHeaderWithRefresh is the refresh-aware counterpart of AddAuthTokenHeader. It renews a near-expiry
 // token before attaching it, and is the attach helper gh's own code uses so its requests go through the
-// refresh path rather than the backward-compatible primitive seam.
+// refresh path rather than the backward-compatible primitive seam. If cfg also implements requestRefreshingConfig,
+// each request is passed to ActiveTokenWithRefreshForRequest.
 func AddAuthTokenHeaderWithRefresh(rt http.RoundTripper, cfg refreshingConfig) http.RoundTripper {
-	return addAuthHeaderRoundTripper(rt, func(_ context.Context, host string) (string, error) {
+	reqCfg, hasReqCfg := cfg.(requestRefreshingConfig)
+	return addAuthHeaderRoundTripperWithRequest(rt, func(ctx context.Context, host string, req *http.Request) (string, error) {
 		// Refreshing is best effort because it happens before actual expiry, and expiry checks can be unreliable due
 		// to clock skew. Continue with the returned token and let the API determine whether it is valid, unless the
 		// token source explicitly signals that the request must abort (ErrMustAbort).
+		lookup := func(h string) (auth.Credential, auth.RefreshStatus, error) {
+			if hasReqCfg {
+				return reqCfg.ActiveTokenWithRefreshForRequest(ctx, h, req)
+			}
+			return cfg.ActiveTokenWithRefresh(h)
+		}
 		var (
 			cred     auth.Credential
 			abortErr error
 		)
 		credentialHost := CredentialHost(host, cfg.HostForAPIHost, func(h string) bool {
 			var err error
-			cred, _, err = cfg.ActiveTokenWithRefresh(h)
+			cred, _, err = lookup(h)
 			if errors.Is(err, auth.ErrMustAbort) {
 				abortErr = err
 				return true
@@ -284,7 +299,7 @@ func AddAuthTokenHeaderWithRefresh(rt http.RoundTripper, cfg refreshingConfig) h
 		}
 		if credentialHost != host || cred.Token == "" {
 			var err error
-			cred, _, err = cfg.ActiveTokenWithRefresh(credentialHost)
+			cred, _, err = lookup(credentialHost)
 			if errors.Is(err, auth.ErrMustAbort) {
 				return "", err
 			}
@@ -297,6 +312,12 @@ func AddAuthTokenHeaderWithRefresh(rt http.RoundTripper, cfg refreshingConfig) h
 // host, unless the Authorization header is already set or the request is a redirect to a different host. tokenForHost
 // encapsulates how the token is resolved across the primitive and refresh-aware paths.
 func addAuthHeaderRoundTripper(rt http.RoundTripper, tokenForHost func(ctx context.Context, host string) (string, error)) http.RoundTripper {
+	return addAuthHeaderRoundTripperWithRequest(rt, func(ctx context.Context, host string, _ *http.Request) (string, error) {
+		return tokenForHost(ctx, host)
+	})
+}
+
+func addAuthHeaderRoundTripperWithRequest(rt http.RoundTripper, tokenForRequest func(ctx context.Context, host string, req *http.Request) (string, error)) http.RoundTripper {
 	return &funcTripper{roundTrip: func(req *http.Request) (*http.Response, error) {
 		// If the header is already set in the request, don't overwrite it.
 		if req.Header.Get(authorization) != "" {
@@ -309,8 +330,20 @@ func addAuthHeaderRoundTripper(rt http.RoundTripper, tokenForHost func(ctx conte
 			return rt.RoundTrip(req)
 		}
 
+		// On a same-host redirect, carry forward the previous hop's Authorization
+		// header so owner-routed requests redirected to ownerless URLs (such as
+		// /repositories/{id}) keep the account selected for the initial request.
+		if req.Response != nil && req.Response.Request != nil {
+			if prevAuth := req.Response.Request.Header.Get(authorization); prevAuth != "" {
+				cloned := *req
+				cloned.Header = req.Header.Clone()
+				cloned.Header.Set(authorization, prevAuth)
+				return rt.RoundTrip(&cloned)
+			}
+		}
+
 		hostnameInRequest := ghauth.NormalizeHostname(getHostname(req))
-		token, err := tokenForHost(req.Context(), hostnameInRequest)
+		token, err := tokenForRequest(req.Context(), hostnameInRequest, req)
 		if err != nil {
 			if req.Body != nil {
 				_ = req.Body.Close()
