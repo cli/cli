@@ -1,6 +1,7 @@
 package search
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -59,6 +60,50 @@ func TestStandardSearchString(t *testing.T) {
 			out: `"quote keywords"`,
 		},
 		{
+			name: "preserves standalone quoted keywords",
+			query: Query{
+				Keywords: []string{`"formatKeywords"`, `"quote keywords"`, `"foo:bar"`},
+			},
+			out: `"formatKeywords" "quote keywords" "foo:bar"`,
+		},
+		{
+			name: "quotes empty quoted keyword",
+			query: Query{
+				Keywords: []string{`""`},
+			},
+			out: `"\"\""`,
+		},
+		{
+			name: "quotes embedded and unmatched quotes",
+			query: Query{
+				Keywords: []string{`quote "keywords"`, `quote "keywords`},
+			},
+			out: `"quote \"keywords\"" "quote \"keywords"`,
+		},
+		{
+			name: "escapes controls and backslashes in quoted keywords",
+			query: Query{
+				Keywords: []string{"\"quote\tkeywords\"", "\"quote\\keywords\""},
+			},
+			out: "\"\\\"quote\\tkeywords\\\"\" \"\\\"quote\\\\keywords\\\"\"",
+		},
+		{
+			name: "quotes qualifier value with quotes",
+			query: Query{
+				Keywords: []string{`repo:"cli/cli"`},
+			},
+			out: `repo:"\"cli/cli\""`,
+		},
+		{
+			name: "quotes quote-bearing qualifier values",
+			query: Query{
+				Qualifiers: Qualifiers{
+					Topic: []string{`"quote qualifier"`},
+				},
+			},
+			out: `topic:"\"quote qualifier\""`,
+		},
+		{
 			name: "quotes keywords that are qualifiers",
 			query: Query{
 				Keywords: []string{"quote:keywords", "quote:multiword keywords"},
@@ -102,7 +147,11 @@ func TestStandardSearchString(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.out, tt.query.StandardSearchString())
+			keywords := slices.Clone(tt.query.Keywords)
+			got := tt.query.StandardSearchString()
+			assert.Equal(t, tt.out, got)
+			assert.Equal(t, got, tt.query.StandardSearchString())
+			assert.Equal(t, keywords, tt.query.Keywords)
 		})
 	}
 }
@@ -123,6 +172,13 @@ func TestAdvancedIssueSearchString(t *testing.T) {
 				Keywords: []string{"quote keywords"},
 			},
 			out: `"quote keywords"`,
+		},
+		{
+			name: "preserves standalone quoted keywords",
+			query: Query{
+				Keywords: []string{`"formatKeywords"`, `"quote keywords"`, `"foo:bar"`},
+			},
+			out: `"formatKeywords" "quote keywords" "foo:bar"`,
 		},
 		{
 			name: "quotes keywords that are qualifiers",
@@ -233,7 +289,11 @@ func TestAdvancedIssueSearchString(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.out, tt.query.AdvancedIssueSearchString())
+			keywords := slices.Clone(tt.query.Keywords)
+			got := tt.query.AdvancedIssueSearchString()
+			assert.Equal(t, tt.out, got)
+			assert.Equal(t, got, tt.query.AdvancedIssueSearchString())
+			assert.Equal(t, keywords, tt.query.Keywords)
 		})
 	}
 }
