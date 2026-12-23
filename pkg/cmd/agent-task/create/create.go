@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cenkalti/backoff/v4"
+	"github.com/cenkalti/backoff/v7"
 
 	"github.com/MakeNowJust/heredoc"
 	"github.com/cli/cli/v2/internal/gh"
@@ -214,12 +214,11 @@ func fetchJobSessionURL(ctx context.Context, client capi.CapiClient, repo ghrepo
 	}
 
 	if bo == nil {
-		bo = backoff.NewExponentialBackOff(
-			backoff.WithMaxElapsedTime(10*time.Second),
-			backoff.WithInitialInterval(300*time.Millisecond),
-			backoff.WithMaxInterval(10*time.Second),
-			backoff.WithMultiplier(1.5),
-		)
+		exponential := backoff.NewExponentialBackOff()
+		exponential.InitialInterval = 300 * time.Millisecond
+		exponential.MaxInterval = 10 * time.Second
+		exponential.Multiplier = 1.5
+		bo = exponential
 	}
 
 	jobWithPR, err := fetchJobWithBackoff(ctx, client, repo, job.ID, bo)
@@ -236,21 +235,23 @@ func fetchJobWithBackoff(ctx context.Context, client capi.CapiClient, repo ghrep
 	// sentinel error to signal timeout
 	var errPRNotReady = errors.New("job not ready")
 
-	var result *capi.Job
-	retryErr := backoff.Retry(func() error {
+	result, retryErr := backoff.Retry(ctx, func() (*capi.Job, error) {
 		j, err := client.GetJob(ctx, repo.RepoOwner(), repo.RepoName(), jobID)
 		if err != nil {
 			// Do not retry on GetJob errors; surface immediately.
-			return backoff.Permanent(err)
+			return nil, backoff.Permanent(err)
 		}
 		if j.PullRequest != nil && j.PullRequest.Number > 0 {
-			result = j
-			return nil
+			return j, nil
 		}
-		return errPRNotReady
-	}, backoff.WithContext(bo, ctx))
+		return nil, errPRNotReady
+	}, backoff.WithBackOff(bo), backoff.WithMaxElapsedTime(10*time.Second))
 
 	if retryErr != nil {
+		if ctx.Err() != nil && !errors.Is(retryErr, backoff.ErrPermanent) {
+			return nil, ctx.Err()
+		}
+		retryErr = backoff.LastError(retryErr)
 		if errors.Is(retryErr, errPRNotReady) {
 			// Timed out
 			return nil, nil

@@ -39,7 +39,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cenkalti/backoff/v4"
+	"github.com/cenkalti/backoff/v7"
 	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/internal/ghinstance"
 	"github.com/cli/cli/v2/internal/safeurl"
@@ -1298,7 +1298,7 @@ func (a *API) setHeaders(req *http.Request) {
 // only when the returned response has a >=500 status code.
 func (a *API) withRetry(f func() (*http.Response, error)) (*http.Response, error) {
 	bo := backoff.NewConstantBackOff(a.retryBackoff)
-	return backoff.RetryWithData(func() (*http.Response, error) {
+	resp, err := backoff.Retry(context.Background(), func() (*http.Response, error) {
 		resp, err := f()
 		if err != nil {
 			return nil, backoff.Permanent(err)
@@ -1307,7 +1307,8 @@ func (a *API) withRetry(f func() (*http.Response, error)) (*http.Response, error
 			return resp, nil
 		}
 		return nil, fmt.Errorf("received response with status code %d", resp.StatusCode)
-	}, backoff.WithMaxRetries(bo, 3))
+	}, backoff.WithBackOff(bo), backoff.WithMaxTries(4), backoff.WithMaxElapsedTime(0))
+	return resp, backoff.LastError(err)
 }
 
 // ExternalHTTPClient returns an HTTP client for requests to non-GitHub hosts.

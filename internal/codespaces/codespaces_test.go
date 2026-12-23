@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cenkalti/backoff/v4"
+	"github.com/cenkalti/backoff/v7"
 	"github.com/cli/cli/v2/internal/codespaces/api"
 	"github.com/stretchr/testify/require"
 )
@@ -79,6 +79,23 @@ func TestWaitUntilCodespaceConnectionReady_WhenAlreadyReady(t *testing.T) {
 	if result.State != api.CodespaceStateAvailable {
 		t.Fatalf("Expected final state to be %s, but was %s", api.CodespaceStateAvailable, result.State)
 	}
+}
+
+func TestWaitUntilCodespaceConnectionReady_Canceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := waitUntilCodespaceConnectionReady(ctx, &mockProgressIndicator{}, &mockApiClient{}, &api.Codespace{State: api.CodespaceStateStarting})
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestWaitUntilCodespaceConnectionReady_Timeout(t *testing.T) {
+	previous := codespaceStatePollingBackoff
+	codespaceStatePollingBackoff = &backoff.StopBackOff{}
+	t.Cleanup(func() { codespaceStatePollingBackoff = previous })
+
+	_, err := waitUntilCodespaceConnectionReady(context.Background(), &mockProgressIndicator{}, &mockApiClient{}, &api.Codespace{State: api.CodespaceStateStarting})
+	require.EqualError(t, err, "timed out while waiting for the codespace to start")
 }
 
 func TestWaitUntilCodespaceConnectionReady_PollsApi(t *testing.T) {
