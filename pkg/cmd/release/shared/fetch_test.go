@@ -181,6 +181,26 @@ func TestFetchReleaseNotFoundWhenBothLookupsMiss(t *testing.T) {
 	require.ErrorIs(t, err, ErrReleaseNotFound)
 }
 
+func TestFetchReleasePublishedLookupError(t *testing.T) {
+	fakeHTTP := &httpmock.Registry{}
+	defer fakeHTTP.Verify(t)
+
+	repo, err := ghrepo.FromFullName("owner/repo")
+	require.NoError(t, err)
+
+	fakeHTTP.Register(
+		httpmock.REST("GET", "repos/owner/repo/releases/tags/v1.2.3"),
+		httpmock.JSONErrorResponse(500, api.HTTPError{StatusCode: 500, Message: "server error"}),
+	)
+	fakeHTTP.Register(
+		httpmock.GraphQL(`query RepositoryReleaseByTag\b`),
+		httpmock.StringResponse(`{"data": {"repository": {"release": {"databaseId": 1, "isDraft": false}}}}`),
+	)
+
+	_, err = FetchRelease(context.Background(), &http.Client{Transport: fakeHTTP}, repo, "v1.2.3")
+	require.EqualError(t, err, "HTTP 500: server error (https://api.github.com/repos/owner/repo/releases/tags/v1.2.3)")
+}
+
 func TestDigestAlgForRef(t *testing.T) {
 	tests := []struct {
 		name     string
