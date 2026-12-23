@@ -9,6 +9,11 @@ type mockGitClient struct {
 	mock.Mock
 }
 
+func (g *mockGitClient) AuthenticatedCommandOutput(commandArgs []string) ([]byte, error) {
+	args := g.Called(commandArgs)
+	return []byte(args.String(0)), args.Error(1)
+}
+
 func (g *mockGitClient) CheckoutBranch(branch string) error {
 	args := g.Called(branch)
 	return args.Error(0)

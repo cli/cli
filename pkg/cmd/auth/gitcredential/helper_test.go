@@ -1,54 +1,193 @@
 package login
 
 import (
+	"bytes"
+	"encoding/base64"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/MakeNowJust/heredoc"
+	"github.com/cli/cli/v2/git"
+	"github.com/cli/cli/v2/internal/authresolve"
+	ghconfig "github.com/cli/cli/v2/internal/config"
 	"github.com/cli/cli/v2/internal/gh"
+	ghmock "github.com/cli/cli/v2/internal/gh/mock"
+	"github.com/cli/cli/v2/internal/keyring"
+	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/cli/cli/v2/pkg/iostreams"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type tinyConfig map[string]string
 
-func (c tinyConfig) ActiveTokenWithRefresh(host string) (gh.Credential, gh.RefreshStatus, error) {
+type tinyFullConfig struct {
+	gh.Config
+	auth *tinyAuthConfig
+}
+
+func (c *tinyFullConfig) Authentication() gh.AuthConfig { return c.auth }
+
+type tinyAuthConfig struct {
+	gh.AuthConfig
+	tc tinyConfig
+}
+
+func (c *tinyAuthConfig) EnvToken(host string) (gh.Credential, bool) {
+	src := c.tc["_source"]
+	tok := c.tc[fmt.Sprintf("%s:%s", host, "oauth_token")]
+	if tok != "" && strings.HasSuffix(src, "_TOKEN") {
+		return gh.Credential{Token: tok, Source: src}, true
+	}
+	return gh.Credential{}, false
+}
+
+func (c *tinyAuthConfig) ActiveToken(host string) gh.Credential {
+	cred, _, _ := c.ActiveTokenWithRefresh(host)
+	return cred
+}
+
+func (c *tinyAuthConfig) ActiveTokenWithRefresh(host string) (gh.Credential, gh.RefreshStatus, error) {
 	status := gh.RefreshStatusInapplicable
-	switch c["_refresh_status"] {
+	switch c.tc["_refresh_status"] {
 	case "expired":
 		status = gh.RefreshStatusExpired
 	}
 	return gh.Credential{
-		Token:        c[fmt.Sprintf("%s:%s", host, "oauth_token")],
-		Source:       c["_source"],
-		RefreshToken: c["_refresh_token"],
+		Token:        c.tc[fmt.Sprintf("%s:%s", host, "oauth_token")],
+		Source:       c.tc["_source"],
+		RefreshToken: c.tc["_refresh_token"],
 	}, status, nil
 }
 
-func (c tinyConfig) ActiveUser(host string) (string, error) {
-	return c[fmt.Sprintf("%s:%s", host, "user")], nil
+func (c *tinyAuthConfig) ActiveUser(host string) (string, error) {
+	return c.tc[fmt.Sprintf("%s:%s", host, "user")], nil
+}
+
+func (c *tinyAuthConfig) UsersForHost(string) []string { return nil }
+func (c *tinyAuthConfig) TokenForUser(string, string) (gh.Credential, error) {
+	return gh.Credential{}, nil
+}
+func (c *tinyAuthConfig) TokenForUserWithRefresh(string, string) (gh.Credential, gh.RefreshStatus, error) {
+	return gh.Credential{}, gh.RefreshStatusInapplicable, nil
+}
+func (c *tinyAuthConfig) HostForAPIHost(string) (string, bool) { return "", false }
+func (c *tinyAuthConfig) Hosts() []string {
+	seen := map[string]struct{}{}
+	var hosts []string
+	for k := range c.tc {
+		if h, _, ok := strings.Cut(k, ":"); ok && h != "" {
+			if _, dup := seen[h]; !dup {
+				seen[h] = struct{}{}
+				hosts = append(hosts, h)
+			}
+		}
+	}
+	return hosts
+}
+func (c *tinyAuthConfig) HasStoredHostConfig(host string) bool {
+	return c.tc[fmt.Sprintf("%s:oauth_token", host)] != "" || c.tc[fmt.Sprintf("%s:user", host)] != ""
+}
+
+func tinyOpts(op string, cfg tinyConfig) CredentialOptions {
+	base := ghconfig.NewMockConfig()
+	fc := &tinyFullConfig{Config: base, auth: &tinyAuthConfig{AuthConfig: base.Authentication(), tc: cfg}}
+	cfgFunc := func() (gh.Config, error) { return fc, nil }
+	return CredentialOptions{
+		Operation: op,
+		Config:    cfgFunc,
+		Resolver:  authresolve.New(cfgFunc),
+	}
+}
+
+func TestNewCmdCredential(t *testing.T) {
+	tests := []struct {
+		name          string
+		args          []string
+		envAccount    string
+		wantOp        string
+		wantSelection authresolve.Selection
+		wantErr       bool
+	}{
+		{
+			name:          "get without GH_ACCOUNT clears selection",
+			args:          []string{"get"},
+			envAccount:    "",
+			wantOp:        "get",
+			wantSelection: authresolve.Selection{},
+		},
+		{
+			name:          "get reads GH_ACCOUNT",
+			args:          []string{"get"},
+			envAccount:    "bob",
+			wantOp:        "get",
+			wantSelection: authresolve.Selection{Account: "bob", Source: authresolve.SourceEnvAccount},
+		},
+		{
+			name:    "missing operation argument errors",
+			args:    []string{},
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("GH_ACCOUNT", tt.envAccount)
+
+			ios, _, _, _ := iostreams.Test()
+			cfgFunc := func() (gh.Config, error) { return ghconfig.NewMockConfig(), nil }
+			resolver := authresolve.New(cfgFunc)
+			f := &cmdutil.Factory{
+				IOStreams:       ios,
+				Config:          cfgFunc,
+				AccountResolver: resolver,
+			}
+
+			var gotOpts *CredentialOptions
+			cmd := NewCmdCredential(f, func(opts *CredentialOptions) error {
+				gotOpts = opts
+				return nil
+			})
+			cmd.SetArgs(tt.args)
+			cmd.SetOut(&bytes.Buffer{})
+			cmd.SetErr(&bytes.Buffer{})
+
+			_, err := cmd.ExecuteC()
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, gotOpts)
+			assert.Equal(t, tt.wantOp, gotOpts.Operation)
+			assert.Equal(t, tt.wantSelection, resolver.Selection())
+		})
+	}
 }
 
 func Test_helperRun(t *testing.T) {
 	tests := []struct {
-		name       string
-		opts       CredentialOptions
-		input      string
-		wantStdout string
-		wantStderr string
-		wantErr    bool
+		name          string
+		opts          CredentialOptions
+		setupResolver func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error))
+		input         string
+		wantStdout    string
+		wantStderr    string
+		wantErr       bool
 	}{
 		{
 			name: "host only, credentials found",
-			opts: CredentialOptions{
-				Operation: "get",
-				Config: func() (config, error) {
-					return tinyConfig{
-						"_source":                 "/Users/monalisa/.config/gh/hosts.yml",
-						"example.com:user":        "monalisa",
-						"example.com:oauth_token": "OTOKEN",
-					}, nil
-				},
-			},
+			opts: tinyOpts("get", tinyConfig{
+				"_source":                 "/Users/monalisa/.config/gh/hosts.yml",
+				"example.com:user":        "monalisa",
+				"example.com:oauth_token": "OTOKEN",
+			}),
 			input: heredoc.Doc(`
 				protocol=https
 				host=example.com
@@ -64,16 +203,11 @@ func Test_helperRun(t *testing.T) {
 		},
 		{
 			name: "host plus user",
-			opts: CredentialOptions{
-				Operation: "get",
-				Config: func() (config, error) {
-					return tinyConfig{
-						"_source":                 "/Users/monalisa/.config/gh/hosts.yml",
-						"example.com:user":        "monalisa",
-						"example.com:oauth_token": "OTOKEN",
-					}, nil
-				},
-			},
+			opts: tinyOpts("get", tinyConfig{
+				"_source":                 "/Users/monalisa/.config/gh/hosts.yml",
+				"example.com:user":        "monalisa",
+				"example.com:oauth_token": "OTOKEN",
+			}),
 			input: heredoc.Doc(`
 				protocol=https
 				host=example.com
@@ -90,16 +224,11 @@ func Test_helperRun(t *testing.T) {
 		},
 		{
 			name: "gist host",
-			opts: CredentialOptions{
-				Operation: "get",
-				Config: func() (config, error) {
-					return tinyConfig{
-						"_source":                "/Users/monalisa/.config/gh/hosts.yml",
-						"github.com:user":        "monalisa",
-						"github.com:oauth_token": "OTOKEN",
-					}, nil
-				},
-			},
+			opts: tinyOpts("get", tinyConfig{
+				"_source":                "/Users/monalisa/.config/gh/hosts.yml",
+				"github.com:user":        "monalisa",
+				"github.com:oauth_token": "OTOKEN",
+			}),
 			input: heredoc.Doc(`
 				protocol=https
 				host=gist.github.com
@@ -116,16 +245,11 @@ func Test_helperRun(t *testing.T) {
 		},
 		{
 			name: "url input",
-			opts: CredentialOptions{
-				Operation: "get",
-				Config: func() (config, error) {
-					return tinyConfig{
-						"_source":                 "/Users/monalisa/.config/gh/hosts.yml",
-						"example.com:user":        "monalisa",
-						"example.com:oauth_token": "OTOKEN",
-					}, nil
-				},
-			},
+			opts: tinyOpts("get", tinyConfig{
+				"_source":                 "/Users/monalisa/.config/gh/hosts.yml",
+				"example.com:user":        "monalisa",
+				"example.com:oauth_token": "OTOKEN",
+			}),
 			input: heredoc.Doc(`
 				url=https://monalisa@example.com
 			`),
@@ -140,15 +264,10 @@ func Test_helperRun(t *testing.T) {
 		},
 		{
 			name: "host only, no credentials found",
-			opts: CredentialOptions{
-				Operation: "get",
-				Config: func() (config, error) {
-					return tinyConfig{
-						"_source":          "/Users/monalisa/.config/gh/hosts.yml",
-						"example.com:user": "monalisa",
-					}, nil
-				},
-			},
+			opts: tinyOpts("get", tinyConfig{
+				"_source":          "/Users/monalisa/.config/gh/hosts.yml",
+				"example.com:user": "monalisa",
+			}),
 			input: heredoc.Doc(`
 				protocol=https
 				host=example.com
@@ -159,16 +278,11 @@ func Test_helperRun(t *testing.T) {
 		},
 		{
 			name: "user mismatch",
-			opts: CredentialOptions{
-				Operation: "get",
-				Config: func() (config, error) {
-					return tinyConfig{
-						"_source":                 "/Users/monalisa/.config/gh/hosts.yml",
-						"example.com:user":        "monalisa",
-						"example.com:oauth_token": "OTOKEN",
-					}, nil
-				},
-			},
+			opts: tinyOpts("get", tinyConfig{
+				"_source":                 "/Users/monalisa/.config/gh/hosts.yml",
+				"example.com:user":        "monalisa",
+				"example.com:oauth_token": "OTOKEN",
+			}),
 			input: heredoc.Doc(`
 				protocol=https
 				host=example.com
@@ -180,15 +294,10 @@ func Test_helperRun(t *testing.T) {
 		},
 		{
 			name: "no username configured",
-			opts: CredentialOptions{
-				Operation: "get",
-				Config: func() (config, error) {
-					return tinyConfig{
-						"_source":                 "/Users/monalisa/.config/gh/hosts.yml",
-						"example.com:oauth_token": "OTOKEN",
-					}, nil
-				},
-			},
+			opts: tinyOpts("get", tinyConfig{
+				"_source":                 "/Users/monalisa/.config/gh/hosts.yml",
+				"example.com:oauth_token": "OTOKEN",
+			}),
 			input: heredoc.Doc(`
 				protocol=https
 				host=example.com
@@ -204,15 +313,10 @@ func Test_helperRun(t *testing.T) {
 		},
 		{
 			name: "token from env",
-			opts: CredentialOptions{
-				Operation: "get",
-				Config: func() (config, error) {
-					return tinyConfig{
-						"_source":                 "GITHUB_ENTERPRISE_TOKEN",
-						"example.com:oauth_token": "OTOKEN",
-					}, nil
-				},
-			},
+			opts: tinyOpts("get", tinyConfig{
+				"_source":                 "GITHUB_ENTERPRISE_TOKEN",
+				"example.com:oauth_token": "OTOKEN",
+			}),
 			input: heredoc.Doc(`
 				protocol=https
 				host=example.com
@@ -229,17 +333,12 @@ func Test_helperRun(t *testing.T) {
 		},
 		{
 			name: "refreshable token, authtype capability present",
-			opts: CredentialOptions{
-				Operation: "get",
-				Config: func() (config, error) {
-					return tinyConfig{
-						"_source":                 "/Users/monalisa/.config/gh/hosts.yml",
-						"_refresh_token":          "RTOKEN",
-						"example.com:user":        "monalisa",
-						"example.com:oauth_token": "OTOKEN",
-					}, nil
-				},
-			},
+			opts: tinyOpts("get", tinyConfig{
+				"_source":                 "/Users/monalisa/.config/gh/hosts.yml",
+				"_refresh_token":          "RTOKEN",
+				"example.com:user":        "monalisa",
+				"example.com:oauth_token": "OTOKEN",
+			}),
 			input: heredoc.Doc(`
 				capability[]=authtype
 				protocol=https
@@ -259,17 +358,12 @@ func Test_helperRun(t *testing.T) {
 		},
 		{
 			name: "refreshable token, authtype capability absent",
-			opts: CredentialOptions{
-				Operation: "get",
-				Config: func() (config, error) {
-					return tinyConfig{
-						"_source":                 "/Users/monalisa/.config/gh/hosts.yml",
-						"_refresh_token":          "RTOKEN",
-						"example.com:user":        "monalisa",
-						"example.com:oauth_token": "OTOKEN",
-					}, nil
-				},
-			},
+			opts: tinyOpts("get", tinyConfig{
+				"_source":                 "/Users/monalisa/.config/gh/hosts.yml",
+				"_refresh_token":          "RTOKEN",
+				"example.com:user":        "monalisa",
+				"example.com:oauth_token": "OTOKEN",
+			}),
 			input: heredoc.Doc(`
 				protocol=https
 				host=example.com
@@ -285,16 +379,11 @@ func Test_helperRun(t *testing.T) {
 		},
 		{
 			name: "non-refreshable token, authtype capability present",
-			opts: CredentialOptions{
-				Operation: "get",
-				Config: func() (config, error) {
-					return tinyConfig{
-						"_source":                 "/Users/monalisa/.config/gh/hosts.yml",
-						"example.com:user":        "monalisa",
-						"example.com:oauth_token": "OTOKEN",
-					}, nil
-				},
-			},
+			opts: tinyOpts("get", tinyConfig{
+				"_source":                 "/Users/monalisa/.config/gh/hosts.yml",
+				"example.com:user":        "monalisa",
+				"example.com:oauth_token": "OTOKEN",
+			}),
 			input: heredoc.Doc(`
 				capability[]=authtype
 				protocol=https
@@ -311,16 +400,11 @@ func Test_helperRun(t *testing.T) {
 		},
 		{
 			name: "expired refresh token",
-			opts: CredentialOptions{
-				Operation: "get",
-				Config: func() (config, error) {
-					return tinyConfig{
-						"_source":          "/Users/monalisa/.config/gh/hosts.yml",
-						"_refresh_status":  "expired",
-						"example.com:user": "monalisa",
-					}, nil
-				},
-			},
+			opts: tinyOpts("get", tinyConfig{
+				"_source":          "/Users/monalisa/.config/gh/hosts.yml",
+				"_refresh_status":  "expired",
+				"example.com:user": "monalisa",
+			}),
 			input: heredoc.Doc(`
 				protocol=https
 				host=example.com
@@ -348,6 +432,663 @@ func Test_helperRun(t *testing.T) {
 			},
 			wantErr: true,
 		},
+		{
+			name: "resolver selects GH_ACCOUNT override even when git passes another username",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "alice", "ALICE_TOKEN", "", false)
+				require.NoError(t, err)
+				_, err = cfg.Authentication().Login("github.com", "bob", "BOB_TOKEN", "", false)
+				require.NoError(t, err)
+				require.NoError(t, cfg.Authentication().SwitchUser("github.com", "alice"))
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				r := authresolve.New(cfgFunc)
+				r.SetSelection(authresolve.Selection{Account: "bob", Source: authresolve.SourceEnvAccount})
+				return r, cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=github.com
+				username=alice
+			`),
+			wantStdout: heredoc.Doc(`
+				protocol=https
+				host=github.com
+				username=bob
+				password=BOB_TOKEN
+			`),
+		},
+		{
+			name: "resolver honors GH_TOKEN ahead of GH_ACCOUNT",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "bob", "BOB_TOKEN", "", false)
+				require.NoError(t, err)
+				t.Setenv("GH_TOKEN", "ENV_TOKEN")
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				r := authresolve.New(cfgFunc)
+				r.SetSelection(authresolve.Selection{Account: "bob", Source: authresolve.SourceEnvAccount})
+				return r, cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=github.com
+			`),
+			wantStdout: heredoc.Doc(`
+				protocol=https
+				host=github.com
+				username=x-access-token
+				password=ENV_TOKEN
+			`),
+		},
+		{
+			name: "resolver handles gist.github.com with GH_ACCOUNT override",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "bob", "BOB_TOKEN", "", false)
+				require.NoError(t, err)
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				r := authresolve.New(cfgFunc)
+				r.SetSelection(authresolve.Selection{Account: "bob", Source: authresolve.SourceEnvAccount})
+				return r, cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=gist.github.com
+			`),
+			wantStdout: heredoc.Doc(`
+				protocol=https
+				host=gist.github.com
+				username=bob
+				password=BOB_TOKEN
+			`),
+		},
+		{
+			name: "resolver handles GHES gist host with GH_ACCOUNT override",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("ghe.internal", "alice-ghe", "ALICE_GHE", "", false)
+				require.NoError(t, err)
+				_, err = cfg.Authentication().Login("ghe.internal", "bob-ghe", "BOB_GHE", "", false)
+				require.NoError(t, err)
+				require.NoError(t, cfg.Authentication().SwitchUser("ghe.internal", "alice-ghe"))
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				r := authresolve.New(cfgFunc)
+				r.SetSelection(authresolve.Selection{Account: "bob-ghe", Source: authresolve.SourceEnvAccount})
+				return r, cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=gist.ghe.internal
+			`),
+			wantStdout: heredoc.Doc(`
+				protocol=https
+				host=gist.ghe.internal
+				username=bob-ghe
+				password=BOB_GHE
+			`),
+		},
+		{
+			name: "resolver fails closed for unknown GH_ACCOUNT on known host",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "alice", "ALICE_TOKEN", "", false)
+				require.NoError(t, err)
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				r := authresolve.New(cfgFunc)
+				r.SetSelection(authresolve.Selection{Account: "ghost", Source: authresolve.SourceEnvAccount})
+				return r, cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=github.com
+			`),
+			wantErr:    true,
+			wantStdout: "quit=true\n",
+			wantStderr: "account \"ghost\" is not logged in on github.com; run `gh auth login --hostname github.com`\n",
+		},
+		{
+			name: "resolver leaves unknown external host unauthenticated without error spam",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "alice", "ALICE_TOKEN", "", false)
+				require.NoError(t, err)
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				r := authresolve.New(cfgFunc)
+				r.SetSelection(authresolve.Selection{Account: "alice", Source: authresolve.SourceEnvAccount})
+				return r, cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=other-git.example
+			`),
+			wantErr:    true,
+			wantStderr: "",
+		},
+		{
+			name: "multi-account resolves saved user requested via standard git credential username",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "alice", "ALICE_TOKEN", "", false)
+				require.NoError(t, err)
+				_, err = cfg.Authentication().Login("github.com", "bob", "BOB_TOKEN", "", false)
+				require.NoError(t, err)
+				require.NoError(t, cfg.Authentication().SwitchUser("github.com", "alice"))
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				return authresolve.New(cfgFunc), cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=github.com
+				username=bob
+			`),
+			wantStdout: heredoc.Doc(`
+				protocol=https
+				host=github.com
+				username=bob
+				password=BOB_TOKEN
+			`),
+		},
+		{
+			name: "multi-account rejects unsaved username via standard git credential mismatch",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "alice", "ALICE_TOKEN", "", false)
+				require.NoError(t, err)
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				return authresolve.New(cfgFunc), cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=github.com
+				username=hubot
+			`),
+			wantErr:    true,
+			wantStderr: "",
+		},
+		{
+			name: "git-credential never leaks github.com token to an api_host gateway",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "alice", "ALICE_TOKEN", "", false)
+				require.NoError(t, err)
+				cfg.Set("github.com", "api_host", "gateway.internal")
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				return authresolve.New(cfgFunc), cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=gateway.internal
+			`),
+			wantErr:    true,
+			wantStderr: "",
+		},
+		{
+			name: "git-credential suppresses api_host lookup errors when GH_ACCOUNT is missing on mapped host",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "alice", "ALICE_TOKEN", "", false)
+				require.NoError(t, err)
+				cfg.Set("github.com", "api_host", "gateway.internal")
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				r := authresolve.New(cfgFunc)
+				r.SetSelection(authresolve.Selection{Account: "ghost", Source: authresolve.SourceEnvAccount})
+				return r, cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=gateway.internal
+			`),
+			wantErr:    true,
+			wantStderr: "",
+		},
+		{
+			name: "legacy token-only hosts.yml without user falls back to x-access-token when Git passes a username",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "hosts:\n  ghe.corp:\n    oauth_token: LEGACY_NO_USER_TOK\n")
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				return authresolve.New(cfgFunc), cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=ghe.corp
+				username=someuser
+			`),
+			wantStdout: heredoc.Doc(`
+				protocol=https
+				host=ghe.corp
+				username=x-access-token
+				password=LEGACY_NO_USER_TOK
+			`),
+		},
+		{
+			name: "legacy token-only hosts.yml with user x-access-token falls back when Git passes a username",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "hosts:\n  ghe.corp:\n    user: x-access-token\n    oauth_token: LEGACY_XAT_TOK\n")
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				return authresolve.New(cfgFunc), cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=ghe.corp
+				username=someuser
+			`),
+			wantStdout: heredoc.Doc(`
+				protocol=https
+				host=ghe.corp
+				username=x-access-token
+				password=LEGACY_XAT_TOK
+			`),
+		},
+		{
+			name: "multi-account honors GH_TOKEN ahead of git credential username",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "alice", "ALICE_TOKEN", "", false)
+				require.NoError(t, err)
+				_, err = cfg.Authentication().Login("github.com", "bob", "BOB_TOKEN", "", false)
+				require.NoError(t, err)
+				t.Setenv("GH_TOKEN", "ENV_TOKEN")
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				return authresolve.New(cfgFunc), cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=github.com
+				username=bob
+			`),
+			wantStdout: heredoc.Doc(`
+				protocol=https
+				host=github.com
+				username=x-access-token
+				password=ENV_TOKEN
+			`),
+		},
+		{
+			name: "resolver emits ephemeral=1 for refreshable token with GH_ACCOUNT",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "alice", "ALICE_TOKEN", "", false)
+				require.NoError(t, err)
+				tokenExp := time.Now().Add(time.Hour)
+				refreshExp := time.Now().Add(24 * time.Hour)
+				_, err = cfg.Authentication().LoginRefreshable("github.com", "bob", gh.Credential{
+					Token:                 "BOB_REFRESHABLE",
+					ExpiresAt:             &tokenExp,
+					RefreshToken:          "BOB_REFRESH",
+					RefreshTokenExpiresAt: &refreshExp,
+				}, "", false)
+				require.NoError(t, err)
+				require.NoError(t, cfg.Authentication().SwitchUser("github.com", "alice"))
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				r := authresolve.New(cfgFunc)
+				r.SetSelection(authresolve.Selection{Account: "bob", Source: authresolve.SourceEnvAccount})
+				return r, cfgFunc
+			},
+			input: heredoc.Doc(`
+				capability[]=authtype
+				protocol=https
+				host=github.com
+			`),
+			wantStdout: heredoc.Docf(`
+				capability[]=authtype
+				protocol=https
+				host=github.com
+				username=bob
+				authtype=Basic
+				credential=%s
+				ephemeral=1
+			`, base64.StdEncoding.EncodeToString([]byte("bob:BOB_REFRESHABLE"))),
+		},
+		{
+			name: "resolver prints expiry message for expired selected account",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				cfg.Authentication().(*ghconfig.AuthConfig).SetTokenRefresher(&ghmock.TokenRefresherMock{
+					RefreshFunc: func(_, _ string) (gh.RefreshableCredential, error) {
+						return gh.RefreshableCredential{}, gh.ErrRefreshTokenInvalid
+					},
+				})
+				tokenExp := time.Now().Add(-time.Hour)
+				refreshExp := time.Now().Add(time.Hour)
+				_, err := cfg.Authentication().LoginRefreshable("github.com", "bob", gh.Credential{
+					Token:                 "BOB_OLD",
+					ExpiresAt:             &tokenExp,
+					RefreshToken:          "BOB_EXPIRED_REFRESH",
+					RefreshTokenExpiresAt: &refreshExp,
+				}, "", false)
+				require.NoError(t, err)
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				r := authresolve.New(cfgFunc)
+				r.SetSelection(authresolve.Selection{Account: "bob", Source: authresolve.SourceEnvAccount})
+				return r, cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=github.com
+			`),
+			wantErr:    true,
+			wantStdout: "quit=true\n",
+			wantStderr: "the token for github.com has expired; please run 'gh auth login' to re-authenticate\n",
+		},
+		{
+			name: "git-credential rejects port-only HTTPS authority without leaking GH_ENTERPRISE_TOKEN",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				t.Setenv("GH_ENTERPRISE_TOKEN", "GHE_SECRET_TOK")
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				return authresolve.New(cfgFunc), cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=:443
+			`),
+			wantErr:    true,
+			wantStdout: "",
+			wantStderr: "",
+		},
+		{
+			name: "git-credential rejects non-default port-only HTTPS authority without leaking GH_ENTERPRISE_TOKEN",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				t.Setenv("GH_ENTERPRISE_TOKEN", "GHE_SECRET_TOK")
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				return authresolve.New(cfgFunc), cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=:8443
+			`),
+			wantErr:    true,
+			wantStdout: "",
+			wantStderr: "",
+		},
+		{
+			name: "git-credential honors GH_ENTERPRISE_TOKEN directly on an api_host gateway",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "alice", "ALICE_TOKEN", "", false)
+				require.NoError(t, err)
+				cfg.Set("github.com", "api_host", "gateway.internal")
+				t.Setenv("GH_ENTERPRISE_TOKEN", "GHE_GATEWAY_TOK")
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				return authresolve.New(cfgFunc), cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=gateway.internal
+			`),
+			wantStdout: heredoc.Doc(`
+				protocol=https
+				host=gateway.internal
+				username=x-access-token
+				password=GHE_GATEWAY_TOK
+			`),
+		},
+		{
+			name: "expired refreshable token on gist.github.com refreshes once and fails closed",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				calls := 0
+				t.Cleanup(func() {
+					assert.Equal(t, 1, calls, "expected exactly one refresh attempt on gist.github.com")
+				})
+				cfg.Authentication().(*ghconfig.AuthConfig).SetTokenRefresher(&ghmock.TokenRefresherMock{
+					RefreshFunc: func(_, _ string) (gh.RefreshableCredential, error) {
+						calls++
+						return gh.RefreshableCredential{}, gh.ErrRefreshTokenInvalid
+					},
+				})
+				tokenExp := time.Now().Add(-time.Hour)
+				refreshExp := time.Now().Add(time.Hour)
+				_, err := cfg.Authentication().LoginRefreshable("github.com", "alice", gh.Credential{
+					Token:                 "ALICE_OLD",
+					ExpiresAt:             &tokenExp,
+					RefreshToken:          "ALICE_RT",
+					RefreshTokenExpiresAt: &refreshExp,
+				}, "", false)
+				require.NoError(t, err)
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				return authresolve.New(cfgFunc), cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=gist.github.com
+			`),
+			wantErr:    true,
+			wantStderr: "the token for github.com has expired; please run 'gh auth login' to re-authenticate\n",
+		},
+		{
+			name: "expired refreshable token on gist.corp.example falls back to corp.example once and fails closed",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				calls := 0
+				t.Cleanup(func() {
+					assert.Equal(t, 1, calls, "expected exactly one refresh attempt on corp.example")
+				})
+				cfg.Authentication().(*ghconfig.AuthConfig).SetTokenRefresher(&ghmock.TokenRefresherMock{
+					RefreshFunc: func(_, _ string) (gh.RefreshableCredential, error) {
+						calls++
+						return gh.RefreshableCredential{}, gh.ErrRefreshTokenInvalid
+					},
+				})
+				tokenExp := time.Now().Add(-time.Hour)
+				refreshExp := time.Now().Add(time.Hour)
+				_, err := cfg.Authentication().LoginRefreshable("corp.example", "alice", gh.Credential{
+					Token:                 "ALICE_OLD",
+					ExpiresAt:             &tokenExp,
+					RefreshToken:          "ALICE_RT",
+					RefreshTokenExpiresAt: &refreshExp,
+				}, "", false)
+				require.NoError(t, err)
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				return authresolve.New(cfgFunc), cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=gist.corp.example
+			`),
+			wantErr:    true,
+			wantStderr: "the token for corp.example has expired; please run 'gh auth login' to re-authenticate\n",
+		},
+		{
+			name: "multi-account supports legacy single-account hosts.yml when git passes matching username",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				cfg.Set("github.com", "user", "alice")
+				cfg.Set("github.com", "oauth_token", "LEGACY_ALICE_TOK")
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				return authresolve.New(cfgFunc), cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=github.com
+				username=alice
+			`),
+			wantStdout: heredoc.Doc(`
+				protocol=https
+				host=github.com
+				username=alice
+				password=LEGACY_ALICE_TOK
+			`),
+		},
+		{
+			name: "multi-account rejects non-matching username on legacy single-account hosts.yml",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				cfg.Set("github.com", "user", "alice")
+				cfg.Set("github.com", "oauth_token", "LEGACY_ALICE_TOK")
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				return authresolve.New(cfgFunc), cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=github.com
+				username=hubot
+			`),
+			wantErr:    true,
+			wantStderr: "",
+		},
+		{
+			name: "unreadable direct gist host credential does not fall back to parent host",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("corp.example", "alice", "CORP_ALICE_TOK", "", false)
+				require.NoError(t, err)
+				// Configure gist.corp.example with a malformed refreshable keyring record.
+				cfg.Set("gist.corp.example", "user", "gist-alice")
+				require.NoError(t, keyring.Set("gh:_refreshable:gist.corp.example", "gist-alice", "not-valid-json"))
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				return authresolve.New(cfgFunc), cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=gist.corp.example
+			`),
+			wantErr:    true,
+			wantStdout: "",
+			wantStderr: "",
+		},
+		{
+			name: "GH_HOST=gist.github.com does not block fallback to github.com",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "alice", "ALICE_TOKEN", "", false)
+				require.NoError(t, err)
+				t.Setenv("GH_HOST", "gist.github.com")
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				return authresolve.New(cfgFunc), cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=gist.github.com
+			`),
+			wantStdout: heredoc.Doc(`
+				protocol=https
+				host=gist.github.com
+				username=alice
+				password=ALICE_TOKEN
+			`),
+		},
+		{
+			name: "GH_HOST=gist.corp.example does not block fallback to corp.example",
+			opts: CredentialOptions{
+				Operation: "get",
+			},
+			setupResolver: func(t *testing.T) (*authresolve.Resolver, func() (gh.Config, error)) {
+				cfg, _ := ghconfig.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("corp.example", "alice", "CORP_ALICE_TOK", "", false)
+				require.NoError(t, err)
+				t.Setenv("GH_HOST", "gist.corp.example")
+
+				cfgFunc := func() (gh.Config, error) { return cfg, nil }
+				return authresolve.New(cfgFunc), cfgFunc
+			},
+			input: heredoc.Doc(`
+				protocol=https
+				host=gist.corp.example
+			`),
+			wantStdout: heredoc.Doc(`
+				protocol=https
+				host=gist.corp.example
+				username=alice
+				password=CORP_ALICE_TOK
+			`),
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -355,6 +1096,9 @@ func Test_helperRun(t *testing.T) {
 			fmt.Fprint(stdin, tt.input)
 			opts := &tt.opts
 			opts.IO = ios
+			if tt.setupResolver != nil {
+				opts.Resolver, opts.Config = tt.setupResolver(t)
+			}
 			if err := helperRun(opts); (err != nil) != tt.wantErr {
 				t.Fatalf("helperRun() error = %v, wantErr %v", err, tt.wantErr)
 			}
@@ -366,4 +1110,127 @@ func Test_helperRun(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGitCredentialFillQuitStopsFallback(t *testing.T) {
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not found in PATH")
+	}
+
+	git.IsolateConfig(t)
+	if orig, ok := os.LookupEnv("GIT_CONFIG_SYSTEM"); ok {
+		require.NoError(t, os.Unsetenv("GIT_CONFIG_SYSTEM"))
+		t.Cleanup(func() { _ = os.Setenv("GIT_CONFIG_SYSTEM", orig) })
+	}
+
+	tmpDir := t.TempDir()
+	cfgDir := filepath.Join(tmpDir, "gh-config")
+	require.NoError(t, os.MkdirAll(cfgDir, 0o700))
+	hostsYAML := heredoc.Doc(`
+		github.com:
+		    user: alice
+		    oauth_token: ALICE_TOKEN
+		    users:
+		        alice:
+		            oauth_token: ALICE_TOKEN
+	`)
+	require.NoError(t, os.WriteFile(filepath.Join(cfgDir, "hosts.yml"), []byte(hostsYAML), 0o600))
+
+	testBin := filepath.ToSlash(os.Args[0])
+	helper1 := fmt.Sprintf(`!"%s" -test.run=^TestHelperProcess$ --`, testBin)
+	helper2 := `!f() { echo username=fallback; echo password=FALLBACK_TOKEN; }; f`
+	if runtime.GOOS == "windows" {
+		// Git for Windows invokes !helpers through sh, which accepts the same shell function.
+		helper1 = fmt.Sprintf(`!"%s" -test.run=^TestHelperProcess$ --`, testBin)
+	}
+
+	runFill := func(host, ghAccount string) (string, string, error) {
+		cmd := exec.Command(gitPath,
+			"-c", "credential.helper=",
+			"-c", "credential.helper="+helper1,
+			"-c", "credential.helper="+helper2,
+			"credential", "fill",
+		)
+		// Run outside the repository checkout so Git cannot read the local .git/config.
+		cmd.Dir = tmpDir
+		cmd.Stdin = strings.NewReader(fmt.Sprintf("protocol=https\nhost=%s\n\n", host))
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		env := []string{
+			"GIT_TERMINAL_PROMPT=0",
+			"GH_WANT_HELPER_PROCESS=1",
+			"GH_CONFIG_DIR=" + cfgDir,
+			"GH_ACCOUNT=" + ghAccount,
+			"GH_HOST=",
+			"GH_TOKEN=",
+			"GITHUB_TOKEN=",
+			"GH_ENTERPRISE_TOKEN=",
+			"GITHUB_ENTERPRISE_TOKEN=",
+		}
+		for _, kv := range os.Environ() {
+			k, _, _ := strings.Cut(kv, "=")
+			switch strings.ToUpper(k) {
+			case "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+				"GH_HOST", "GH_ACCOUNT", "GH_CONFIG_DIR",
+				"GIT_TERMINAL_PROMPT", "GH_WANT_HELPER_PROCESS":
+				continue
+			}
+			env = append(env, kv)
+		}
+		cmd.Env = env
+		err := cmd.Run()
+		return stdout.String(), stderr.String(), err
+	}
+
+	t.Run("quit=true stops fallback helper when explicit GH_ACCOUNT is missing on github.com", func(t *testing.T) {
+		stdout, stderr, err := runFill("github.com", "ghost")
+		require.Error(t, err)
+		assert.NotContains(t, stdout, "FALLBACK_TOKEN")
+		assert.NotContains(t, stdout, "fallback")
+		assert.Contains(t, stderr, `account "ghost" is not logged in on github.com`)
+	})
+
+	t.Run("unknown external host does not emit quit=true so fallback helper succeeds", func(t *testing.T) {
+		stdout, _, err := runFill("other-git.example", "alice")
+		require.NoError(t, err)
+		assert.Contains(t, stdout, "username=fallback\n")
+		assert.Contains(t, stdout, "password=FALLBACK_TOKEN\n")
+	})
+}
+
+func TestHelperProcess(t *testing.T) {
+	if os.Getenv("GH_WANT_HELPER_PROCESS") != "1" {
+		return
+	}
+	keyring.MockInit()
+	var op string
+	for i, arg := range os.Args {
+		if arg == "--" && i+1 < len(os.Args) {
+			op = os.Args[i+1]
+			break
+		}
+	}
+	cfgFunc := func() (gh.Config, error) {
+		return ghconfig.NewConfig()
+	}
+	resolver := authresolve.New(cfgFunc)
+	if acc := strings.TrimSpace(os.Getenv("GH_ACCOUNT")); acc != "" {
+		resolver.SetSelection(authresolve.Selection{Account: acc, Source: authresolve.SourceEnvAccount})
+	}
+	opts := &CredentialOptions{
+		IO: &iostreams.IOStreams{
+			In:     os.Stdin,
+			Out:    os.Stdout,
+			ErrOut: os.Stderr,
+		},
+		Config:    cfgFunc,
+		Resolver:  resolver,
+		Operation: op,
+	}
+	if err := helperRun(opts); err != nil {
+		os.Exit(1)
+	}
+	os.Exit(0)
 }
