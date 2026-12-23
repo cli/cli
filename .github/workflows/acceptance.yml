@@ -45,7 +45,7 @@ jobs:
       - name: Generate acceptance test token
         id: acceptance-token
         # actions/create-github-app-token v3.2.0
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # zizmor: ignore[github-app] - The disposable test organization intentionally exercises all App permissions.
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # zizmor: ignore[github-app] - The disposable test organization intentionally exercises all App permissions.
         with:
           client-id: ${{ secrets.GH_ACCEPTANCE_TESTING_APP_CLIENT_ID }}
           private-key: ${{ secrets.GH_ACCEPTANCE_TESTING_APP_PRIVATE_KEY }}
