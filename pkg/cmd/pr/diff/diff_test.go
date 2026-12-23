@@ -584,6 +584,33 @@ func joinDiffSections(sections ...string) string {
 func Test_filterDiff(t *testing.T) {
 	rawDiff := fmt.Sprintf(testDiff, "", "", "", "")
 	multiFileDiff := testMultiFileDiffSections()
+	nestedDiffSections := []string{
+		heredoc.Doc(`
+			diff --git a/internal/skills/registry/registry.go b/internal/skills/registry/registry.go
+			--- a/internal/skills/registry/registry.go
+			+++ b/internal/skills/registry/registry.go
+			@@ -1 +1 @@
+			-old
+			+new
+		`),
+		heredoc.Doc(`
+			diff --git a/internal/skills/registry/registry_test.go b/internal/skills/registry/registry_test.go
+			--- a/internal/skills/registry/registry_test.go
+			+++ b/internal/skills/registry/registry_test.go
+			@@ -1 +1 @@
+			-old
+			+new
+		`),
+		heredoc.Doc(`
+			diff --git a/pkg/cmd/skills/install/install_test.go b/pkg/cmd/skills/install/install_test.go
+			--- a/pkg/cmd/skills/install/install_test.go
+			+++ b/pkg/cmd/skills/install/install_test.go
+			@@ -1 +1 @@
+			-old
+			+new
+		`),
+	}
+	nestedDiff := joinDiffSections(nestedDiffSections...)
 
 	tests := []struct {
 		name     string
@@ -666,6 +693,12 @@ index 73974448..b7fc0154 100644
 			diff:     joinDiffSections(multiFileDiff...),
 			want:     joinDiffSections(multiFileDiff...),
 		},
+		{
+			name:     "exclude nested directory",
+			patterns: []string{"internal/*"},
+			diff:     nestedDiff,
+			want:     joinDiffSections(nestedDiffSections[2]),
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -705,6 +738,30 @@ func Test_matchesAny(t *testing.T) {
 			name:     "no match",
 			filename: "main.go",
 			patterns: []string{"*.yml"},
+			want:     false,
+		},
+		{
+			name:     "nested directory glob",
+			filename: "internal/skills/registry/registry.go",
+			patterns: []string{"internal/*"},
+			want:     true,
+		},
+		{
+			name:     "nested directory glob matches another file",
+			filename: "internal/skills/registry/registry_test.go",
+			patterns: []string{"internal/*"},
+			want:     true,
+		},
+		{
+			name:     "direct child matches full path",
+			filename: "internal/registry.go",
+			patterns: []string{"internal/*"},
+			want:     true,
+		},
+		{
+			name:     "nested sibling does not match",
+			filename: "pkg/internal/registry.go",
+			patterns: []string{"internal/*"},
 			want:     false,
 		},
 		{
