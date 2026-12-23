@@ -584,31 +584,14 @@ func joinDiffSections(sections ...string) string {
 func Test_filterDiff(t *testing.T) {
 	rawDiff := fmt.Sprintf(testDiff, "", "", "", "")
 	multiFileDiff := testMultiFileDiffSections()
-	nestedDiffSections := []string{
-		heredoc.Doc(`
-			diff --git a/internal/skills/registry/registry.go b/internal/skills/registry/registry.go
-			--- a/internal/skills/registry/registry.go
-			+++ b/internal/skills/registry/registry.go
-			@@ -1 +1 @@
-			-old
-			+new
-		`),
-		heredoc.Doc(`
-			diff --git a/internal/skills/registry/registry_test.go b/internal/skills/registry/registry_test.go
-			--- a/internal/skills/registry/registry_test.go
-			+++ b/internal/skills/registry/registry_test.go
-			@@ -1 +1 @@
-			-old
-			+new
-		`),
-		heredoc.Doc(`
-			diff --git a/pkg/cmd/skills/install/install_test.go b/pkg/cmd/skills/install/install_test.go
-			--- a/pkg/cmd/skills/install/install_test.go
-			+++ b/pkg/cmd/skills/install/install_test.go
-			@@ -1 +1 @@
-			-old
-			+new
-		`),
+	nestedFiles := []string{
+		"internal/skills/registry/registry.go",
+		"internal/skills/registry/registry_test.go",
+		"pkg/cmd/skills/install/install_test.go",
+	}
+	nestedDiffSections := make([]string, len(nestedFiles))
+	for i, file := range nestedFiles {
+		nestedDiffSections[i] = fmt.Sprintf("diff --git a/%s b/%s", file, file)
 	}
 	nestedDiff := joinDiffSections(nestedDiffSections...)
 
@@ -750,6 +733,12 @@ func Test_matchesAny(t *testing.T) {
 			name:     "nested directory glob matches another file",
 			filename: "internal/skills/registry/registry_test.go",
 			patterns: []string{"internal/*"},
+			want:     true,
+		},
+		{
+			name:     "directory name matches nested file",
+			filename: "internal/skills/registry/registry.go",
+			patterns: []string{"internal"},
 			want:     true,
 		},
 		{
