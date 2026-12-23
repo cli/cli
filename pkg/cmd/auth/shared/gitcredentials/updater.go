@@ -3,6 +3,7 @@ package gitcredentials
 import (
 	"bytes"
 	"context"
+	"errors"
 
 	"github.com/MakeNowJust/heredoc"
 	"github.com/cli/cli/v2/git"
@@ -13,8 +14,13 @@ type Updater struct {
 	GitClient *git.Client
 }
 
-// RejectExisting removes any credentials cached for the given hostname by the configured git credential helper.
-func (u *Updater) RejectExisting(hostname string) error {
+// RejectExisting asks the configured git credential helper to remove credentials for the given hostname and username.
+// Matching depends on the helper. Credentials saved with different capitalization or under another username may remain.
+func (u *Updater) RejectExisting(hostname, username string) error {
+	if username == "" {
+		return errors.New("username cannot be blank")
+	}
+
 	ctx := context.TODO()
 
 	rejectCmd, err := u.GitClient.Command(ctx, "credential", "reject")
@@ -25,17 +31,17 @@ func (u *Updater) RejectExisting(hostname string) error {
 	rejectCmd.Stdin = bytes.NewBufferString(heredoc.Docf(`
 		protocol=https
 		host=%s
-	`, hostname))
+		username=%s
+	`, hostname, username))
 
 	_, err = rejectCmd.Output()
 	return err
 }
 
-// Update updates the git credentials for a given hostname, first by rejecting any existing credentials and then
-// approving the new credentials.
+// Update replaces the git credentials for a given hostname and username without rejecting other accounts.
 func (u *Updater) Update(hostname, username, password string) error {
 	// clear previous cached credentials
-	if err := u.RejectExisting(hostname); err != nil {
+	if err := u.RejectExisting(hostname, username); err != nil {
 		return err
 	}
 

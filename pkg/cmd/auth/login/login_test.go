@@ -2,10 +2,14 @@ package login
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -807,15 +811,17 @@ func Test_loginRun_Survey(t *testing.T) {
 	stubHomeDir(t, t.TempDir())
 
 	tests := []struct {
-		name            string
-		opts            *LoginOptions
-		httpStubs       func(*httpmock.Registry)
-		prompterStubs   func(*prompter.PrompterMock)
-		runStubs        func(*run.CommandStubber)
-		cfgStubs        func(*testing.T, gh.Config)
-		wantHosts       string
-		wantErrOut      *regexp.Regexp
-		wantSecureToken string
+		name               string
+		opts               *LoginOptions
+		httpStubs          func(*httpmock.Registry)
+		prompterStubs      func(*prompter.PrompterMock)
+		runStubs           func(*run.CommandStubber)
+		cfgStubs           func(*testing.T, gh.Config)
+		wantHosts          string
+		wantErrOut         *regexp.Regexp
+		wantSecureToken    string
+		gitCredentials     string
+		wantGitCredentials []string
 	}{
 		{
 			name: "hostname set",
@@ -979,6 +985,47 @@ func Test_loginRun_Survey(t *testing.T) {
 			wantSecureToken: "def456",
 		},
 		{
+			name: "adding an account preserves another account's Git credential",
+			opts: &LoginOptions{
+				Hostname:        "github.com",
+				Interactive:     true,
+				InsecureStorage: true,
+				GitProtocol:     "https",
+			},
+			prompterStubs: func(pm *prompter.PrompterMock) {
+				pm.SelectFunc = func(prompt, _ string, options []string) (int, error) {
+					if prompt == "How would you like to authenticate GitHub CLI?" {
+						return prompter.IndexFor(options, "Paste an authentication token")
+					}
+					return -1, prompter.NoSuchPromptErr(prompt)
+				}
+				pm.ConfirmFunc = func(prompt string, _ bool) (bool, error) {
+					return prompt == "Authenticate Git with your GitHub credentials?", nil
+				}
+			},
+			cfgStubs: func(t *testing.T, c gh.Config) {
+				_, err := c.Authentication().Login("github.com", "monalisa", "abc123", "https", false)
+				require.NoError(t, err)
+			},
+			gitCredentials: "https://monalisa:abc123@github.com\n",
+			wantGitCredentials: []string{
+				"https://monalisa:abc123@github.com",
+				"https://jillv:def456@github.com",
+			},
+			wantHosts: heredoc.Doc(`
+                github.com:
+                    users:
+                        monalisa:
+                            oauth_token: abc123
+                        jillv:
+                            oauth_token: def456
+                    git_protocol: https
+                    user: jillv
+                    oauth_token: def456
+            `),
+			wantErrOut: regexp.MustCompile("Logged in as jillv"),
+		},
+		{
 			name: "given we log in as a user that is already in the config, we get an informational message",
 			opts: &LoginOptions{
 				Hostname:        "github.com",
@@ -995,10 +1042,21 @@ func Test_loginRun_Survey(t *testing.T) {
 					}
 					return -1, prompter.NoSuchPromptErr(prompt)
 				}
+				pm.ConfirmFunc = func(prompt string, _ bool) (bool, error) {
+					return prompt == "Authenticate Git with your GitHub credentials?", nil
+				}
 			},
 			cfgStubs: func(t *testing.T, c gh.Config) {
-				_, err := c.Authentication().Login("github.com", "monalisa", "abc123", "https", false)
+				_, err := c.Authentication().Login("github.com", "hubot", "hubot-token", "https", false)
 				require.NoError(t, err)
+				_, err = c.Authentication().Login("github.com", "monalisa", "abc123", "https", false)
+				require.NoError(t, err)
+			},
+			gitCredentials: "https://hubot:hubot-token@github.com\n" +
+				"https://monalisa:abc123@github.com\n",
+			wantGitCredentials: []string{
+				"https://hubot:hubot-token@github.com",
+				"https://monalisa:def456@github.com",
 			},
 			httpStubs: func(reg *httpmock.Registry) {
 				reg.Register(httpmock.REST("GET", ""), httpmock.ScopesResponder("repo,read:org"))
@@ -1009,6 +1067,8 @@ func Test_loginRun_Survey(t *testing.T) {
 			wantHosts: heredoc.Doc(`
             github.com:
                 users:
+                    hubot:
+                        oauth_token: hubot-token
                     monalisa:
                         oauth_token: def456
                 git_protocol: https
@@ -1024,7 +1084,7 @@ func Test_loginRun_Survey(t *testing.T) {
 			if tt.opts == nil {
 				tt.opts = &LoginOptions{}
 			}
-			ios, _, _, stderr := iostreams.Test()
+			ios, _, stdout, stderr := iostreams.Test()
 
 			ios.SetStdinTTY(true)
 			ios.SetStderrTTY(true)
@@ -1070,20 +1130,42 @@ func Test_loginRun_Survey(t *testing.T) {
 
 			tt.opts.GitClient = &git.Client{GitPath: "some/path/git"}
 
-			tt.opts.helperConfig = &gitcredentials.FakeHelperConfig{
+			helperConfig := &gitcredentials.FakeHelperConfig{
 				SelfExecutablePath: "/path/to/gh",
 				Helpers:            map[string]gitcredentials.Helper{},
 			}
-
-			rs, restoreRun := run.Stub()
-			defer restoreRun(t)
-			if tt.runStubs != nil {
-				tt.runStubs(rs)
+			tt.opts.helperConfig = helperConfig
+			var credentialsFile string
+			if tt.gitCredentials != "" {
+				git.IsolateConfig(t)
+				dir := t.TempDir()
+				t.Chdir(dir)
+				t.Setenv("GIT_CEILING_DIRECTORIES", filepath.Dir(dir))
+				credentialsFile = filepath.Join(dir, "credentials")
+				require.NoError(t, os.WriteFile(credentialsFile, []byte(tt.gitCredentials), 0600))
+				tt.opts.GitClient = &git.Client{}
+				cmd, err := tt.opts.GitClient.Command(context.Background(), "config", "--global", "credential.helper",
+					"store --file=credentials")
+				require.NoError(t, err)
+				require.NoError(t, cmd.Run())
+				helperConfig.Helpers["credential.helper"] = gitcredentials.Helper{Cmd: "store"}
+			} else {
+				rs, restoreRun := run.Stub()
+				defer restoreRun(t)
+				if tt.runStubs != nil {
+					tt.runStubs(rs)
+				}
 			}
 
 			err := loginRun(tt.opts)
 			if err != nil {
 				t.Fatalf("unexpected error: %s", err)
+			}
+			require.Empty(t, stdout.String())
+			if credentialsFile != "" {
+				got, err := os.ReadFile(credentialsFile)
+				require.NoError(t, err)
+				require.ElementsMatch(t, tt.wantGitCredentials, strings.Fields(string(got)))
 			}
 
 			mainBuf := bytes.Buffer{}
