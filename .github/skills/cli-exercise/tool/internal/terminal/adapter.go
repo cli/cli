@@ -2,7 +2,6 @@ package terminal
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,38 +18,40 @@ import (
 )
 
 type adapterMessage struct {
-	Type     string          `json:"type"`
-	ID       string          `json:"id"`
-	OK       bool            `json:"ok"`
-	Data     json.RawMessage `json:"data"`
-	Raw      string          `json:"raw"`
-	ExitCode *int            `json:"exitCode"`
-	Signal   *int            `json:"signal"`
-	PID      *int            `json:"pid"`
+	Type     string            `json:"type"`
+	ID       string            `json:"id"`
+	OK       bool              `json:"ok"`
+	Data     json.RawMessage   `json:"data"`
+	ExitCode *int              `json:"exitCode"`
+	Signal   *int              `json:"signal"`
+	PID      *int              `json:"pid"`
+	Private  map[string]string `json:"private"`
 }
 
 const adapterEventLimit = 64
 
-// Adapter delivers mechanical requests and real events through the selected Node bridge.
+// Adapter isolates the native tui-test engine in an owned copy of the Go helper.
 type Adapter struct {
-	node, entry, script string
-	command             *exec.Cmd
-	input               io.WriteCloser
-	events              chan Event
-	done                chan struct{}
-	mu                  sync.Mutex
-	writeMu             sync.Mutex
-	pending             map[string]chan adapterMessage
-	waitErr             error
-	closing             atomic.Bool
-	processGroup        atomic.Int64
-	cleanupMu           sync.Mutex
+	helper       string
+	library      string
+	args         []string
+	command      *exec.Cmd
+	input        io.WriteCloser
+	events       chan Event
+	done         chan struct{}
+	mu           sync.Mutex
+	writeMu      sync.Mutex
+	pending      map[string]chan adapterMessage
+	waitErr      error
+	closing      atomic.Bool
+	processGroup atomic.Int64
+	cleanupMu    sync.Mutex
 }
 
 // New prepares an adapter without starting a process.
-func New(node, entry, script string) *Adapter {
+func New(helper, library string) *Adapter {
 	return &Adapter{
-		node: node, entry: entry, script: script, events: make(chan Event, adapterEventLimit+1),
+		helper: helper, library: library, args: []string{"terminal-worker"}, events: make(chan Event, adapterEventLimit+1),
 		done: make(chan struct{}), pending: map[string]chan adapterMessage{},
 	}
 }
@@ -63,7 +64,7 @@ func (adapter *Adapter) Start(ctx context.Context, launch LaunchOptions) error {
 	if adapter.command != nil {
 		return fmt.Errorf("terminal adapter was already started")
 	}
-	command := exec.Command(adapter.node, adapter.script, adapter.entry)
+	command := exec.Command(adapter.helper, adapter.args...)
 	command.Dir = launch.Cwd
 	command.Env = []string{}
 	for _, key := range []string{"HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
@@ -71,6 +72,10 @@ func (adapter *Adapter) Start(ctx context.Context, launch LaunchOptions) error {
 		if value, exists := launch.Env[key]; exists {
 			command.Env = append(command.Env, key+"="+value)
 		}
+	}
+	command.Env = append(command.Env, "CLI_EXERCISE_TERMINAL_WORKER=approved")
+	if adapter.library != "" {
+		command.Env = append(command.Env, "TUI_TEST_NATIVE_LIBRARY="+adapter.library)
 	}
 	cliutil.OwnProcessGroup(command)
 	input, err := command.StdinPipe()
@@ -127,7 +132,7 @@ func (adapter *Adapter) read(output io.Reader) {
 		if backlogErr != nil {
 			continue
 		}
-		event := Event{Kind: message.Type, Data: message.Data, Raw: message.Raw,
+		event := Event{Kind: message.Type, Data: message.Data, Private: message.Private,
 			ExitCode: message.ExitCode, Signal: message.Signal}
 		if message.Type != "data" && message.Type != "exit" {
 			event.Kind, event.Err = "error", fmt.Errorf("terminal adapter could not capture its target")
@@ -216,11 +221,6 @@ func (adapter *Adapter) Input(ctx context.Context, action json.RawMessage) error
 	return adapter.request(ctx, map[string]any{"op": "input", "action": action})
 }
 
-// Reply delivers a literal terminal protocol response.
-func (adapter *Adapter) Reply(ctx context.Context, text string) error {
-	return adapter.request(ctx, map[string]any{"op": "reply", "text": text})
-}
-
 // Close stops and reaps the owned adapter and terminal.
 func (adapter *Adapter) Close(ctx context.Context) error {
 	if adapter.command == nil || adapter.command.Process == nil {
@@ -250,6 +250,9 @@ func (adapter *Adapter) Close(ctx context.Context) error {
 
 // FromReceipt validates selected tools before creating the production adapter.
 func FromReceipt(ctx context.Context, skillRoot, receiptPath string) (*Adapter, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !cliutil.ManagedProcesses() {
 		return nil, fmt.Errorf("owned terminal process cleanup is not implemented on this platform")
 	}
@@ -258,70 +261,24 @@ func FromReceipt(ctx context.Context, skillRoot, receiptPath string) (*Adapter, 
 		return nil, fmt.Errorf("ready preflight receipt is unavailable")
 	}
 	hash, err := cliutil.ManifestHash(skillRoot)
-	if err != nil || receipt.SchemaVersion != 1 || receipt.Status != "ready" || receipt.Manifest != hash {
+	if err != nil || receipt.SchemaVersion != 2 || receipt.Status != "ready" || receipt.Manifest != hash {
 		return nil, fmt.Errorf("preflight receipt does not match the pinned manifests")
 	}
-	node := receipt.Tools.Node
-	if node == nil || receipt.Tools.Tuistory == nil || !filepath.IsAbs(node.Path) || !filepath.IsAbs(receipt.Tools.Tuistory.ModuleRoot) {
-		return nil, fmt.Errorf("preflight must select absolute Node and Tuistory paths")
+	selected := receipt.Tools.TUITest
+	if selected == nil || !filepath.IsAbs(selected.Path) || selected.Version != Version {
+		return nil, fmt.Errorf("preflight must identify the pinned tui-test helper")
 	}
-	actual, err := cliutil.SHA256File(node.Path)
-	if err != nil || node.SHA256 != "" && actual != node.SHA256 {
-		return nil, fmt.Errorf("selected Node executable no longer matches preflight")
+	actual, err := cliutil.SHA256File(selected.Path)
+	if err != nil || selected.SHA256 != actual {
+		return nil, fmt.Errorf("the tui-test helper no longer matches preflight")
 	}
-	command := exec.CommandContext(ctx, node.Path, "--version")
-	command.Env = []string{}
-	version, err := command.Output()
-	if err != nil || string(bytes.TrimSpace(version)) != node.Version {
-		return nil, fmt.Errorf("selected Node version no longer matches preflight")
+	library := receipt.Tools.NativeLibrary
+	if library == nil || !filepath.IsAbs(library.Path) {
+		return nil, fmt.Errorf("preflight must select a fixed native tui-test engine")
 	}
-	var pinned struct {
-		Dependencies map[string]string `json:"dependencies"`
+	actual, err = cliutil.SHA256File(library.Path)
+	if err != nil || actual != library.SHA256 {
+		return nil, fmt.Errorf("the selected tui-test native engine no longer matches preflight")
 	}
-	if _, err := cliutil.ReadJSON(filepath.Join(skillRoot, "scripts/package.json"), 1<<20, &pinned); err != nil {
-		return nil, err
-	}
-	if receipt.Tools.Tuistory.Version != pinned.Dependencies["tuistory"] {
-		return nil, fmt.Errorf("selected Tuistory no longer matches the pinned receipt")
-	}
-	entry, err := ResolveEntry(receipt.Tools.Tuistory.ModuleRoot, pinned.Dependencies["tuistory"])
-	if err != nil {
-		return nil, err
-	}
-	return New(node.Path, entry, filepath.Join(skillRoot, "scripts/terminal.mjs")), nil
-}
-
-// ResolveEntry confines module resolution to the selected, version-matched installation.
-func ResolveEntry(moduleRoot, expectedVersion string) (string, error) {
-	packageRoot := filepath.Join(moduleRoot, "tuistory")
-	var metadata struct {
-		Name    string `json:"name"`
-		Version string `json:"version"`
-		Main    string `json:"main"`
-		Exports map[string]struct {
-			Default string `json:"default"`
-		} `json:"exports"`
-	}
-	if _, err := cliutil.ReadJSON(filepath.Join(packageRoot, "package.json"), 1<<20, &metadata); err != nil {
-		return "", err
-	}
-	if metadata.Name != "tuistory" || metadata.Version != expectedVersion {
-		return "", fmt.Errorf("selected Tuistory no longer matches the pinned version")
-	}
-	entry := metadata.Exports["."].Default
-	if entry == "" {
-		entry = metadata.Main
-	}
-	if entry == "" || filepath.IsAbs(entry) {
-		return "", fmt.Errorf("Tuistory has no supported relative Node entry point")
-	}
-	packageRoot, err := filepath.EvalSymlinks(packageRoot)
-	if err != nil {
-		return "", err
-	}
-	entry, err = filepath.EvalSymlinks(filepath.Join(packageRoot, entry))
-	if err != nil || !cliutil.Inside(packageRoot, entry) {
-		return "", fmt.Errorf("Tuistory entry leaves its selected package")
-	}
-	return entry, nil
+	return New(selected.Path, library.Path), nil
 }

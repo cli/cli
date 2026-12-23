@@ -10,15 +10,8 @@ This file is for authors and reviewers, not normal exercise runs.
   Directory nesting does not require a chain of reference reads.
 - Exact cases have low execution freedom; goals have bounded exploratory
   freedom. Changing execution strategy does not change fidelity requirements.
-- Recording cases cover one behavior, with at most one exercise invocation.
-  The agent actually executes preparation, exercise, and immediate validation
-  for each case before the next. Exact supplied steps and narrower coverage
-  remain authoritative; conflicts need clarification, not silent restructuring.
-- Normal delivery uses one media-only session video, even for one case.
-  Existing manifest titles and phases drive presentation; fidelity comes from
-  exercise contracts and is recorded with overview timing in rendered metadata.
-  Long overviews gain readable pages at 10 seconds per page. Progress follows
-  the complete final timeline, including overviews and reading holds.
+- [Recording sessions](recording-sessions.md) are the canonical instructions for
+  case sequencing, shared state, chronology, and final presentation.
 - Invocation display comes from immutable recorded executable/argument data,
   not extra terminal input. Phase text accompanies color; expectation outcomes,
   not exit-code positivity, determine validation status. Explicit unannotated
@@ -28,7 +21,7 @@ This file is for authors and reviewers, not normal exercise runs.
   `execution order unverified` warning. Presentation must not rewrite original
   contracts, captures, or historical execution order.
 - Go performs deterministic validation, policy enforcement, capture, and rendering.
-  Node is only the mechanical adapter to the Tuistory API. Agents normally run
+  An isolated Go worker calls the tui-test semantic API. Agents normally run
   them through documented interfaces rather than reading all implementation code.
 - Contracts, readiness receipts, controller sources, observed states, and
   case results are verifiable intermediate artifacts.
@@ -68,7 +61,7 @@ execution tests also use the helper for exact and hybrid cases through both
 file/stdin clients.
 The synthetic target is the Go test binary running in fixture mode, not a
 JavaScript program or `gh`. The readiness probe also uses a Go fixture.
-All executable tests and fixtures are Go; no separate Node test runner is needed.
+All executable tests and fixtures are Go; no separate scripting test runner is needed.
 The behavioral-rubric JSON is instruction evaluation data, not an executable
 test or fixture.
 No tool or package installation is permitted as an implicit test setup step.
@@ -78,6 +71,18 @@ that capture and its ready tools. It adds a separate rendering, not a new target
 invocation. Without those selections, its optional native case is skipped.
 Native integration has been exercised on macOS; other platforms require their
 own successful capability checks and are not claimed as validated.
+
+Native tests assert visible input outcomes, cell styles, resize, exit status,
+and process ownership rather than reproducing a previous backend's protocol
+bytes. The native library must include the upstream empty-buffer fix in
+[microsoft/tui-test#335](https://github.com/microsoft/tui-test/pull/335).
+Local source builds may enable only Alacritty, which is the worker's selected
+backend. Record the exact upstream revision and build features outside the repo.
+The library path and checksum belong in the explicit preflight receipt.
+
+Recordings are sampled semantic observations. No raw PTY stream is retained.
+Do not enable native traces or recordings to fill an observation gap, since
+those write data before the owner's privacy checks.
 
 ## Agent-behavior evaluations
 

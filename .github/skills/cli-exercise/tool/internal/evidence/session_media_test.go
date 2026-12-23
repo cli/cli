@@ -360,7 +360,7 @@ func sessionMediaNativeCase(t *testing.T) {
 		require.NoError(t, err)
 		args[slices.Index(args, "-i")+1] = raw
 		require.NoError(t, runCommand(ctx, args, environment, root, io.Discard))
-		details, err := inspectSessionMediaClip(ctx, filename, receipt.Tools, environment, clip.Width, clip.Height, clip.Frames, clip.FPS)
+		details, _, err := inspectSessionMediaClip(ctx, filename, receipt.Tools, environment, clip.Width, clip.Height, clip.Frames, clip.FPS, nil, nil)
 		require.NoError(t, err)
 		clip.Media = map[string]string{"mp4": filename}
 		clip.MediaDetails = map[string]mediaInfo{"mp4": details}
@@ -482,10 +482,11 @@ func sessionMediaNativeCase(t *testing.T) {
 			for index, chapter := range manifest.EmbeddedChapters {
 				require.Equal(t, sessionMediaTitle(chapters[index]), chapter.Tags["title"])
 			}
-			require.Len(t, manifest.Frames, 3*len(formats))
+			samples := map[string]bool{}
 			for _, kind := range formats {
 				require.Len(t, rendered.Inspection.EncodedSamples[kind], 3)
 				for _, relative := range rendered.Inspection.EncodedSamples[kind] {
+					samples[relative] = true
 					filename := filepath.Join(rendered.Inspection.Directory, filepath.FromSlash(relative))
 					hash, err := cliutil.SHA256File(filename)
 					require.NoError(t, err)
@@ -498,6 +499,8 @@ func sessionMediaNativeCase(t *testing.T) {
 					require.Equal(t, 64, config.Height)
 				}
 			}
+			require.Len(t, manifest.Frames, len(samples))
+			require.Equal(t, len(samples), rendered.Inspection.UniqueImages)
 		})
 	}
 	t.Run("decoded metadata mismatch is a failure", func(t *testing.T) {

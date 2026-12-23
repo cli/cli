@@ -8,6 +8,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf16"
+
+	"github.com/cli/cli/v2/cli-exercise/internal/cliutil"
 )
 
 var optionPattern = regexp.MustCompile(`^([ >❯›]) (?:\[([ xX✓✔])\]\s+)?(\S.*)$`)
@@ -197,7 +199,7 @@ func boundary(value string, offset int) bool {
 }
 
 func (guard *privacyGuard) check(value any, paths bool) error {
-	for _, text := range allStrings(value) {
+	for _, text := range cliutil.JSONStrings(value) {
 		for _, secret := range guard.secrets {
 			if strings.Contains(text, secret) {
 				return problem("privacy_failure", "A declared secret was detected; rejected text was not retained.")
@@ -259,48 +261,6 @@ func (guard *privacyGuard) pending(value string) bool {
 		}
 	}
 	return false
-}
-
-type plainStream struct{ state string }
-
-func (stream *plainStream) feed(input string) string {
-	var output strings.Builder
-	for _, character := range input {
-		switch stream.state {
-		case "", "text":
-			if character == '\x1b' {
-				stream.state = "escape"
-			} else {
-				output.WriteRune(character)
-			}
-		case "escape":
-			stream.state = "text"
-			if character == '[' {
-				stream.state = "csi"
-			} else if character == ']' {
-				stream.state = "osc"
-			} else if character == 'P' {
-				stream.state = "dcs"
-			}
-		case "csi":
-			if character >= '@' && character <= '~' {
-				stream.state = "text"
-			}
-		case "osc", "dcs":
-			if character == '\x07' && stream.state == "osc" {
-				stream.state = "text"
-			} else if character == '\x1b' {
-				stream.state += "-escape"
-			}
-		default:
-			if character == '\\' {
-				stream.state = "text"
-			} else {
-				stream.state = strings.Split(stream.state, "-")[0]
-			}
-		}
-	}
-	return output.String()
 }
 
 func evaluate(contract *runContract, observation document, exitCode *int, complete, interrupted bool, steps int) document {

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/cli/cli/v2/cli-exercise/internal/cliutil"
 	"github.com/cli/cli/v2/cli-exercise/internal/engine"
 	"github.com/cli/cli/v2/cli-exercise/internal/recording"
 )
@@ -29,7 +30,6 @@ type contract struct {
 	CaseID       string                  `json:"caseId"`
 	Mode         string                  `json:"mode"`
 	Goal         string                  `json:"goal"`
-	Workspace    string                  `json:"workspace"`
 	Terminal     terminalConfig          `json:"terminal"`
 	Steps        []json.RawMessage       `json:"steps"`
 	Expectations []expectation           `json:"expectations"`
@@ -103,7 +103,7 @@ func containedFile(workspace, relative string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("verification evidence does not exist: %w", err)
 	}
-	if !inside(root, candidate) {
+	if !cliutil.Inside(root, candidate) {
 		return "", fmt.Errorf("verification evidence escapes the workspace")
 	}
 	info, err := os.Stat(candidate)

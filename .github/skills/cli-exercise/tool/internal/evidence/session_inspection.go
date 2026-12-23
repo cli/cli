@@ -70,42 +70,46 @@ func sessionInspectionFrames(chapters []sessionChapter, mode string) ([]int, err
 	return slices.Compact(frames), nil
 }
 
-func readSessionInspectionFrames(ctx context.Context, reader io.Reader, width, height, count int, selected []int, save func(int, *image.RGBA) error) error {
+func readMediaFrames(ctx context.Context, reader io.Reader, width, height, count int, selected []int, save func(int, *image.RGBA) error) error {
 	if width <= 0 || height <= 0 || width > 64_000_000/height || count <= 0 || count > 1_000_000 {
-		return fmt.Errorf("session inspection requires bounded geometry and frame count")
+		return fmt.Errorf("media inspection requires bounded geometry and frame count")
 	}
 	for index, frame := range selected {
 		if frame < 0 || frame >= count || index > 0 && frame <= selected[index-1] {
-			return fmt.Errorf("session inspection frame selection is invalid")
+			return fmt.Errorf("media inspection frame selection is invalid")
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	reader = sessionMediaReader{context: ctx, reader: reader}
-	canvas := image.NewRGBA(image.Rect(0, 0, width, height))
+	var canvas *image.RGBA
+	if len(selected) != 0 {
+		canvas = image.NewRGBA(image.Rect(0, 0, width, height))
+	}
+	frameBytes := int64(width) * int64(height) * 4
 	next := 0
 	for frame := range count {
 		if next < len(selected) && selected[next] == frame {
 			if _, err := io.ReadFull(reader, canvas.Pix); err != nil {
-				return fmt.Errorf("decode session frame %d: %w", frame, err)
+				return fmt.Errorf("read media frame %d of expected frame count %d: %w", frame, count, err)
 			}
 			if err := save(frame, canvas); err != nil {
 				return err
 			}
 			next++
-		} else if _, err := io.CopyN(io.Discard, reader, int64(len(canvas.Pix))); err != nil {
-			return fmt.Errorf("skip session frame %d: %w", frame, err)
+		} else if _, err := io.CopyN(io.Discard, reader, frameBytes); err != nil {
+			return fmt.Errorf("read media frame %d of expected frame count %d: %w", frame, count, err)
 		}
 	}
 	var extra [1]byte
 	if n, err := reader.Read(extra[:]); n != 0 || err != io.EOF {
-		return errors.Join(fmt.Errorf("decoded session frame count differs from the video"), err)
+		return errors.Join(fmt.Errorf("decoded media frame count differs from the video"), err)
 	}
 	return ctx.Err()
 }
 
-func decodeSessionInspection(ctx context.Context, filename string, tools recording.Tools, environment []string,
+func decodeMedia(ctx context.Context, filename string, tools recording.Tools, environment []string,
 	width, height, count int, selected []int, store *imageStore) (map[int]string, error) {
 	bounded, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -120,7 +124,7 @@ func decodeSessionInspection(ctx context.Context, filename string, tools recordi
 		done <- err
 	}()
 	paths := map[int]string{}
-	err := readSessionInspectionFrames(bounded, reader, width, height, count, selected, func(frame int, canvas *image.RGBA) error {
+	err := readMediaFrames(bounded, reader, width, height, count, selected, func(frame int, canvas *image.RGBA) error {
 		path, err := store.save(canvas)
 		if err == nil {
 			paths[frame] = path

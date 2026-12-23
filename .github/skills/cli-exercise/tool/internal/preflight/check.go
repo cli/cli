@@ -24,24 +24,20 @@ import (
 	"github.com/cli/cli/v2/cli-exercise/internal/terminal"
 )
 
-const version = "0.11.0"
+const version = terminal.Version
 
 type options struct {
-	ModuleRoot   string   `json:"module_root,omitempty"`
-	Node         string   `json:"node,omitempty"`
-	FFmpeg       string   `json:"ffmpeg,omitempty"`
-	FFprobe      string   `json:"ffprobe,omitempty"`
-	Formats      []string `json:"formats"`
-	ProbeTimeout float64  `json:"probe_timeout"`
+	NativeLibrary string   `json:"native_library,omitempty"`
+	FFmpeg        string   `json:"ffmpeg,omitempty"`
+	FFprobe       string   `json:"ffprobe,omitempty"`
+	Formats       []string `json:"formats"`
+	ProbeTimeout  float64  `json:"probe_timeout"`
 }
 
 type issue struct {
-	Item         string `json:"item"`
-	Kind         string `json:"kind,omitempty"`
-	Detail       string `json:"detail"`
-	NeedsInstall bool   `json:"needsInstall"`
-	Remedy       string `json:"remedy,omitempty"`
-	Source       string `json:"source,omitempty"`
+	Item   string `json:"item"`
+	Kind   string `json:"kind,omitempty"`
+	Detail string `json:"detail"`
 }
 
 type report struct {
@@ -78,13 +74,13 @@ func (processRunner) Run(ctx context.Context, args []string, cwd string, env []s
 }
 
 type service struct {
-	options        options
-	root, manifest string
-	helper         string
-	runner         runner
-	lookup         func(string, string) (string, error)
-	managed        bool
-	nativeProbe    func(context.Context, terminal.Session, terminal.LaunchOptions) error
+	options     options
+	manifest    string
+	helper      string
+	runner      runner
+	lookup      func(string, string) (string, error)
+	managed     bool
+	nativeProbe func(context.Context, terminal.Session, terminal.LaunchOptions) error
 }
 
 func executable(selection, fallback string) (string, error) {
@@ -115,15 +111,6 @@ func newService(root string, selected options) (*service, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, value := range []*string{&selected.ModuleRoot} {
-		if *value != "" {
-			absolute, err := filepath.Abs(*value)
-			if err != nil {
-				return nil, err
-			}
-			*value = absolute
-		}
-	}
 	manifest, err := cliutil.ManifestHash(root)
 	if err != nil {
 		return nil, err
@@ -132,21 +119,20 @@ func newService(root string, selected options) (*service, error) {
 	if err != nil {
 		return nil, err
 	}
-	var packageJSON struct {
-		Dependencies map[string]string `json:"dependencies"`
-	}
-	if _, err := cliutil.ReadJSON(filepath.Join(root, "scripts/package.json"), 1<<20, &packageJSON); err != nil {
+	module, err := os.ReadFile(filepath.Join(root, "tool/go.mod"))
+	if err != nil {
 		return nil, err
 	}
-	if len(packageJSON.Dependencies) != 1 || packageJSON.Dependencies["tuistory"] != version {
-		return nil, fmt.Errorf("the skill manifest does not pin the supported Tuistory version")
+	pinned := regexp.MustCompile(`(?m)^\s*github\.com/microsoft/tui-test/bindings/go\s+` + regexp.QuoteMeta(version) + `\s*$`)
+	if !pinned.Match(module) {
+		return nil, fmt.Errorf("the helper manifest does not pin the supported tui-test version")
 	}
-	return &service{options: selected, root: root, manifest: manifest, helper: helper,
+	return &service{options: selected, manifest: manifest, helper: helper,
 		runner: processRunner{}, lookup: executable, managed: cliutil.ManagedProcesses(),
 		nativeProbe: checkTerminal}, nil
 }
 
-func isolatedEnvironment(workspace, node string) (map[string]string, error) {
+func isolatedEnvironment(workspace string) (map[string]string, error) {
 	values, err := cliutil.IsolatedEnvironment(workspace, "")
 	if err != nil {
 		return nil, err
@@ -155,9 +141,6 @@ func isolatedEnvironment(workspace, node string) (map[string]string, error) {
 	values["TERM"], values["COLORTERM"] = "xterm-truecolor", "truecolor"
 	values["GIT_CONFIG_NOSYSTEM"], values["GIT_CONFIG_GLOBAL"] = "1", os.DevNull
 	paths := []string{"/usr/bin", "/bin"}
-	if node != "" {
-		paths = append([]string{filepath.Dir(node)}, paths...)
-	}
 	for _, key := range []string{"SystemRoot", "WINDIR"} {
 		if value := os.Getenv(key); value != "" {
 			values[key] = value
@@ -169,25 +152,20 @@ func isolatedEnvironment(workspace, node string) (map[string]string, error) {
 }
 
 func (service *service) check(ctx context.Context) (result report, err error) {
-	result = report{SchemaVersion: 1, Manifest: service.manifest, Issues: []issue{}}
+	result = report{SchemaVersion: 2, Manifest: service.manifest, Issues: []issue{}}
 	result.Checks.Formats = map[string]bool{}
-	problem := func(item, kind, detail string, needsInstall bool) {
-		remedy := "Select a working existing capability and rerun check; system installation is a separate user decision."
-		if needsInstall {
-			remedy = "Propose setup commands using the pinned requirements, ask for approval, then rerun check."
-		}
-		result.Issues = append(result.Issues, issue{Item: item, Kind: kind, Detail: detail, NeedsInstall: needsInstall, Remedy: remedy})
+	problem := func(item, kind, detail string) {
+		result.Issues = append(result.Issues, issue{Item: item, Kind: kind, Detail: detail})
 	}
 	if !service.managed {
-		problem("runtime", "unsupported-platform", "Owned terminal process cleanup and private ownership checks are not implemented on this platform.", false)
+		problem("runtime", "unsupported-platform", "Owned terminal process cleanup and private ownership checks are not implemented on this platform.")
 	}
 	work, err := os.MkdirTemp("", "cli-exercise-probe-")
 	if err != nil {
 		return result, err
 	}
 	defer func() { err = errors.Join(err, os.RemoveAll(work)) }()
-	node, _ := service.lookup(service.options.Node, "node")
-	env, err := isolatedEnvironment(work, node)
+	env, err := isolatedEnvironment(work)
 	if err != nil {
 		return result, err
 	}
@@ -199,80 +177,67 @@ func (service *service) check(ctx context.Context) (result report, err error) {
 		return output, nil
 	}
 	for _, item := range []struct{ name, selection string }{
-		{"node", service.options.Node}, {"ffmpeg", service.options.FFmpeg}, {"ffprobe", service.options.FFprobe},
+		{"ffmpeg", service.options.FFmpeg}, {"ffprobe", service.options.FFprobe},
 	} {
 		path, err := service.lookup(item.selection, item.name)
 		if err != nil {
-			problem(item.name, "missing", "No usable executable was selected.", false)
+			problem(item.name, "missing", "No usable executable was selected.")
 			continue
 		}
-		flag := "-version"
-		if item.name == "node" {
-			flag = "--version"
-		}
-		value, err := run([]string{path, flag})
+		value, err := run([]string{path, "-version"})
 		hash, hashErr := cliutil.SHA256File(path)
 		if err != nil || hashErr != nil {
-			problem(item.name, "unusable", fmt.Sprint(errors.Join(err, hashErr)), false)
+			problem(item.name, "unusable", fmt.Sprint(errors.Join(err, hashErr)))
 			continue
 		}
 		observed, _, _ := strings.Cut(strings.TrimSpace(string(value)), "\n")
-		if item.name == "node" && !regexp.MustCompile(`^v?\d+\.\d+\.\d+(?:[-+][\w.-]+)?$`).MatchString(observed) ||
-			item.name != "node" && !strings.HasPrefix(observed, item.name+" version ") {
-			problem(item.name, "unusable", "Executable returned an unrecognized version.", false)
+		if !strings.HasPrefix(observed, item.name+" version ") {
+			problem(item.name, "unusable", "Executable returned an unrecognized version.")
 			continue
 		}
 		selection := &recording.Executable{Path: path, Version: observed, SHA256: hash}
 		switch item.name {
-		case "node":
-			result.Tools.Node = selection
 		case "ffmpeg":
 			result.Tools.FFmpeg = selection
 		case "ffprobe":
 			result.Tools.FFprobe = selection
 		}
 	}
-	moduleRoot := service.options.ModuleRoot
-	result.Tools.Tuistory = &recording.Tuistory{ModuleRoot: moduleRoot}
-	packagePath := filepath.Join(moduleRoot, "tuistory/package.json")
-	var packageJSON struct{ Name, Version string }
-	if moduleRoot == "" {
-		problem("tuistory", "unselected", "Select an installed node_modules root with --module-root; do not assume installation is missing.", false)
-	} else if _, err := cliutil.ReadJSON(packagePath, 1<<20, &packageJSON); err != nil {
-		if _, statErr := os.Stat(packagePath); os.IsNotExist(statErr) {
-			problem("tuistory", "missing", "The selected node_modules root lacks Tuistory "+version+".", true)
-		} else {
-			problem("tuistory", "invalid-package", err.Error(), false)
-		}
+	hash, err := cliutil.SHA256File(service.helper)
+	if err != nil {
+		return result, err
+	}
+	result.Tools.TUITest = &recording.Executable{Path: service.helper, Version: version, SHA256: hash}
+	library := ""
+	if service.options.NativeLibrary == "" {
+		problem("tuiTest", "fixed-engine-required",
+			"The bundled v0.1.2 engine can crash while reading cells. Select an existing engine containing microsoft/tui-test#335 with --native-library.")
 	} else {
-		hash, err := cliutil.SHA256File(packagePath)
+		library, err = filepath.Abs(service.options.NativeLibrary)
 		if err != nil {
 			return result, err
 		}
-		result.Tools.Tuistory.Version, result.Tools.Tuistory.PackageSHA256 = packageJSON.Version, hash
-		switch {
-		case packageJSON.Name != "tuistory" || packageJSON.Version != version:
-			problem("tuistory", "incompatible", "Tuistory must be exactly "+version+".", true)
-		case result.Tools.Node == nil:
-			problem("tuistory", "unverified", "Node is required for the native probe.", false)
-		default:
-			entry, err := terminal.ResolveEntry(moduleRoot, version)
-			if err == nil {
-				adapter := terminal.New(result.Tools.Node.Path, entry, filepath.Join(service.root, "scripts/terminal.mjs"))
-				probeEnv := maps.Clone(env)
-				probeEnv["CLI_EXERCISE_PROBE"] = "approved"
-				bounded, cancel := context.WithTimeout(ctx, time.Duration(service.options.ProbeTimeout*float64(time.Second)))
-				err = service.nativeProbe(bounded, adapter, terminal.LaunchOptions{
-					Executable: service.helper, Args: []string{"probe-fixture"}, Cwd: work, Env: probeEnv,
-					Columns: 40, Rows: 10,
-				})
-				cancel()
-			}
-			if err != nil {
-				problem("tuistory", "native-probe-failed", err.Error(), false)
-			} else {
-				result.Checks.NativePTY = true
-			}
+		hash, err := cliutil.SHA256File(library)
+		if err != nil {
+			problem("tuiTest", "native-library-unavailable", "The selected native engine must be a readable regular file.")
+			library = ""
+		} else {
+			result.Tools.NativeLibrary = &recording.NativeLibrary{Path: library, SHA256: hash}
+		}
+	}
+	if service.managed && library != "" {
+		probeEnv := maps.Clone(env)
+		probeEnv["CLI_EXERCISE_PROBE"] = "approved"
+		bounded, cancel := context.WithTimeout(ctx, time.Duration(service.options.ProbeTimeout*float64(time.Second)))
+		err = service.nativeProbe(bounded, terminal.New(service.helper, library), terminal.LaunchOptions{
+			Executable: service.helper, Args: []string{"probe-fixture"}, Cwd: work, Env: probeEnv,
+			Columns: 40, Rows: 10,
+		})
+		cancel()
+		if err != nil {
+			problem("tuiTest", "native-probe-failed", err.Error())
+		} else {
+			result.Checks.NativePTY = true
 		}
 	}
 	if result.Tools.FFmpeg != nil && result.Tools.FFprobe != nil {
@@ -333,17 +298,13 @@ func (service *service) check(ctx context.Context) (result report, err error) {
 			}
 			result.Checks.Formats[kind] = err == nil
 			if err != nil {
-				problem(kind, "encoder-probe-failed", err.Error(), false)
+				problem(kind, "encoder-probe-failed", err.Error())
 			}
 		}
 	}
 	result.Status = "ready"
-	for _, issue := range result.Issues {
-		if !issue.NeedsInstall {
-			result.Status = "blocked"
-			break
-		}
-		result.Status = "needs-install"
+	if len(result.Issues) != 0 {
+		result.Status = "blocked"
 	}
 	return result, nil
 }

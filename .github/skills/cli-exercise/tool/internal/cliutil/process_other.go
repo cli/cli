@@ -12,6 +12,11 @@ import (
 // ManagedProcesses reports whether owned process-group cleanup is supported.
 func ManagedProcesses() bool { return false }
 
+// ExitSignal rejects native signal conversion on unsupported platforms.
+func ExitSignal(string) (int, error) {
+	return 0, fmt.Errorf("native exit signals are unavailable on this platform")
+}
+
 // CheckPrivate explicitly rejects platforms without implemented ownership checks.
 func CheckPrivate(os.FileInfo) error {
 	return fmt.Errorf("private ownership checks are unavailable on this platform")

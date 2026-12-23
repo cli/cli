@@ -26,7 +26,6 @@ func checkTerminal(ctx context.Context, session terminal.Session, launch termina
 		return err
 	}
 	var latest recording.TerminalData
-	var raw strings.Builder
 	var exitCode *int
 	exited := false
 	observe := func(ready func() bool) error {
@@ -46,8 +45,7 @@ func checkTerminal(ctx context.Context, session terminal.Session, launch termina
 					if _, err := latest.VisibleText(); err != nil {
 						return err
 					}
-					if len(latest.Cursor) != 2 || latest.CursorVisible == nil || latest.CursorStyle == "" ||
-						latest.Offset == nil || latest.TotalLines == nil {
+					if len(latest.Cursor) != 2 || latest.CursorVisible == nil || latest.CursorStyle == "" {
 						return fmt.Errorf("terminal capability metadata is incomplete")
 					}
 					for _, line := range latest.Lines {
@@ -57,10 +55,6 @@ func checkTerminal(ctx context.Context, session terminal.Session, launch termina
 							}
 						}
 					}
-					if raw.Len()+len(event.Raw) > 1<<20 {
-						return fmt.Errorf("terminal probe exceeded its output bound")
-					}
-					raw.WriteString(event.Raw)
 				case "exit":
 					exited, exitCode = true, event.ExitCode
 					if exitCode == nil || *exitCode != 0 || event.Signal != nil && *event.Signal != 0 {
@@ -73,7 +67,10 @@ func checkTerminal(ctx context.Context, session terminal.Session, launch termina
 		}
 		return nil
 	}
-	if err := observe(func() bool { return strings.Contains(raw.String(), "CLI_EXERCISE_READY") }); err != nil {
+	if err := observe(func() bool {
+		text, err := latest.VisibleText()
+		return err == nil && strings.Contains(text, "CLI_EXERCISE_READY")
+	}); err != nil {
 		return err
 	}
 	if err := session.Input(ctx, json.RawMessage(`{"type":"resize","columns":44,"rows":12}`)); err != nil {
@@ -97,8 +94,8 @@ func checkTerminal(ctx context.Context, session terminal.Session, launch termina
 	if err != nil {
 		return err
 	}
-	if !strings.Contains(raw.String(), "CLI_EXERCISE_ACK") || !strings.Contains(text, "CLI_EXERCISE_ACK") {
-		return fmt.Errorf("the adapter did not retain both raw and visible fixture output")
+	if !strings.Contains(text, "CLI_EXERCISE_ACK") {
+		return fmt.Errorf("tui-test did not retain the fixture's final screen")
 	}
 	return nil
 }
@@ -163,7 +160,7 @@ func probeFixture(ctx context.Context, input *os.File, output io.Writer) (err er
 	}
 }
 
-// ProbeMain is the private Go subject used by the Tuistory capability check.
+// ProbeMain is the private Go subject used by the tui-test capability check.
 func ProbeMain(ctx context.Context, args []string, streams cliutil.Streams) int {
 	input, ok := streams.In.(*os.File)
 	if !ok || len(args) != 0 {

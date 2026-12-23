@@ -68,8 +68,7 @@ func TestSkillResources(t *testing.T) {
 		require.NoError(t, err)
 		relative = filepath.ToSlash(relative)
 		if slices.Contains([]string{".js", ".mjs", ".cjs"}, filepath.Ext(path)) {
-			require.Equal(t, "scripts/terminal.mjs", relative,
-				"Test code and fixtures must remain Go; JavaScript is limited to the Tuistory boundary.")
+			t.Errorf("The skill must not require a separate JavaScript runtime: %s", relative)
 		}
 		if filepath.Ext(path) != ".md" {
 			return nil

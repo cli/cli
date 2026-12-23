@@ -192,7 +192,7 @@ func runSession(ctx context.Context, skillRoot string, opts options, streams cli
 				fontPath: opts.fontPath, fontFallbacks: opts.fontFallbacks,
 				chapter: &chapterPresentation{Label: item.Title, Phase: run.Phase, Title: run.Title, MinimumDurationSeconds: minimum}}
 			if opts.timing != "" {
-				settings.timing, settings.timingAuthorization = opts.timing, opts.timingAuthorization
+				settings.timing = opts.timing
 			}
 			if run.Verification != "" {
 				settings.verification = sessionPath(directory, run.Verification)

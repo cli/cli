@@ -1,8 +1,15 @@
 # Prerequisites and installation consent
 
-The helper is a self-contained Go program. Go owns the font/image pipeline as
-well as prerequisite checks and execution policy. Node is required only for
-Tuistory's native terminal API.
+The helper is a Go program with the pinned tui-test Go binding. Go owns the
+font/image pipeline, prerequisite checks, and execution policy.
+The native engine is loaded in an isolated worker, not a shared daemon.
+
+The published tui-test v0.1.2 engine has a cell-reading crash fixed by
+[microsoft/tui-test#335](https://github.com/microsoft/tui-test/pull/335).
+Until a compatible fixed release is available, explicitly select a local native
+library containing commit `c15614cc95a202b48945befd0fd82e061e84e221`.
+The helper rejects an omitted selection rather than using the affected bundled
+engine. Go binding v0.1.2 requires native ABI 8.
 
 ## Contents
 
@@ -46,20 +53,23 @@ proxy/index credentials. Do not update module versions or run `go mod tidy` as
 part of normal skill execution. Declined approval, unavailable Go, missing
 checksums, or compilation failures are blocked, not a successful preflight.
 
-The font/image and terminal-control dependencies are compiled into the helper;
-no font-rendering service or separate package environment is needed afterward. Its Node
-dependency installation remains a separate, explicitly approved operation.
+The font/image pipeline and Go binding are compiled into the helper. No
+font-rendering service or separate scripting environment is needed.
+Building a fixed native library remains a separate, explicitly approved setup
+operation. Normal checks never compile or download that library.
 
 ## Check existing capabilities
 
 ```sh
-<helper> --skill-root <package-root> preflight check --output /absolute/workspace/preflight.json
+<helper> --skill-root <package-root> preflight check \
+  --native-library /absolute/dependencies/libtui_test_ffi.dylib \
+  --output /absolute/workspace/preflight.json
 ```
 
-Use `--module-root` to identify the installed Tuistory `node_modules` directory.
-If it is omitted, the checker reports that no installation was selected rather
-than assuming the package is absent. Locate a suitable existing installation
-before proposing a new one.
+Use the platform's shared-library filename (`.dylib`, `.so`, or `.dll`).
+Locate a suitable existing library before proposing a build or download.
+`--native-library` is explicit and fingerprinted; an inherited
+`TUI_TEST_NATIVE_LIBRARY` variable is not a selection.
 
 `check` never installs, updates, downloads packages, or starts a shared daemon.
 It creates a private, short-lived probe workspace, runs bounded local fixtures,
@@ -72,8 +82,7 @@ Optional selections:
 
 | Flag | Meaning |
 | --- | --- |
-| `--module-root PATH` | Existing **node_modules directory**, not the Tuistory package directory |
-| `--node PATH` | Existing Node executable; defaults to PATH discovery |
+| `--native-library PATH` | Existing tui-test shared library containing the upstream crash fix |
 | `--ffmpeg PATH` | Existing ffmpeg executable |
 | `--ffprobe PATH` | Existing ffprobe executable |
 | `--format gif` / `--format mp4` | Repeat for requested formats; both are checked by default |
@@ -83,21 +92,20 @@ For example, to check explicitly supplied dependencies without modifying them:
 
 ```sh
 <helper> --skill-root <package-root> preflight check \
-  --module-root /absolute/dependencies/node_modules \
+  --native-library /absolute/dependencies/libtui_test_ffi.dylib \
   --output /absolute/workspace/preflight.json
 ```
 
 Readiness requires more than version output:
 
-- Tuistory **0.11.0** must work through the production terminal adapter. Go drives
-  that same bridge to run the helper's private `probe-fixture` command. The probe
-  checks raw and visible output, quiet resize snapshots, text and key delivery,
-  actual exit status, and owned cleanup. The bridge validates the required
-  Tuistory methods, including `clickAt`, and the pinned PTY handle used for
-  process-group cleanup before reporting readiness. Both the bridge and target
-  use isolated environments. No separate Node probe or global
-  daemon is used. The Go fixture has a four-second deadline, and cleanup has a
-  separate five-second bound.
+- The **v0.1.2 Go binding** and selected native library must work through the
+  production terminal worker. Go runs the helper's private `probe-fixture`
+  command and checks visible cells, quiet resize snapshots, text and key
+  delivery, the final screen, actual exit status, and owned cleanup.
+  The worker and target have isolated environments. The native library selection
+  is removed from the worker environment after loading, before the target starts.
+  The Go fixture has a four-second deadline, and cleanup has a separate
+  five-second bound.
 - Go font checks load and draw with the actual TTF/OTF/TTC file and verify equal
   advances for all printable ASCII characters.
   This is not a promise of coverage for every Unicode glyph.
@@ -116,8 +124,8 @@ Readiness requires more than version output:
 
 Known font locations are checked on macOS, Linux, and Windows. `fc-match` is not
 required. Missing fonts or unsupported native PTY libraries are reported, not
-replaced with another recorder or guessed compatible configuration. Node 26.7,
-Go 1.27, and ffmpeg 9 are development examples, not a blanket platform
+replaced with another recorder or guessed compatible configuration.
+Go 1.27 and ffmpeg 9 are development examples, not a blanket platform
 compatibility claim. The actual capability probes decide readiness.
 
 ## Receipts
@@ -128,26 +136,25 @@ Load the saved JSON when tool paths, installation details, or full diagnostics
 are needed. Do not load helper source during normal execution; inspect it only
 when debugging the helper itself.
 
-A ready receipt has `schemaVersion: 1`, `status: "ready"`, `manifestSha256`,
+A ready receipt has `schemaVersion: 2`, `status: "ready"`, `manifestSha256`,
 and these `tools` entries:
 
 ```json
 {
-  "node": {"path": "/absolute/node", "version": "observed version"},
-  "tuistory": {"moduleRoot": "/absolute/node_modules", "version": "0.11.0"},
+  "tuiTest": {"path": "/absolute/cli-exercise", "version": "v0.1.2", "sha256": "<helper hash>"},
+  "nativeLibrary": {"path": "/absolute/libtui_test_ffi.dylib", "sha256": "<library hash>"},
   "ffmpeg": {"path": "/absolute/ffmpeg", "version": "observed version"},
   "ffprobe": {"path": "/absolute/ffprobe", "version": "observed version"}
 }
 ```
 
-Checks and itemized failures accompany the receipt. Missing pinned packages can
-produce `needs-install`; missing system tools, unusable native capabilities, or
-unverified safety conditions produce `blocked`. Failed receipts contain only
-the tool details that could be observed. Argument failures may not
-have tool observations at all. Exit codes are 0 for ready, 1 for needs-install,
-and 2 for blocked or invalid input.
+Checks and itemized failures accompany the receipt. Missing system tools,
+unusable native capabilities, or unverified safety conditions produce `blocked`.
+Failed receipts contain only the tool details that could be observed. Argument
+failures may not have tool observations at all. Exit codes are 0 for ready and 2
+for blocked or invalid input.
 
-`manifestSha256` hashes `scripts/package.json` then `scripts/package-lock.json`.
+`manifestSha256` hashes `tool/go.mod` then `tool/go.sum`.
 For each, the hash input is its base
 UTF-8 filename, a zero byte, its byte length as an eight-byte big-endian integer,
 and its exact contents. Executable hashes are additional provenance, not an OS
@@ -163,13 +170,14 @@ capability checking:
 2. Ask the caller to approve those commands before downloading or installing.
 3. Execute the approved setup, then rerun `preflight check` with the actual paths.
 
-For Tuistory, use the bundled `scripts/package.json` and `package-lock.json`.
-A typical setup copies them into a new private dependency directory outside the
-skill and repository and runs `npm ci` against the public registry. Keep optional
-native packages enabled and lifecycle scripts disabled. Do not replace an
-existing installation or change the pinned versions implicitly.
+For tui-test, use the pinned Go manifests and a compatible fixed native engine.
+A source build needs a Rust toolchain and its locked Cargo dependencies.
+Keep that source checkout and build products outside the skill and repository.
+The helper uses only the Alacritty backend; a reduced Alacritty-only native build
+is sufficient. Record the source revision and any build-feature changes.
+Do not replace an existing library or change dependency versions implicitly.
 
-Go, Node, FFmpeg, fonts, and platform-specific repairs may need different setup
+Go, the native engine, FFmpeg, fonts, and platform-specific repairs may need different setup
 commands. The agent determines those from the environment rather than a custom
 installation framework. Preserve any partial-install facts and do not claim
 readiness until the real capability checks pass.

@@ -8,12 +8,24 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // ManagedProcesses reports whether owned process-group cleanup is supported.
 func ManagedProcesses() bool { return true }
+
+// ExitSignal resolves the native engine's signal name using the current platform's numbering.
+func ExitSignal(name string) (int, error) {
+	signal := unix.SignalNum("SIG" + strings.TrimPrefix(strings.ToUpper(name), "SIG"))
+	if signal == 0 {
+		return 0, fmt.Errorf("tui-test reported an unsupported exit signal")
+	}
+	return int(signal), nil
+}
 
 // CheckPrivate verifies both access mode and owner on supported Unix filesystems.
 func CheckPrivate(info os.FileInfo) error {

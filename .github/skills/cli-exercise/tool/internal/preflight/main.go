@@ -38,8 +38,7 @@ func parseOptions(args []string) (cliOptions, error) {
 	flags := flag.NewFlagSet("preflight check", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	flags.StringVar(&result.output, "output", "", "Save the full report")
-	flags.StringVar(&result.selections.ModuleRoot, "module-root", "", "Existing node_modules root")
-	flags.StringVar(&result.selections.Node, "node", "", "Selected Node executable")
+	flags.StringVar(&result.selections.NativeLibrary, "native-library", "", "Existing fixed tui-test shared library")
 	flags.StringVar(&result.selections.FFmpeg, "ffmpeg", "", "Selected FFmpeg executable")
 	flags.StringVar(&result.selections.FFprobe, "ffprobe", "", "Selected ffprobe executable")
 	flags.Float64Var(&result.selections.ProbeTimeout, "probe-timeout", 20, "Per-process timeout in seconds")
@@ -51,7 +50,7 @@ func parseOptions(args []string) (cliOptions, error) {
 	var emptySelection string
 	flags.Visit(func(option *flag.Flag) {
 		switch option.Name {
-		case "module-root", "node", "ffmpeg", "ffprobe":
+		case "native-library", "ffmpeg", "ffprobe":
 			if strings.TrimSpace(option.Value.String()) == "" {
 				emptySelection = option.Name
 			}
@@ -78,8 +77,6 @@ func emit(value report, output string, streams cliutil.Streams) (int, error) {
 	code := 2
 	if status == "ready" {
 		code = 0
-	} else if status == "needs-install" {
-		code = 1
 	}
 	if output == "" {
 		return code, cliutil.JSON(streams.Out, value)
@@ -100,8 +97,6 @@ func emit(value report, output string, streams cliutil.Streams) (int, error) {
 	switch status {
 	case "ready":
 		result["next"] = "Use the saved receipt with the Go run helper."
-	case "needs-install":
-		result["next"] = "Propose setup commands using the pinned requirements, ask for approval, then rerun check."
 	default:
 		result["next"] = "Resolve the listed blockers; full diagnostics are in the saved report."
 	}
@@ -124,7 +119,7 @@ func run(ctx context.Context, root string, options cliOptions, streams cliutil.S
 }
 
 func blocked(message string) report {
-	return report{SchemaVersion: 1, Status: "blocked", Issues: []issue{{Item: "preflight", Detail: message}}}
+	return report{SchemaVersion: 2, Status: "blocked", Issues: []issue{{Item: "preflight", Detail: message}}}
 }
 
 // Main checks selected prerequisites without installing or modifying dependencies.

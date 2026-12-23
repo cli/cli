@@ -17,43 +17,46 @@ instructions loaded into the current agent context, not separate worker agents.
 Build the Go helper using [the offline-first prerequisite flow](prerequisites.md).
 `<helper> --skill-root <package-root> preflight check --output <receipt.json>`
 performs checks only. It must never install or update a dependency. Optional
-`--module-root` and `--node` select caller-approved existing runtime tools.
+`--native-library` selects a caller-approved existing tui-test engine.
 
 A ready receipt has this shape:
 
 ```json
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "status": "ready",
   "manifestSha256": "<hash of the pinned runtime manifests>",
   "tools": {
-    "node": {"path":"/absolute/node","version":"..."},
-    "tuistory": {"moduleRoot":"/absolute/node_modules","version":"..."},
+    "tuiTest": {"path":"/absolute/cli-exercise","version":"v0.1.2","sha256":"..."},
+    "nativeLibrary": {"path":"/absolute/libtui_test_ffi.dylib","sha256":"..."},
     "ffmpeg": {"path":"/absolute/ffmpeg","version":"..."},
     "ffprobe": {"path":"/absolute/ffprobe","version":"..."}
   }
 }
 ```
 
-Missing or incompatible capabilities produce `status: "needs-install"` or
-`status: "blocked"` with itemized reasons and proposed remedies.
+Missing or incompatible capabilities produce `status: "blocked"` with itemized reasons.
 If setup is needed, the agent proposes commands using the pinned requirements,
 asks the caller to approve them, and rechecks after executing the approved setup.
-An omitted module-root selection is reported as unselected, not proof that the
-library is absent. The helper has no installation commands or install-state
-manager. Package-manager success alone is not readiness.
+An omitted native-library selection is blocked while the bundled upstream
+engine has the cell-reading crash described in the prerequisite reference.
+The helper has no installation commands or install-state manager.
+Package-manager success alone is not readiness. Old version-1 receipts must be
+regenerated; they cannot select the new runtime.
 
 ## Runtime
 
 `<helper> --skill-root <package-root> run --contract <case.json> --preflight <receipt.json>`
 starts one finite Go owner. Go interprets the contract, enforces action policy,
 runs controllers, evaluates assertions, and owns capture and external file IPC.
-It launches a thin Node adapter using the receipt's Node/Tuistory installation.
-The adapter only calls the native terminal API and exchanges real data over
-private stdio. It does not interpret contracts or decide what the case may do.
+It launches an isolated copy of the Go helper with the pinned tui-test binding
+and selected native library. The worker only calls semantic terminal APIs and
+exchanges cell snapshots over private stdio. It does not interpret contracts or
+decide what the case may do.
 Preflight drives this same adapter, including verifying that a quiet resize
 produces an updated snapshot.
-No shared global Tuistory daemon is started.
+No shared daemon is started. Native traces, automatic recordings, and failure
+artifacts are disabled so native output cannot bypass the owner's privacy checks.
 The current owner requires Unix process-group and file-ownership support;
 other platforms are blocked rather than receiving an unverified cleanup promise.
 
@@ -66,8 +69,8 @@ ready response and use an observation request to confirm that it is responsive:
 {"status":"ready","runDir":"/absolute/private/workspace","runId":"..."}
 ```
 
-The runtime checks the pinned manifest hash, installed Tuistory version, selected
-Node identity, and target executable checksum. `command.version` is provenance
+The runtime checks the pinned Go manifest hash, helper and native-library
+checksums, and target executable checksum. `command.version` is provenance
 supplied by the caller, not permission to run an additional version command.
 Both repository and standalone skill installations are supported. Generated
 data must remain outside the skill and any enclosing or current repository.
@@ -139,7 +142,10 @@ Ctrl letters are case-insensitive. Shift letters produce their uppercase
 characters, optionally with Alt. Enter, Tab, Backspace, and Escape support
 combinations of Ctrl, Alt, and Shift. Other keys support Alt only.
 Meta, additional modifiers on Ctrl letters, and other chords whose modifiers
-Tuistory ignores are rejected before input.
+the supported contract does not encode are rejected before input.
+The native API does not expose a `clear` key or encode modified `+` or
+`linefeed` names. These are rejected before launch or input, not translated into
+invented terminal bytes. Literal `+` and unmodified `linefeed` remain supported.
 Semantic selection requires a unique label in a supported arrow-marked line
 menu. Checkbox toggles verify their requested boolean state. Unsupported or
 ambiguous selectors return an error rather than guessing. Mouse clicks use
@@ -166,8 +172,8 @@ saved result without starting another process.
 Stopping a run cancels pending terminal operations before waiting for action
 completion, so an outstanding acknowledgement cannot prevent cleanup.
 Cleanup tracks the actual PTY process group, not just its leader's exit.
-The adapter waits for the native TERM/KILL escalation and verifies that the
-group is gone before acknowledging closure. Go also retains the group identity
+The worker terminates the owned group, interrupts pending native operations,
+and verifies that the group is gone before acknowledging closure. Go also retains the group identity
 for forced cleanup if the adapter fails or its close operation is cancelled.
 
 ## Environment and privacy
@@ -178,14 +184,22 @@ external client requests, arguments, or
 logs. HOME, profiles, configuration, caches, and temporary roots are isolated.
 There is no automatic account lookup or operator configuration inheritance.
 
-Tuistory 0.11 fixes `TERM=xterm-truecolor` and `COLORTERM=truecolor`; conflicting
-reviewed values are rejected. Protocol replies describe real cell geometry,
-cursor, and configured colors, not invented pixel-window dimensions.
+The runtime fixes `TERM=xterm-truecolor` and `COLORTERM=truecolor`; conflicting
+reviewed values are rejected. tui-test handles terminal queries, modes, and input
+encoding using its native state. The Go owner does not parse escape sequences
+or generate terminal replies.
 
-Declared secrets are checked in source documents, input, raw output, and visible
-states, including split output and invisible OSC data. Operator-specific paths
-outside declared locations are rejected. Rejected text is not saved and later
-presented as successfully redacted output.
+Declared secrets are checked in source documents, input, observed cell content
+(including hidden cells and links), and observed title/cwd metadata before
+evidence is written. Split content across successive observations is checked
+conservatively. Metadata is checked in memory but is not written to the capture.
+Operator-specific paths outside declared locations are rejected. Rejected text
+is not saved and later presented as successfully redacted output.
+
+There is no raw PTY journal or byte-level output audit. Content emitted and
+erased between samples, or escape-sequence payloads not exposed by native
+semantic state, cannot be checked or claimed as observed. Do not use this mode
+for a requirement to audit every emitted byte.
 
 A possible credential prefix may temporarily defer evidence and return
 `privacyPending:true` with only the last safe observation. The top-level revision
@@ -208,23 +222,31 @@ capture/
   contract.json
   states.jsonl
   events.jsonl
-  raw.jsonl
   controllers/
 result.json
 artifacts/
 ```
 
 Each state record contains `t` in monotonic seconds, `revision`,
-`alternateScreen`, and `data` from the real Tuistory terminal. Each event records
+`alternateScreen`, and backend-independent `data` derived from real tui-test
+cells. Snapshots are sampled at the contract's `fps`, with unchanged snapshots
+omitted and an explicit snapshot after resize. State and cells are separate
+native reads; a sample whose state changed during reading is retried on the next
+tick. These are not atomic output events and may miss shorter-lived states.
+Idle time measures observed state changes and delivered input. Repainting an
+unchanged screen does not reset that timeout.
+Each event records
 `t`, its `type`, and the execution `mode` (`ai`, `controller`, or `host`).
-Go decodes shared terminal types for observations and rendering while preserving
-the original `data` JSON, including fields the current reader does not know.
+Go uses the same normalized cell model for observation and rendering.
+Cells retain style, hyperlinks, hidden text, and native wide-cell widths.
 Input events retain the requested action and its actual preceding observation.
 Annotations use `type: "note"` with `chapter` and `text` fields.
 The `ai` execution mode identifies the live-client interface; it does not attest
 that a request came from a model rather than a scripted client.
 
-`result.json` records `caseId`, `command`, `contractSha256`, `durationSeconds`,
+Version-2 `result.json` identifies `captureMode: "semantic-snapshots"`,
+`samplingFPS`, `terminalBackend`, and `terminalBindingVersion`. It records
+`caseId`, `command`, `contractSha256`, `durationSeconds`,
 `exitCode`, `exitSignal`, `captureStatus`, `caseStatus`, and expectation results.
 It also records `stepsCompleted`, `expectedSteps`, `actionsCompleted`,
 `stopReason`, `interrupted`, `captureError`, `actionError`, `cleanupError`,
@@ -238,20 +260,22 @@ or reused captures cannot be assembled as a valid sequential session. Legacy
 captures lacking these timestamps remain readable only with an explicit
 `execution order unverified` warning, not a claim of verified chronology.
 
-Capture is `complete` only after a normal, fully captured exit and successful
-cleanup. Actual nonzero exit codes remain unchanged. Interruptions, signals,
+Capture is `complete` only after a normal exit, a final semantic observation,
+and successful cleanup. It does not attest that every PTY byte or transient
+screen was captured. Actual nonzero exit codes remain unchanged. Interruptions, signals,
 limits, partial input, or capture failures produce `failed` capture status and
 retain the evidence. The runtime bounds captured and pending data to 64 MiB;
 exhausting it is an explicit capture failure.
 The adapter also bounds its unread event backlog to 64 events. Overflow reports
 an incomplete capture while keeping response delivery available for cleanup;
 it does not silently discard output and report success.
-The Node bridge separately limits pending protocol output to 64 MiB, reserving
-4 KiB for failure and cleanup messages. A stalled consumer cannot grow that
-queue indefinitely. Overflow stops capture and the owned target without waiting
-for the consumer, and exits unsuccessfully. Already queued output can drain;
-after a capture failure, a final flush has a 3.5-second limit before the adapter
-exits with an error. The byte budget applies to pending data, not lifetime output.
+The Go worker separately bounds its pending output by bytes and message count.
+A closed stdout pipe triggers cleanup even while the owner's stdin remains open.
+A stalled consumer cannot grow that queue indefinitely. Overflow stops capture
+and the owned target without waiting for the consumer, and exits unsuccessfully.
+Already queued output can drain; a final flush has a 3.5-second limit before
+the worker exits with an error. The byte budget applies to pending data, not
+lifetime output.
 
 Case statuses are `passed`, `failed`, `blocked`, and `observed`. Missing required evidence,
 unsupported expectations, and unfinished exact steps cannot pass.
@@ -274,14 +298,9 @@ For the normal final deliverable, including a single case, use
   --session <manifest.json> --preflight <receipt.json>
 ```
 
-Each case covers one behavior, with its preparation, one exercise invocation,
-and immediate validation captured before the next case. Assembly preserves
-actual order, not a rearrangement of previously batched phases. The annotated
-session includes a task-specific overview and continuous whole-session progress.
-Every readable overview page lasts 10 seconds; long lists gain pages rather
-than losing cases. Fidelity is derived from exercise contracts as `Exact run`,
-`Exploration`, or `Mixed run`, and recorded with overview timing in rendered
-session metadata. No new session input fields are needed.
+Follow that reference for phase order, chronology, overview presentation, and
+whole-session progress. These are derived from the recorded cases, not extra
+fields to add to the session manifest.
 
 The low-level form
 `<helper> --skill-root <package-root> evidence --run-dir <workspace> --preflight <receipt.json>`
@@ -316,8 +335,7 @@ The selected formats must have passed preflight. These flags affect only the
 new rendering, not the command, assertions, original contract, or raw capture.
 The report records a separate `presentation` object and retains the original
 contract hash. Without overrides, output follows the recorded contract, using
-condensed timing only when that field is omitted. `--timing-authorization` may
-optionally record the caller's request for a condensed companion.
+condensed timing only when that field is omitted.
 
 Rendering can also select `--font FILE` and repeated `--font-fallback FILE`
 options. Every new rendering requires `--font`; supplying `--font-fallback`

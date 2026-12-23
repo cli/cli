@@ -33,10 +33,10 @@ build. If a locked dependency is missing from the selected cache, show the
 packages, sources, destination and build command, then ask before enabling its
 download. A compile error is not permission to try an online build.
 
-Explicit existing Node module, executable, and font paths can be supplied using
+Explicit existing native-library, executable, and font paths can be supplied using
 the documented overrides. Never embed operator-specific paths in the skill.
 
-Check usable capabilities: the Node/Tuistory API and native PTY,
+Check usable capabilities: the compiled tui-test binding and selected native PTY engine,
 ffmpeg/ffprobe and requested encoders, and actual Go font rasterization.
 Also identify any case-specific shell, editor, or executable. A command on PATH
 does not prove that its native bindings or required API work.

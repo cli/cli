@@ -2,7 +2,6 @@ package terminal
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -13,12 +12,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cli/cli/v2/cli-exercise/internal/cliutil"
+	"github.com/cli/cli/v2/cli-exercise/internal/recording"
+	tuitest "github.com/microsoft/tui-test/bindings/go"
 	"github.com/stretchr/testify/require"
 )
 
 type adapterCapture struct {
 	mu     sync.Mutex
-	raw    string
+	text   string
 	events []Event
 	done   chan struct{}
 }
@@ -28,14 +30,29 @@ func (capture *adapterCapture) wait(t *testing.T, expected string) {
 	require.Eventually(t, func() bool {
 		capture.mu.Lock()
 		defer capture.mu.Unlock()
-		return strings.Contains(capture.raw, expected)
+		return strings.Contains(capture.text, expected)
 	}, 3*time.Second, 5*time.Millisecond, "missing fixture output %q", expected)
+}
+
+func (capture *adapterCapture) record(event Event) {
+	capture.mu.Lock()
+	defer capture.mu.Unlock()
+	capture.events = append(capture.events, event)
+	if event.Kind == "data" {
+		var data recording.TerminalData
+		if err := json.Unmarshal(event.Data, &data); err == nil {
+			text, err := data.VisibleText()
+			if err == nil {
+				capture.text += text + "\n"
+			}
+		}
+	}
 }
 
 func nativeAdapterCases(t *testing.T) {
 	receipt := os.Getenv("CLI_EXERCISE_TEST_RECEIPT")
 	if receipt == "" {
-		t.Skip("Select a genuine ready receipt for Go-driven Tuistory adapter tests.")
+		t.Skip("Select a genuine ready receipt for tui-test session checks.")
 	}
 	skillRoot, err := filepath.Abs("../../..")
 	require.NoError(t, err)
@@ -44,25 +61,20 @@ func nativeAdapterCases(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		action  map[string]any
-		reply   string
 		want    string
 		resize  bool
 		request map[string]any
 	}{
-		{name: "text", action: map[string]any{"type": "text", "text": "Mona"}, want: "Mona"},
-		{name: "uppercase key", action: map[string]any{"type": "key", "key": "M"}, want: "M"},
-		{name: "named key", action: map[string]any{"type": "key", "key": "down"}, want: "\x1b[B"},
-		{name: "modifier chord", action: map[string]any{"type": "key", "key": []string{"ctrl", "c"}}, want: "\x03"},
-		{name: "uppercase control M", action: map[string]any{"type": "key", "key": []string{"ctrl", "M"}}, want: "\r"},
-		{name: "uppercase control I", action: map[string]any{"type": "key", "key": []string{"ctrl", "I"}}, want: "\t"},
-		{name: "uppercase control H", action: map[string]any{"type": "key", "key": []string{"ctrl", "H"}}, want: "\x08"},
-		{name: "shifted letter", action: map[string]any{"type": "key", "key": []string{"shift", "m"}}, want: "M"},
-		{name: "shifted Alt letter", action: map[string]any{"type": "key", "key": []string{"shift", "alt", "m"}}, want: "\x1bM"},
-		{name: "modified special key", action: map[string]any{"type": "key", "key": []string{"alt", "ctrl", "shift", "enter"}}, want: "\x1b[13;8u"},
-		{name: "Alt arrow", action: map[string]any{"type": "key", "key": []string{"alt", "up"}}, want: "\x1b\x1b[A"},
+		{name: "unchanged snapshots"},
+		{name: "text", action: map[string]any{"type": "text", "text": "Mona"}, want: "Name: Mona"},
+		{name: "uppercase key", action: map[string]any{"type": "key", "key": "M"}, want: "Name: M"},
+		{name: "named key", action: map[string]any{"type": "key", "key": "down"}, want: "Selected: Blue"},
+		{name: "modifier chord", action: map[string]any{"type": "key", "key": []string{"ctrl", "c"}}, want: "Cancelled"},
+		{name: "uppercase control M", action: map[string]any{"type": "key", "key": []string{"ctrl", "M"}}, want: "Submitted"},
+		{name: "uppercase control I", action: map[string]any{"type": "key", "key": []string{"ctrl", "I"}}, want: "Focus: choice"},
+		{name: "shifted letter", action: map[string]any{"type": "key", "key": []string{"shift", "m"}}, want: "Name: M"},
 		{name: "resize", action: map[string]any{"type": "resize", "columns": 90, "rows": 30}, resize: true},
-		{name: "mouse", action: map[string]any{"type": "click", "x": 4, "y": 2}, want: "\x1b[<0;5;3M"},
-		{name: "protocol reply", reply: "\x1b[1;1R", want: "\x1b[1;1R"},
+		{name: "mouse", action: map[string]any{"type": "click", "x": 4, "y": 2}, want: "Clicked"},
 		{name: "no controller interpreter", request: map[string]any{"op": "run_controller", "controller": map[string]any{"rules": []any{}}}},
 		{name: "no semantic policy", request: map[string]any{"op": "input", "action": map[string]any{"type": "select", "label": "Apply"}}},
 		{name: "no second target", request: map[string]any{"op": "open", "launch": map[string]any{}}},
@@ -81,10 +93,7 @@ func nativeAdapterCases(t *testing.T) {
 			go func() {
 				defer close(capture.done)
 				for event := range adapter.Events() {
-					capture.mu.Lock()
-					capture.raw += event.Raw
-					capture.events = append(capture.events, event)
-					capture.mu.Unlock()
+					capture.record(event)
 				}
 			}()
 			closed := false
@@ -106,15 +115,22 @@ func nativeAdapterCases(t *testing.T) {
 			capture.wait(t, "READY")
 			if tc.request != nil {
 				require.Error(t, adapter.request(ctx, tc.request))
-			} else if tc.reply != "" {
-				require.NoError(t, adapter.Reply(ctx, tc.reply))
-			} else {
+			} else if tc.action != nil {
 				raw, err := json.Marshal(tc.action)
 				require.NoError(t, err)
 				require.NoError(t, adapter.Input(ctx, raw))
+			} else {
+				capture.mu.Lock()
+				before := len(capture.events)
+				capture.mu.Unlock()
+				time.Sleep(150 * time.Millisecond)
+				capture.mu.Lock()
+				after := len(capture.events)
+				capture.mu.Unlock()
+				require.Equal(t, before, after, "a static screen must not emit a snapshot on every sampling tick")
 			}
 			if tc.want != "" {
-				capture.wait(t, "INPUT:"+hex.EncodeToString([]byte(tc.want)))
+				capture.wait(t, tc.want)
 			}
 			if tc.resize {
 				require.Eventually(t, func() bool {
@@ -154,9 +170,9 @@ func nativeAdapterCases(t *testing.T) {
 			require.True(t, adapter.command.ProcessState.Exited())
 			if tc.request != nil {
 				capture.mu.Lock()
-				raw := capture.raw
+				text := capture.text
 				capture.mu.Unlock()
-				require.NotContains(t, raw, "INPUT:")
+				require.NotContains(t, text, "Name: M")
 			}
 		})
 	}
@@ -167,7 +183,8 @@ func transportBacklogCases(t *testing.T) {
 	require.NoError(t, err)
 	for _, burst := range []int{32, 65} {
 		t.Run(strconv.Itoa(burst)+" events before acknowledgement", func(t *testing.T) {
-			adapter := New(executable, strconv.Itoa(burst), "transport-fixture")
+			adapter := New(executable, "")
+			adapter.args = []string{"transport-fixture", strconv.Itoa(burst)}
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			replied := make(chan error, 1)
@@ -177,8 +194,8 @@ func transportBacklogCases(t *testing.T) {
 			go func() {
 				defer close(drained)
 				for event := range adapter.Events() {
-					if event.Raw == "\x1b[6n" {
-						replied <- adapter.Reply(ctx, "\x1b[1;1R")
+					if strings.Contains(string(event.Data), "trigger") {
+						replied <- adapter.Input(ctx, json.RawMessage(`{"type":"key","key":"x"}`))
 					} else if event.Kind == "data" {
 						frames++
 					} else if event.Err != nil {
@@ -199,7 +216,7 @@ func transportBacklogCases(t *testing.T) {
 			case err := <-replied:
 				require.NoError(t, err, "event delivery must not block the only response reader")
 			case <-ctx.Done():
-				t.Fatal("output backlog deadlocked a terminal query reply")
+				t.Fatal("output backlog deadlocked input acknowledgement")
 			}
 
 			cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
@@ -243,7 +260,8 @@ func processGroupProtocolCases(t *testing.T) {
 		{name: "adapter group is not the terminal group", mode: -4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			adapter := New(executable, strconv.Itoa(tc.mode), "transport-fixture")
+			adapter := New(executable, "")
+			adapter.args = []string{"transport-fixture", strconv.Itoa(tc.mode)}
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			startErr := adapter.Start(ctx, LaunchOptions{Cwd: t.TempDir(), Env: map[string]string{}})
@@ -257,7 +275,126 @@ func processGroupProtocolCases(t *testing.T) {
 	}
 }
 
+func snapshotCases(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		change                    func(*tuitest.State, *[]tuitest.Cell)
+		text, content, foreground string
+		bad                       bool
+	}{
+		{name: "native profile palette", foreground: "#000080"},
+		{name: "observed palette override", foreground: "#123456", change: func(state *tuitest.State, _ *[]tuitest.Cell) {
+			state.Colors.Palette = map[uint8]string{4: "#123456"}
+		}},
+		{name: "extended indexed color", foreground: "#ff0000", change: func(_ *tuitest.State, cells *[]tuitest.Cell) {
+			(*cells)[0].FG = "196"
+		}},
+		{name: "native default color", foreground: "#e6edf3", change: func(_ *tuitest.State, cells *[]tuitest.Cell) {
+			(*cells)[0].FG = "default"
+		}},
+		{name: "wide cell continuation", text: "界C", content: "界C", change: func(_ *tuitest.State, cells *[]tuitest.Cell) {
+			(*cells)[0].Char, (*cells)[1].Char = "界", ""
+		}},
+		{name: "hidden content", text: "  C", content: "ABC", change: func(_ *tuitest.State, cells *[]tuitest.Cell) {
+			(*cells)[0].Invisible, (*cells)[1].Invisible = true, true
+		}},
+		{name: "incomplete grid", bad: true, change: func(_ *tuitest.State, cells *[]tuitest.Cell) {
+			*cells = (*cells)[:2]
+		}},
+		{name: "invalid coordinates", bad: true, change: func(_ *tuitest.State, cells *[]tuitest.Cell) {
+			(*cells)[0].X = 1
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := tuitest.State{Cols: 3, Rows: 1, Cursor: tuitest.Cursor{Shape: "bar", Visible: true},
+				Colors: tuitest.TerminalColors{Foreground: "#e6edf3", Background: "#0d1117"},
+				Modes:  map[string]bool{"alternate_screen": true}, MouseMode: "click"}
+			cells := []tuitest.Cell{
+				{X: 0, Char: "A", FG: "4", BG: "default"},
+				{X: 1, Char: "B", FG: "default", BG: "default"},
+				{X: 2, Char: "C", FG: "default", BG: "default"},
+			}
+			if tc.change != nil {
+				tc.change(&state, &cells)
+			}
+			data, err := terminalData(state, cells)
+			if tc.bad {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			text, err := data.VisibleText()
+			require.NoError(t, err)
+			content, err := data.ContentText()
+			require.NoError(t, err)
+			if tc.content == "" {
+				tc.text, tc.content = "ABC", "ABC"
+			}
+			require.Equal(t, tc.text, text)
+			require.Equal(t, tc.content, content)
+			if tc.foreground != "" {
+				require.Equal(t, tc.foreground, data.Lines[0].Spans[0].FG)
+			}
+			width := 0
+			for _, span := range data.Lines[0].Spans {
+				width += *span.Width
+			}
+			require.Equal(t, 3, width)
+			require.True(t, data.AlternateScreen)
+			require.Equal(t, "click", data.MouseMode)
+		})
+	}
+}
+
+func receiptCases(t *testing.T) {
+	if !cliutil.ManagedProcesses() {
+		_, err := FromReceipt(context.Background(), "", "")
+		require.ErrorContains(t, err, "owned terminal process cleanup is not implemented")
+		t.Skip("receipt validation requires owned process-group support")
+	}
+	for _, name := range []string{"ready", "old receipt", "changed helper", "changed native engine", "missing native engine", "changed manifests"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			require.NoError(t, os.Mkdir(filepath.Join(root, "tool"), 0o700))
+			for _, path := range []string{"tool/go.mod", "tool/go.sum", "helper", "engine"} {
+				require.NoError(t, os.WriteFile(filepath.Join(root, path), []byte("fixture"), 0o600))
+			}
+			manifest, err := cliutil.ManifestHash(root)
+			require.NoError(t, err)
+			hash, err := cliutil.SHA256File(filepath.Join(root, "helper"))
+			require.NoError(t, err)
+			receipt := recording.Receipt{SchemaVersion: 2, Status: "ready", Manifest: manifest,
+				Tools: recording.Tools{
+					TUITest:       &recording.Executable{Path: filepath.Join(root, "helper"), Version: Version, SHA256: hash},
+					NativeLibrary: &recording.NativeLibrary{Path: filepath.Join(root, "engine"), SHA256: hash},
+				}}
+			switch name {
+			case "old receipt":
+				receipt.SchemaVersion = 1
+			case "changed helper":
+				require.NoError(t, os.WriteFile(filepath.Join(root, "helper"), []byte("changed"), 0o600))
+			case "changed native engine":
+				require.NoError(t, os.WriteFile(filepath.Join(root, "engine"), []byte("changed"), 0o600))
+			case "missing native engine":
+				receipt.Tools.NativeLibrary = nil
+			case "changed manifests":
+				require.NoError(t, os.WriteFile(filepath.Join(root, "tool/go.sum"), []byte("changed"), 0o600))
+			}
+			path := filepath.Join(root, "receipt.json")
+			require.NoError(t, cliutil.WriteJSON(path, receipt))
+			_, err = FromReceipt(context.Background(), root, path)
+			if name == "ready" {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
+}
+
 func TestRun(t *testing.T) {
+	t.Run("semantic snapshot normalization", snapshotCases)
+	t.Run("selected engine identity", receiptCases)
 	t.Run("transport backpressure", transportBacklogCases)
 	t.Run("owned process group metadata", processGroupProtocolCases)
 	t.Run("native mechanical adapter", nativeAdapterCases)

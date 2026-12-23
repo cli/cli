@@ -4,15 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
-	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cli/cli/v2/cli-exercise/internal/cliutil"
 	"github.com/cli/cli/v2/cli-exercise/internal/recording"
@@ -27,33 +25,32 @@ type pendingRecord struct {
 
 // Runtime owns one immutable invocation, its policy, and its recorded evidence.
 type Runtime struct {
-	contract                                                       *runContract
-	terminal                                                       terminal.Session
-	runContext                                                     context.Context
-	cancelRun                                                      context.CancelFunc
-	privacy                                                        privacyGuard
-	mu                                                             sync.Mutex
-	opMu                                                           sync.Mutex
-	finishMu                                                       sync.Mutex
-	done                                                           chan struct{}
-	files                                                          map[string]*os.File
-	origin, lastAction, lastActivity                               time.Time
-	startedAt                                                      time.Time
-	active, exited, alternate, inputPending, outputPending         bool
-	exitCode, exitSignal                                           *int
-	revision, steps, actions, inputAttempts                        int
-	data                                                           *recording.TerminalData
-	dataJSON                                                       json.RawMessage
-	lastSafe                                                       document
-	fingerprint, rawWindow, plainWindow, inputWindow, protocolTail string
-	plain                                                          plainStream
-	mouse                                                          map[string]bool
-	pending                                                        []pendingRecord
-	savedBytes, pendingBytes, rawBytes, protocolReplies            int
-	captureError, actionError                                      *fault
-	result                                                         json.RawMessage
-	finishError                                                    error
-	controllers                                                    map[string]map[string]int
+	contract                                               *runContract
+	terminal                                               terminal.Session
+	runContext                                             context.Context
+	cancelRun                                              context.CancelFunc
+	privacy                                                privacyGuard
+	mu                                                     sync.Mutex
+	opMu                                                   sync.Mutex
+	finishMu                                               sync.Mutex
+	done                                                   chan struct{}
+	files                                                  map[string]*os.File
+	origin, lastAction, lastActivity                       time.Time
+	startedAt                                              time.Time
+	active, exited, alternate, inputPending, outputPending bool
+	exitCode, exitSignal                                   *int
+	revision, steps, actions, inputAttempts                int
+	data                                                   *recording.TerminalData
+	dataJSON                                               json.RawMessage
+	lastSafe                                               document
+	fingerprint, outputWindow, inputWindow, lastContent    string
+	metadata, metadataWindows                              map[string]string
+	pending                                                []pendingRecord
+	savedBytes, pendingBytes                               int
+	captureError, actionError                              *fault
+	result                                                 json.RawMessage
+	finishError                                            error
+	controllers                                            map[string]map[string]int
 }
 
 // New validates and stages an invocation without launching its executable.
@@ -81,7 +78,8 @@ func New(options Options) (*Runtime, error) {
 	now := time.Now()
 	runtime := &Runtime{
 		contract: contract, terminal: options.Terminal, done: make(chan struct{}), files: map[string]*os.File{},
-		origin: now, lastAction: now, lastActivity: now, mouse: map[string]bool{}, controllers: map[string]map[string]int{},
+		origin: now, lastAction: now, lastActivity: now, controllers: map[string]map[string]int{},
+		metadata: map[string]string{}, metadataWindows: map[string]string{},
 		savedBytes: len(contract.bytes),
 		privacy: privacyGuard{secrets: slices.Clone(contract.secrets), paths: slices.Clone(options.OperatorPaths),
 			allowed: []string{contract.workspace, contract.stateDirectory, str(contract.command["executable"])}},
@@ -92,7 +90,7 @@ func New(options Options) (*Runtime, error) {
 			runtime.privacy.allowed = append(runtime.privacy.allowed, arg)
 		}
 	}
-	for _, name := range []string{"states", "events", "raw"} {
+	for _, name := range []string{"states", "events"} {
 		file, err := os.OpenFile(filepath.Join(capture, name+".jsonl"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
 			for _, opened := range runtime.files {
@@ -190,7 +188,7 @@ func (runtime *Runtime) observationLocked() (document, error) {
 	}
 	column, row := cursor[0], cursor[1]
 	menu := menuObservation(text, columns)
-	click := runtime.mouse["1006"] && (runtime.mouse["1000"] || runtime.mouse["1002"] || runtime.mouse["1003"])
+	click := slices.Contains([]string{"click", "drag", "motion"}, runtime.data.MouseMode)
 	return document{
 		"t": runtime.stamp(), "revision": runtime.revision, "text": text, "columns": columns, "rows": rows,
 		"cursor":          document{"column": column, "row": row, "visible": runtime.data.CursorVisible, "style": runtime.data.CursorStyle},
@@ -202,137 +200,76 @@ func (runtime *Runtime) observationLocked() (document, error) {
 	}, nil
 }
 
-var queries = regexp.MustCompile("\x1b\\[\\?(1049|1047|47|1000|1002|1003|1006)([hl])|\x1b\\](10|11);\\?(?:\x07|\x1b\\\\)|\x1b\\[(6n|18t|c|0c|>c|>0c)")
-
-func (runtime *Runtime) protocolLocked(raw string) ([]string, error) {
-	runtime.protocolTail += raw
-	if len(runtime.protocolTail) > 4096 {
-		runtime.protocolTail = runtime.protocolTail[len(runtime.protocolTail)-4096:]
+func observationDelta(previous, current string) string {
+	index := 0
+	for index < min(len(previous), len(current)) && previous[index] == current[index] {
+		index++
 	}
-	var replies []string
-	consumed := 0
-	for _, match := range queries.FindAllStringSubmatchIndex(runtime.protocolTail, -1) {
-		group := func(index int) string {
-			if match[index*2] < 0 {
-				return ""
-			}
-			return runtime.protocolTail[match[index*2]:match[index*2+1]]
-		}
-		reply := ""
-		if mode := group(1); mode != "" {
-			if slices.Contains([]string{"1049", "1047", "47"}, mode) {
-				runtime.alternate = group(2) == "h"
-			} else if group(2) == "h" {
-				runtime.mouse[mode] = true
-			} else {
-				delete(runtime.mouse, mode)
-			}
-		} else if selector := group(3); selector != "" {
-			color := str(runtime.contract.terminal["background"])
-			if selector == "10" {
-				color = str(runtime.contract.terminal["foreground"])
-			}
-			reply = fmt.Sprintf("\x1b]%s;rgb:%s%s/%s%s/%s%s\x1b\\",
-				selector, color[1:3], color[1:3], color[3:5], color[3:5], color[5:7], color[5:7])
-		} else {
-			switch value := group(4); value {
-			case "6n":
-				cursor := runtime.data.Cursor
-				if len(cursor) != 2 {
-					return nil, problem("capture_failed", "Cursor query cannot be answered without real coordinates.")
-				}
-				reply = fmt.Sprintf("\x1b[%d;%dR", cursor[1]+1, cursor[0]+1)
-			case "18t":
-				reply = fmt.Sprintf("\x1b[8;%d;%dt", runtime.data.Rows, runtime.data.Columns)
-			default:
-				reply = "\x1b[?1;2c"
-				if strings.HasPrefix(value, ">") {
-					reply = "\x1b[>0;11;0c"
-				}
-			}
-		}
-		if reply != "" && !runtime.exited {
-			runtime.protocolReplies++
-			if runtime.protocolReplies > 10000 {
-				return nil, problem("capture_limit", "The terminal query budget was exhausted.")
-			}
-			if err := runtime.eventLocked("protocol_reply", "host", document{"request": group(0), "data": reply}); err != nil {
-				return nil, err
-			}
-			replies = append(replies, reply)
-		}
-		consumed = match[1]
+	for index < len(current) && !utf8.RuneStart(current[index]) {
+		index--
 	}
-	runtime.protocolTail = runtime.protocolTail[consumed:]
-	return replies, nil
+	return current[index:]
 }
 
-func (runtime *Runtime) captureLocked(data *recording.TerminalData, original json.RawMessage, raw string) ([]string, error) {
-	runtime.rawBytes += len(raw)
-	if runtime.rawBytes > 64<<20 {
-		return nil, problem("capture_limit", "The bounded raw-output limit was reached.")
-	}
-	runtime.rawWindow += raw
-	plain := runtime.plain.feed(raw)
-	runtime.plainWindow += plain
-	if err := runtime.privacy.check([]any{runtime.rawWindow, runtime.plainWindow,
-		strings.ReplaceAll(runtime.plainWindow, "\r\n", "\n")}, true); err != nil {
-		return nil, err
-	}
-	text, err := data.VisibleText()
+func (runtime *Runtime) captureLocked(data *recording.TerminalData, original json.RawMessage, metadata map[string]string) error {
+	content, err := data.ContentText()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if err := runtime.privacy.check(text, true); err != nil {
-		return nil, err
+	runtime.outputWindow += observationDelta(runtime.lastContent, content)
+	runtime.lastContent = content
+	var source any
+	if err := json.Unmarshal(original, &source); err != nil {
+		return err
+	}
+	if err := runtime.privacy.check([]any{source, content, runtime.outputWindow}, true); err != nil {
+		return err
+	}
+	runtime.outputPending = runtime.privacy.pending(runtime.outputWindow)
+	for key, value := range metadata {
+		runtime.metadataWindows[key] += observationDelta(runtime.metadata[key], value)
+		runtime.metadata[key] = value
+		if err := runtime.privacy.check([]any{value, runtime.metadataWindows[key]}, true); err != nil {
+			return err
+		}
+	}
+	for _, value := range runtime.metadataWindows {
+		runtime.outputPending = runtime.outputPending || runtime.privacy.pending(value)
 	}
 	runtime.data = data
 	runtime.dataJSON = slices.Clone(original)
-	replies, err := runtime.protocolLocked(raw)
-	if err != nil {
-		return nil, err
-	}
-	fingerprint, err := json.Marshal(document{"data": original, "alternateScreen": runtime.alternate, "mouse": runtime.mouse})
-	if err != nil {
-		return nil, err
-	}
-	if runtime.fingerprint != "" && runtime.fingerprint != string(fingerprint) {
+	runtime.alternate = data.AlternateScreen
+	if runtime.fingerprint != "" && runtime.fingerprint != string(original) {
 		runtime.revision++
 	}
-	runtime.fingerprint = string(fingerprint)
+	runtime.fingerprint = string(original)
 	view, err := runtime.observationLocked()
 	if err != nil {
-		return nil, err
-	}
-	runtime.outputPending = runtime.privacy.pending(runtime.plainWindow) ||
-		plain != "" && !strings.HasSuffix(plain, "\n") && !strings.HasSuffix(plain, " ") && runtime.privacy.pending(text) ||
-		runtime.plain.state != "" && runtime.plain.state != "text" && runtime.privacy.pending(runtime.rawWindow)
-	if raw != "" {
-		if err := runtime.recordLocked("raw", document{"t": runtime.stamp(), "type": "output", "data": raw}, nil, true, false); err != nil {
-			return nil, err
-		}
+		return err
 	}
 	if err := runtime.recordLocked("states", document{"t": runtime.stamp(), "revision": runtime.revision,
 		"alternateScreen": runtime.alternate, "data": original}, view, true, false); err != nil {
-		return nil, err
+		return err
 	}
 	if !runtime.privacyPending() {
 		if err := runtime.flushLocked(); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	retained := 4096
 	for _, secret := range runtime.contract.secrets {
 		retained = max(retained, 2*len(secret))
 	}
-	if len(runtime.rawWindow) > retained {
-		runtime.rawWindow = runtime.rawWindow[len(runtime.rawWindow)-retained:]
+	if len(runtime.outputWindow) > retained {
+		runtime.outputWindow = runtime.outputWindow[len(runtime.outputWindow)-retained:]
 	}
-	if len(runtime.plainWindow) > retained {
-		runtime.plainWindow = runtime.plainWindow[len(runtime.plainWindow)-retained:]
+	for key, value := range runtime.metadataWindows {
+		if len(value) > retained {
+			runtime.metadataWindows[key] = value[len(value)-retained:]
+		}
 	}
 	runtime.lastActivity = time.Now()
-	return replies, nil
+	return nil
 }
 
 // Start launches the selected target and begins ordered capture and budget checks.
@@ -351,8 +288,10 @@ func (runtime *Runtime) Start(ctx context.Context) error {
 	args, _ := stringList(runtime.contract.command["args"])
 	columns, _ := integer(runtime.contract.terminal["columns"])
 	rows, _ := integer(runtime.contract.terminal["rows"])
+	fps, _ := integer(runtime.contract.terminal["fps"])
 	err := runtime.terminal.Start(runContext, terminal.LaunchOptions{Executable: str(runtime.contract.command["executable"]),
-		Args: args, Cwd: runtime.contract.cwd, Env: runtime.contract.env, Columns: columns, Rows: rows})
+		Args: args, Cwd: runtime.contract.cwd, Env: runtime.contract.env, Columns: columns, Rows: rows, FPS: fps,
+		Foreground: str(runtime.contract.terminal["foreground"]), Background: str(runtime.contract.terminal["background"])})
 	if err != nil {
 		runtime.fail(err)
 		return err
@@ -376,13 +315,12 @@ func (runtime *Runtime) consume(ctx context.Context) {
 			continue
 		}
 		var err error
-		var replies []string
 		switch event.Kind {
 		case "data":
 			var data recording.TerminalData
 			err = json.Unmarshal(event.Data, &data)
 			if err == nil {
-				replies, err = runtime.captureLocked(&data, event.Data, event.Raw)
+				err = runtime.captureLocked(&data, event.Data, event.Private)
 			}
 		case "exit":
 			runtime.exited = true
@@ -406,12 +344,6 @@ func (runtime *Runtime) consume(ctx context.Context) {
 		if err != nil {
 			runtime.fail(err)
 			continue
-		}
-		for _, reply := range replies {
-			if err := runtime.terminal.Reply(ctx, reply); err != nil {
-				runtime.fail(err)
-				break
-			}
 		}
 	}
 }
@@ -479,7 +411,7 @@ func (runtime *Runtime) Finish(ctx context.Context, reason string, interrupted b
 	}
 	if runtime.captureError == nil {
 		if runtime.data != nil {
-			_, err = runtime.captureLocked(runtime.data, runtime.dataJSON, "")
+			err = runtime.captureLocked(runtime.data, runtime.dataJSON, nil)
 		}
 		if err == nil {
 			err = runtime.flushLocked()
@@ -508,7 +440,9 @@ func (runtime *Runtime) Finish(ctx context.Context, reason string, interrupted b
 	}
 	outcome := evaluate(runtime.contract, runtime.lastSafe, runtime.exitCode, status == "complete", interrupted, runtime.steps)
 	value := document{
-		"schemaVersion": 1, "caseId": runtime.CaseID(), "command": runtime.contract.command,
+		"schemaVersion": 2, "caseId": runtime.CaseID(), "command": runtime.contract.command,
+		"captureMode": "semantic-snapshots", "samplingFPS": runtime.contract.terminal["fps"],
+		"terminalBackend": "tui-test", "terminalBindingVersion": terminal.Version,
 		"contractSha256": runtime.ContractSHA256(), "originalContract": "capture/contract.json",
 		"finishedAt":      finishedAt.UTC().Format(time.RFC3339Nano),
 		"durationSeconds": duration, "exitCode": runtime.exitCode, "exitSignal": runtime.exitSignal,

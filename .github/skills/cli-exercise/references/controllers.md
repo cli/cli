@@ -9,7 +9,7 @@
 Use the [shared runtime interface](runtime-interface.md) to launch, observe,
 and close a run. Load this reference only when authoring or running a controller.
 The calling AI chooses the strategy; the Go owner executes deterministic rules
-and does not invoke another model. The Node adapter has no controller logic.
+and does not invoke another model. The terminal worker has no controller logic.
 
 ## Rule shape
 

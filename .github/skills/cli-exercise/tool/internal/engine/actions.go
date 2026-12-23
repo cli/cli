@@ -198,6 +198,8 @@ func (runtime *Runtime) semantic(ctx context.Context, action document, mode, rea
 	}
 	options, _ := menu["options"].([]any)
 	bound := min(100, 2*len(options))
+	fps, _ := integer(runtime.contract.terminal["fps"])
+	observationTimeout := max(time.Second, 2*time.Second/time.Duration(fps))
 	for moves := 0; str(menu["selected"]) != label; moves++ {
 		if moves >= bound {
 			return problem("unsupported_selector", "The bounded selector did not reach its label.")
@@ -215,7 +217,7 @@ func (runtime *Runtime) semantic(ctx context.Context, action document, mode, rea
 		if err := runtime.physical(ctx, document{"type": "key", "key": key}, action, mode, reason); err != nil {
 			return err
 		}
-		deadline := time.Now().Add(time.Second)
+		deadline := time.Now().Add(observationTimeout)
 		for time.Now().Before(deadline) {
 			if err := runtime.sleep(ctx, 10); err != nil {
 				return err
@@ -243,7 +245,7 @@ func (runtime *Runtime) semantic(ctx context.Context, action document, mode, rea
 	if err := runtime.physical(ctx, document{"type": "key", "key": "space"}, action, mode, reason); err != nil {
 		return err
 	}
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(observationTimeout)
 	for time.Now().Before(deadline) {
 		if err := runtime.sleep(ctx, 10); err != nil {
 			return err

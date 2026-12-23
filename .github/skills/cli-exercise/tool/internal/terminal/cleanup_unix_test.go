@@ -117,10 +117,7 @@ func nativeCleanupCases(t *testing.T) {
 			go func() {
 				defer close(capture.done)
 				for event := range adapter.Events() {
-					capture.mu.Lock()
-					capture.raw += event.Raw
-					capture.events = append(capture.events, event)
-					capture.mu.Unlock()
+					capture.record(event)
 				}
 			}()
 			closed, childStopped := false, false

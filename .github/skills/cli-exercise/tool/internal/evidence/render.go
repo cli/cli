@@ -158,100 +158,58 @@ func rgbPixels(canvas *image.RGBA) []byte {
 	return pixels
 }
 
-func inspectMedia(ctx context.Context, filename, kind string, tools recording.Tools, environment []string, width, height, count int) (mediaInfo, error) {
+func inspectMedia(ctx context.Context, filename, kind string, tools recording.Tools, environment []string,
+	width, height, count int, selected []int, store *imageStore) (mediaInfo, map[int]string, error) {
 	var info mediaInfo
-	if err := runCommand(ctx, []string{tools.FFmpeg.Path, "-v", "error", "-nostdin", "-i", filename, "-f", "null", "-"},
-		environment, filepath.Dir(filename), io.Discard); err != nil {
-		return info, err
-	}
 	var output bytes.Buffer
 	if err := runCommand(ctx, []string{
-		tools.FFprobe.Path, "-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries",
-		"stream=codec_name,width,height,nb_read_frames,r_frame_rate:format=duration,size", "-of", "json", filename,
+		tools.FFprobe.Path, "-v", "error", "-select_streams", "v:0", "-show_entries",
+		"stream=codec_name,width,height,r_frame_rate:format=duration", "-of", "json", filename,
 	}, environment, filepath.Dir(filename), &output); err != nil {
-		return info, err
+		return info, nil, err
 	}
 	var observed struct {
 		Streams []struct {
-			CodecName  string `json:"codec_name"`
-			Width      int    `json:"width"`
-			Height     int    `json:"height"`
-			ReadFrames string `json:"nb_read_frames"`
-			FrameRate  string `json:"r_frame_rate"`
+			CodecName string `json:"codec_name"`
+			Width     int    `json:"width"`
+			Height    int    `json:"height"`
+			FrameRate string `json:"r_frame_rate"`
 		} `json:"streams"`
 		Format struct {
 			Duration string `json:"duration"`
 		} `json:"format"`
 	}
 	if err := json.Unmarshal(output.Bytes(), &observed); err != nil || len(observed.Streams) != 1 {
-		return info, fmt.Errorf("ffprobe returned an invalid video stream description")
+		return info, nil, fmt.Errorf("ffprobe returned an invalid video stream description")
 	}
 	stream := observed.Streams[0]
-	frames, err := strconv.Atoi(stream.ReadFrames)
-	if err != nil {
-		return info, fmt.Errorf("ffprobe did not report a valid decoded frame count")
-	}
 	codec := "gif"
 	if kind == "mp4" {
 		codec = "h264"
 	}
-	if frames != count || stream.Width != width || stream.Height != height || stream.CodecName != codec {
-		return info, fmt.Errorf("encoded %s dimensions, codec, or frame count differ from the timeline", kind)
+	if stream.Width != width || stream.Height != height || stream.CodecName != codec {
+		return info, nil, fmt.Errorf("encoded %s dimensions or codec differ from the timeline", kind)
 	}
 	duration, err := strconv.ParseFloat(observed.Format.Duration, 64)
 	if err != nil || !finite(duration) || duration <= 0 {
-		return info, fmt.Errorf("ffprobe did not report a valid media duration")
+		return info, nil, fmt.Errorf("ffprobe did not report a valid media duration")
+	}
+	paths, err := decodeMedia(ctx, filename, tools, environment, width, height, count, selected, store)
+	if err != nil {
+		return info, nil, err
 	}
 	hash, err := cliutil.SHA256File(filename)
 	if err != nil {
-		return info, err
+		return info, nil, err
 	}
 	stat, err := os.Stat(filename)
 	if err != nil {
-		return info, err
+		return info, nil, err
 	}
 	return mediaInfo{
-		SHA256: hash, Bytes: stat.Size(), Width: width, Height: height, Frames: frames,
+		SHA256: hash, Bytes: stat.Size(), Width: width, Height: height, Frames: count,
 		DurationSeconds: duration, FrameRate: stream.FrameRate,
-	}, nil
-}
-
-func decodedSamples(ctx context.Context, filename, kind string, tools recording.Tools, environment []string, width, height, count int, inspection string) ([]string, error) {
-	frames := slices.Compact([]int{0, count / 2, count - 1})
-	selectors := make([]string, 0, len(frames))
-	for _, index := range frames {
-		selectors = append(selectors, fmt.Sprintf(`eq(n\,%d)`, index))
-	}
-	var output bytes.Buffer
-	if err := runCommand(ctx, []string{
-		tools.FFmpeg.Path, "-v", "error", "-nostdin", "-i", filename, "-vf", "select=" + strings.Join(selectors, "+"),
-		"-fps_mode", "passthrough", "-an", "-pix_fmt", "rgb24", "-f", "rawvideo", "-",
-	}, environment, filepath.Dir(filename), &output); err != nil {
-		return nil, err
-	}
-	frameBytes := width * height * 3
-	if output.Len() != len(frames)*frameBytes {
-		return nil, fmt.Errorf("decoded %s inspection frames differ from the expected geometry or count", kind)
-	}
-	directory := filepath.Join(inspection, "encoded", kind)
-	if err := os.MkdirAll(directory, 0o700); err != nil {
-		return nil, err
-	}
-	paths := make([]string, 0, len(frames))
-	for offset, index := range frames {
-		canvas := image.NewRGBA(image.Rect(0, 0, width, height))
-		pixels := output.Bytes()[offset*frameBytes : (offset+1)*frameBytes]
-		for pixel := range width * height {
-			copy(canvas.Pix[pixel*4:pixel*4+3], pixels[pixel*3:pixel*3+3])
-			canvas.Pix[pixel*4+3] = 255
-		}
-		name := fmt.Sprintf("frame-%06d.png", index)
-		if err := savePNG(filepath.Join(directory, name), canvas); err != nil {
-			return nil, err
-		}
-		paths = append(paths, filepath.ToSlash(filepath.Join("encoded", kind, name)))
-	}
-	return paths, nil
+	}, paths, nil
 }
 
 func render(ctx context.Context, contract contract, result result, states []state, events []event, receipt recording.Receipt, directory, inspectionMode string) (_ rendering, err error) {
@@ -461,18 +419,19 @@ func render(ctx context.Context, contract contract, result result, states []stat
 	}
 	details := map[string]mediaInfo{}
 	encoded := map[string][]string{}
+	selected := inspectionRangeSamples(0, count-1)
 	for _, kind := range []string{"gif", "mp4"} {
 		filename, exists := media[kind]
 		if !exists {
 			continue
 		}
-		details[kind], err = inspectMedia(bounded, filename, kind, receipt.Tools, environment, mediaWidth, mediaHeight, count)
+		var paths map[int]string
+		details[kind], paths, err = inspectMedia(bounded, filename, kind, receipt.Tools, environment, mediaWidth, mediaHeight, count, selected, store)
 		if err != nil {
 			return empty, err
 		}
-		encoded[kind], err = decodedSamples(bounded, filename, kind, receipt.Tools, environment, mediaWidth, mediaHeight, count, inspection)
-		if err != nil {
-			return empty, err
+		for _, frame := range selected {
+			encoded[kind] = append(encoded[kind], paths[frame])
 		}
 	}
 	images := map[string]string{}

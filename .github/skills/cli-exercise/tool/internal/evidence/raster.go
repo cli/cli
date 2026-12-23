@@ -181,13 +181,15 @@ func (raster *rasterizer) draw(data recording.TerminalData) (*image.RGBA, error)
 				return nil, fmt.Errorf("recorded terminal spans exceed the visible columns")
 			}
 			fill(canvas, image.Rect(x, y, x+spanWidth, y+raster.fonts.CellHeight), background)
-			if err := raster.fonts.DrawCells(canvas, x, y+raster.fonts.Ascent, span.Text, span.Flags, foreground); err != nil {
-				return nil, err
+			if !span.Hidden {
+				if err := raster.fonts.DrawCells(canvas, x, y+raster.fonts.Ascent, span.Text, span.Flags, foreground); err != nil {
+					return nil, err
+				}
 			}
-			if span.Flags&4 != 0 {
+			if !span.Hidden && span.Flags&4 != 0 {
 				fill(canvas, image.Rect(x, y+raster.fonts.Ascent+1, x+spanWidth, y+raster.fonts.Ascent+2), foreground)
 			}
-			if span.Flags&8 != 0 {
+			if !span.Hidden && span.Flags&8 != 0 {
 				fill(canvas, image.Rect(x, y+raster.fonts.Ascent/2, x+spanWidth, y+raster.fonts.Ascent/2+1), foreground)
 			}
 			x += spanWidth
@@ -217,7 +219,7 @@ func (raster *rasterizer) draw(data recording.TerminalData) (*image.RGBA, error)
 					position := 0
 					for _, span := range lines[row].Spans {
 						for _, character := range span.Text {
-							if position == column && !unicode.IsSpace(character) {
+							if position == column && !span.Hidden && !unicode.IsSpace(character) {
 								if err := raster.fonts.DrawCells(canvas, x, y+raster.fonts.Ascent,
 									string(character), span.Flags, raster.background); err != nil {
 									return nil, err

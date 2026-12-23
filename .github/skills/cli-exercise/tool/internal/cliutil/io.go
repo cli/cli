@@ -22,11 +22,11 @@ func NewRequestID() (string, error) {
 	return hex.EncodeToString(value[:]), nil
 }
 
-// ManifestHash binds the exact pinned Node manifest bytes used by the adapter.
+// ManifestHash binds the helper's exact pinned Go dependency manifests.
 func ManifestHash(skillRoot string) (string, error) {
 	hash := sha256.New()
-	for _, name := range []string{"package.json", "package-lock.json"} {
-		data, err := os.ReadFile(filepath.Join(skillRoot, "scripts", name))
+	for _, name := range []string{"go.mod", "go.sum"} {
+		data, err := os.ReadFile(filepath.Join(skillRoot, "tool", name))
 		if err != nil {
 			return "", err
 		}
@@ -72,6 +72,29 @@ func ReadJSON(filename string, limit int64, target any) ([]byte, error) {
 		return nil, fmt.Errorf("decode JSON document: %w", err)
 	}
 	return data, nil
+}
+
+// JSONStrings returns string values and object keys from decoded JSON.
+func JSONStrings(value any) []string {
+	switch value := value.(type) {
+	case string:
+		return []string{value}
+	case []any:
+		var strings []string
+		for _, item := range value {
+			strings = append(strings, JSONStrings(item)...)
+		}
+		return strings
+	case map[string]any:
+		var strings []string
+		for key, item := range value {
+			strings = append(strings, key)
+			strings = append(strings, JSONStrings(item)...)
+		}
+		return strings
+	default:
+		return nil
+	}
 }
 
 // SHA256File fingerprints an existing regular file without loading it all into memory.

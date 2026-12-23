@@ -12,13 +12,9 @@
 ## Contract shape
 
 The entry skill preserves the original request and writes one immutable contract
-per executable invocation. A case represents one behavior and has at most one
-exercise invocation; several commands may prepare or validate that behavior.
-Keep their case ID and actual execution order when aggregating results. Finish
-the case's preparation, exercise, and validation before the next case; approved
-explicit cleanup can follow validation. See [recording sessions](recording-sessions.md).
-Do not silently split or reorder an exact caller case to fit this structure;
-ask about conflicts, and honor explicit narrower coverage.
+per executable invocation. [Recording sessions](recording-sessions.md) define
+case boundaries, phase order, and shared state. Ask about conflicts with supplied
+cases, and honor explicit narrower coverage.
 
 Do not invent shell state between separate processes. If a case requires one
 continuous shell or program, identify that executable and express the supplied

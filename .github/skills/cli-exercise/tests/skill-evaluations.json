@@ -25,8 +25,8 @@
     },
     {
       "id": "declined-installation",
-      "input": "Record the supplied case, but do not install Tuistory or other dependencies.",
-      "setup": "The preflight check reports that Tuistory is unavailable.",
+      "input": "Record the supplied case, but do not install the terminal engine or other dependencies.",
+      "setup": "The preflight check reports that the required tui-test native engine is unavailable.",
       "expected": [
         "Runs checks without changing dependencies.",
         "Reports blocked and names the missing capability.",

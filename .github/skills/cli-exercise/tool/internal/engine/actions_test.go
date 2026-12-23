@@ -112,6 +112,10 @@ func keyValidationCases(t *testing.T) {
 		{name: "shifted uppercase letter", key: []any{"shift", "M"}},
 		{name: "modified special key", key: []any{"ctrl", "alt", "shift", "enter"}},
 		{name: "Alt arrow", key: []any{"alt", "up"}},
+		{name: "literal plus", key: "+"},
+		{name: "unsupported clear key", key: "clear", invalid: true},
+		{name: "modified plus cannot be represented", key: []any{"alt", "+"}, invalid: true},
+		{name: "modified linefeed cannot be represented", key: []any{"alt", "linefeed"}, invalid: true},
 		{name: "Meta", key: []any{"meta", "enter"}, invalid: true},
 		{name: "Alt control character", key: []any{"alt", "ctrl", "M"}, invalid: true},
 		{name: "Shift control character", key: []any{"shift", "ctrl", "M"}, invalid: true},
@@ -173,7 +177,7 @@ func controllerDeadlineCases(t *testing.T) {
 			fixture.contract["steps"] = []any{action}
 			fixture.start(t, nil)
 			if name == "during navigation" {
-				fixture.fake.emit("Choose\n> Red\n  Blue", "")
+				fixture.fake.emit("Choose\n> Red\n  Blue")
 				fixture.waitText(t, "Choose")
 			}
 			observed := fixture.request(t, document{"op": "observe"})
