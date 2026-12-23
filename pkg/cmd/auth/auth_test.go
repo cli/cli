@@ -25,8 +25,7 @@ func TestNewCmdAuthMultiAccountSubcommands(t *testing.T) {
 			subNames = append(subNames, sub.Name())
 			assert.Equal(t, "disabled", sub.Annotations["telemetry"], "expected telemetry disabled on %s", sub.CommandPath())
 		}
-		assert.ElementsMatch(t, []string{"create", "list", "view", "delete"}, subNames)
-		assert.NotContains(t, subNames, "edit")
+		assert.ElementsMatch(t, []string{"create", "edit", "list", "view", "delete", "reset"}, subNames)
 
 		useCmd, _, err := cmd.Find([]string{"use"})
 		require.NoError(t, err)

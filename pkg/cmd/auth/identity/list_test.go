@@ -50,8 +50,8 @@ func TestNewCmdList(t *testing.T) {
 		},
 		{
 			name:       "json fields",
-			input:      "--json name,host,account,loggedIn,configPath,bindings",
-			wantFields: []string{"name", "host", "account", "loggedIn", "configPath", "bindings"},
+			input:      "--json name,host,account,gitName,gitEmail,loggedIn,configPath,bindings",
+			wantFields: []string{"name", "host", "account", "gitName", "gitEmail", "loggedIn", "configPath", "bindings"},
 		},
 		{
 			name:           "jq without json fails",
@@ -200,13 +200,13 @@ func TestListRun(t *testing.T) {
 		},
 		{
 			name:    "json output includes all selected fields and bindings",
-			cliArgs: "--json name,host,account,loggedIn,configPath,bindings",
+			cliArgs: "--json name,host,account,gitName,gitEmail,loggedIn,configPath,bindings",
 			accounts: []testAccount{
 				{host: "github.com", user: "alice", active: true},
 			},
 			identities: []idstore.Identity{
 				{Name: "corp", Host: "enterprise.internal", Account: "octocat"},
-				{Name: "work", Host: "github.com", Account: "alice"},
+				{Name: "work", Host: "github.com", Account: "alice", GitName: "Alice Work", GitEmail: "alice@corp.example"},
 			},
 			bindWorkDir: true,
 			wantJSONAssert: func(t *testing.T, raw string, store *idstore.Store, workDir string) {
@@ -217,6 +217,8 @@ func TestListRun(t *testing.T) {
 				assert.Equal(t, "corp", got[0].Name)
 				assert.Equal(t, "enterprise.internal", got[0].Host)
 				assert.Equal(t, "octocat", got[0].Account)
+				assert.Empty(t, got[0].GitName)
+				assert.Empty(t, got[0].GitEmail)
 				assert.False(t, got[0].LoggedIn)
 				assert.Equal(t, store.IdentityPath("corp"), got[0].ConfigPath)
 				assert.Empty(t, got[0].Bindings)
@@ -225,6 +227,8 @@ func TestListRun(t *testing.T) {
 				assert.Equal(t, "work", got[1].Name)
 				assert.Equal(t, "github.com", got[1].Host)
 				assert.Equal(t, "alice", got[1].Account)
+				assert.Equal(t, "Alice Work", got[1].GitName)
+				assert.Equal(t, "alice@corp.example", got[1].GitEmail)
 				assert.True(t, got[1].LoggedIn)
 				assert.Equal(t, store.IdentityPath("work"), got[1].ConfigPath)
 				require.Len(t, got[1].Bindings, 1)
