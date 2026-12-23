@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/signal"
 	"reflect"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,7 +47,7 @@ type worker struct {
 	stopping  atomic.Bool
 	exited    atomic.Bool
 	sampleMu  sync.Mutex
-	last      []byte
+	last      adapterMessage
 	stop      chan struct{}
 	sampled   chan struct{}
 	operation sync.WaitGroup
@@ -62,14 +61,14 @@ func (worker *worker) fail(err error) {
 	}
 }
 
-func (worker *worker) send(value any) error {
-	data, err := json.Marshal(value)
+func (worker *worker) send(message adapterMessage) error {
+	data, err := json.Marshal(message)
 	if err != nil {
 		return err
 	}
 	data = append(data, '\n')
 	limit := int64(workerOutputLimit)
-	if message, ok := value.(adapterMessage); ok && message.Type == "data" {
+	if message.Type == "data" {
 		limit -= 4096
 		if len(worker.output) >= 1024 {
 			return fmt.Errorf("terminal worker output backlog exceeded its bound")
@@ -141,15 +140,11 @@ func (worker *worker) sample(force bool) error {
 	if err != nil {
 		return err
 	}
-	fingerprint, err := json.Marshal(message)
-	if err != nil {
-		return err
-	}
-	if force || after.Exited != nil || !slices.Equal(worker.last, fingerprint) {
+	if force || after.Exited != nil || !reflect.DeepEqual(worker.last, message) {
 		if err := worker.send(message); err != nil {
 			return err
 		}
-		worker.last = fingerprint
+		worker.last = message
 	}
 	if after.Exited != nil {
 		exit := adapterMessage{Type: "exit"}

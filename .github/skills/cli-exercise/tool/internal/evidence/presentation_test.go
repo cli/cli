@@ -378,8 +378,8 @@ func presentationNativeCase(t *testing.T) {
 		environment, err := rendererEnvironment(directory, receipt.Tools)
 		require.NoError(t, err)
 		for _, page := range pages {
-			actual, err := inspectSessionMediaClip(ctx, page.Evidence.Rendering.Media["mp4"], receipt.Tools, environment,
-				report.Rendering.Width, report.Rendering.Height, 10*report.Rendering.FPS, report.Rendering.FPS)
+			actual, _, err := inspectSessionMediaClip(ctx, page.Evidence.Rendering.Media["mp4"], receipt.Tools, environment,
+				report.Rendering.Width, report.Rendering.Height, 10*report.Rendering.FPS, report.Rendering.FPS, nil, nil)
 			require.NoError(t, err)
 			require.InDelta(t, 10.0, actual.DurationSeconds, 0.001)
 		}

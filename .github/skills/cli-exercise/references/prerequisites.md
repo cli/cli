@@ -148,12 +148,11 @@ and these `tools` entries:
 }
 ```
 
-Checks and itemized failures accompany the receipt. Missing pinned packages can
-produce `needs-install`; missing system tools, unusable native capabilities, or
-unverified safety conditions produce `blocked`. Failed receipts contain only
-the tool details that could be observed. Argument failures may not
-have tool observations at all. Exit codes are 0 for ready, 1 for needs-install,
-and 2 for blocked or invalid input.
+Checks and itemized failures accompany the receipt. Missing system tools,
+unusable native capabilities, or unverified safety conditions produce `blocked`.
+Failed receipts contain only the tool details that could be observed. Argument
+failures may not have tool observations at all. Exit codes are 0 for ready and 2
+for blocked or invalid input.
 
 `manifestSha256` hashes `tool/go.mod` then `tool/go.sum`.
 For each, the hash input is its base

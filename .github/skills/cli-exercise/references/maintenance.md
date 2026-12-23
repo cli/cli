@@ -10,15 +10,8 @@ This file is for authors and reviewers, not normal exercise runs.
   Directory nesting does not require a chain of reference reads.
 - Exact cases have low execution freedom; goals have bounded exploratory
   freedom. Changing execution strategy does not change fidelity requirements.
-- Recording cases cover one behavior, with at most one exercise invocation.
-  The agent actually executes preparation, exercise, and immediate validation
-  for each case before the next. Exact supplied steps and narrower coverage
-  remain authoritative; conflicts need clarification, not silent restructuring.
-- Normal delivery uses one media-only session video, even for one case.
-  Existing manifest titles and phases drive presentation; fidelity comes from
-  exercise contracts and is recorded with overview timing in rendered metadata.
-  Long overviews gain readable pages at 10 seconds per page. Progress follows
-  the complete final timeline, including overviews and reading holds.
+- [Recording sessions](recording-sessions.md) are the canonical instructions for
+  case sequencing, shared state, chronology, and final presentation.
 - Invocation display comes from immutable recorded executable/argument data,
   not extra terminal input. Phase text accompanies color; expectation outcomes,
   not exit-code positivity, determine validation status. Explicit unannotated

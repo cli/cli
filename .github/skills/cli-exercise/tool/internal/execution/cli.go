@@ -65,10 +65,6 @@ type runtimeStatus struct {
 	PID           int    `json:"pid"`
 	CaseID        string `json:"caseId"`
 	ContractHash  string `json:"contractSha256"`
-	Transport     string `json:"transport"`
-	Requests      string `json:"requests"`
-	Responses     string `json:"responses"`
-	Result        string `json:"result,omitempty"`
 }
 
 type envelope struct {
@@ -94,15 +90,14 @@ func serve(ctx context.Context, runtime *engine.Runtime, streams cliutil.Streams
 		return nil, err
 	}
 	status := runtimeStatus{SchemaVersion: 1, RunID: runID, Status: "starting", PID: os.Getpid(),
-		CaseID: runtime.CaseID(), ContractHash: runtime.ContractSHA256(), Transport: "private-file-ipc",
-		Requests: "ipc/requests", Responses: "ipc/responses"}
+		CaseID: runtime.CaseID(), ContractHash: runtime.ContractSHA256()}
 	statusPath := filepath.Join(workspace, "runtime.json")
 	if err := cliutil.WriteJSON(statusPath, status); err != nil {
 		return nil, err
 	}
 	if err := runtime.Start(ctx); err != nil {
 		_, finishErr := runtime.Finish(context.Background(), "launch_failed", true)
-		status.Status, status.Result = "finished", "result.json"
+		status.Status = "finished"
 		return nil, errors.Join(err, finishErr, cliutil.WriteJSON(statusPath, status))
 	}
 	status.Status = "ready"
@@ -190,7 +185,7 @@ loop:
 	default:
 	}
 	result, finishErr := runtime.Finish(context.Background(), reason, interrupted)
-	status.Status, status.Result = "finished", "result.json"
+	status.Status = "finished"
 	statusErr := cliutil.WriteJSON(statusPath, status)
 	entries, readErr := os.ReadDir(requests)
 	if readErr == nil {
@@ -274,28 +269,6 @@ func runCommand(ctx context.Context, skillRoot string, options runOptions, strea
 	}
 }
 
-func requestStrings(value any) []string {
-	switch value := value.(type) {
-	case string:
-		return []string{value}
-	case []any:
-		var values []string
-		for _, item := range value {
-			values = append(values, requestStrings(item)...)
-		}
-		return values
-	case map[string]any:
-		var values []string
-		for key, item := range value {
-			values = append(values, key)
-			values = append(values, requestStrings(item)...)
-		}
-		return values
-	default:
-		return nil
-	}
-}
-
 func clientCommand(ctx context.Context, options clientOptions, streams cliutil.Streams) (int, error) {
 	var raw []byte
 	var request map[string]any
@@ -340,7 +313,7 @@ func clientCommand(ctx context.Context, options clientOptions, streams cliutil.S
 	for _, declaration := range contract.Environment.Pass {
 		secret := os.Getenv(declaration.Name)
 		if declaration.Secret && secret != "" {
-			for _, value := range requestStrings(request) {
+			for _, value := range cliutil.JSONStrings(request) {
 				if strings.Contains(value, secret) {
 					return 2, fmt.Errorf("do not put declared secret values into transport requests")
 				}

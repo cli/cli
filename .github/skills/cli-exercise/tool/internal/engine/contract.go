@@ -91,7 +91,7 @@ var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 var checksum = regexp.MustCompile(`^[a-f0-9]{64}$`)
 var hexColor = regexp.MustCompile(`^#[a-fA-F0-9]{6}$`)
 var reserved = []string{"HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
-	"XDG_DATA_HOME", "XDG_STATE_HOME", "TMPDIR", "TMP", "TEMP", "TERMCAST_DB_SUFFIX"}
+	"XDG_DATA_HOME", "XDG_STATE_HOME", "TMPDIR", "TMP", "TEMP"}
 var modifiers = []string{"ctrl", "alt", "shift", "meta"}
 var namedKeys = []string{"enter", "return", "esc", "escape", "tab", "space", "backspace", "delete", "insert",
 	"up", "down", "left", "right", "home", "end", "pageup", "pagedown", "linefeed",
@@ -279,9 +279,8 @@ func validateCondition(condition document) error {
 }
 
 type runContract struct {
-	doc                            document
 	command, terminal              document
-	id, mode, goal                 string
+	id, mode                       string
 	workspace, cwd, stateDirectory string
 	env                            map[string]string
 	secrets                        []string
@@ -362,8 +361,8 @@ func parseContract(options Options) (*runContract, error) {
 		!durationOK || duration <= 0 || duration > 2147483 || !idleOK || idle <= 0 || idle > 2147483 {
 		return fail("Finite action, duration, and idle budgets are required.")
 	}
-	result := &runContract{doc: source, command: command, terminal: terminal, id: str(source["caseId"]),
-		mode: str(source["mode"]), goal: str(source["goal"]), workspace: workspace, actions: actions,
+	result := &runContract{command: command, terminal: terminal, id: str(source["caseId"]),
+		mode: str(source["mode"]), workspace: workspace, actions: actions,
 		duration: duration, idle: idle, bytes: raw, env: map[string]string{}, stateDirectory: stateDirectory}
 	steps, ok := source["steps"].([]any)
 	if !ok {
@@ -483,7 +482,7 @@ func parseContract(options Options) (*runContract, error) {
 		}
 		result.env[name] = required
 	}
-	declared := append(allStrings(source), literalActions(result.steps))
+	declared := append(cliutil.JSONStrings(source), literalActions(result.steps))
 	for _, secret := range result.secrets {
 		for _, value := range declared {
 			if strings.Contains(value, secret) {
@@ -494,27 +493,6 @@ func parseContract(options Options) (*runContract, error) {
 	sum := sha256.Sum256(raw)
 	result.hash = hex.EncodeToString(sum[:])
 	return result, nil
-}
-
-func allStrings(value any) []string {
-	switch value := value.(type) {
-	case string:
-		return []string{value}
-	case []any:
-		var result []string
-		for _, item := range value {
-			result = append(result, allStrings(item)...)
-		}
-		return result
-	case map[string]any:
-		var result []string
-		for key, item := range value {
-			result = append(result, key)
-			result = append(result, allStrings(item)...)
-		}
-		return result
-	}
-	return nil
 }
 
 func literalAction(action document) string {

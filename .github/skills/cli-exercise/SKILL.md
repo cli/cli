@@ -11,14 +11,11 @@ Exercise the caller's selected executable and return local evidence. Accept
 precise cases, a broad goal, or a mixture. Preserve explicit requirements while
 letting the agent choose useful investigations where the caller left room.
 
-By default, produce one chaptered session video, even for one case. Each case
-covers one behavior and has a very short natural-language behavior/outcome title.
-Actually execute and record that case's preparation, one exercise invocation,
-then validation before starting the next case. Approved cleanup can follow
-validation. Never batch all setups or validations or reorder historical clips
-to imply that execution order. Exact supplied steps and narrower coverage remain
-authoritative: ask about conflicts rather than silently adding, splitting, or
-reordering a caller's case.
+By default, produce one chaptered session video, even for one case.
+When recording, read and follow [recording sessions](references/recording-sessions.md) for case
+boundaries, preparation/exercise/validation order, shared state, and presentation.
+Exact supplied steps and narrower coverage remain authoritative; ask about
+conflicts rather than changing them.
 
 Deliver media only by default. Infer clear output intent: a video exercising a
 PR calls for an MP4, while a request for an interactive review report calls for
@@ -127,12 +124,8 @@ No secret values belong in the contract or a tool request.
 Both use [the shared run module](internal/cli-exercise-run/SKILL.md).
 It provides real terminal observation, input, controller execution, recording,
 and bounded process ownership. Read only the internal modules needed.
-Use [a recording session](references/recording-sessions.md) to keep case and phase
-order, carry approved state between related commands, and assemble their actual
-recordings with `evidence --session`, not the per-invocation `--run-dir` path.
-Keep validation commands in that recording. The session overview uses the
-task-specific title, derived fidelity, and case results, with 10 seconds per
-readable page. Progress spans the entire final video.
+Assemble the recording session with `evidence --session`, not the per-invocation
+`--run-dir` path.
 
 ## 4. Verify, render, and clean up
 

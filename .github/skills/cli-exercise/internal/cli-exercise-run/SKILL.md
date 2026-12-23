@@ -11,20 +11,10 @@ Read [the runtime interface](../../references/runtime-interface.md). Read the
 [controller format](../../references/controllers.md) only when authoring or
 running a controller. Require a ready preflight receipt and a complete approved
 contract before launching the subject.
-Use the [session manifest and shared-state convention](../../references/recording-sessions.md)
-even for a single case. Each case covers one behavior: execute its `setup` runs,
-one `exercise` invocation, then its `validation` runs immediately, before the
-next case. Approved `cleanup` follows validation. Multiple setup or validation
-runs are allowed; a second exercise belongs to a separate behavior case, unless
-doing so would change an exact caller case, which requires clarification first.
-Honor explicitly narrower coverage without inventing missing phases.
-
-Each invocation uses this same run/client path with its own capture directory.
-Run titles explain what preparation establishes or validation checks. Carry
-approved shared state forward, not a reused capture. Wait for each run to finish
-and close before starting the next; do not batch phases or overlap case runs.
-Keep actual execution order in the manifest. The assembler is not a way to
-repair history by rearranging clips.
+Read and follow [recording sessions](../../references/recording-sessions.md),
+including for one case. It defines case boundaries, phase order, titles, and
+shared state. Each invocation uses this run/client path and a separate capture
+directory. Wait for it to finish and close before starting the next.
 
 ## Start an owned, isolated run
 

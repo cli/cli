@@ -65,6 +65,7 @@ func nativeAdapterCases(t *testing.T) {
 		resize  bool
 		request map[string]any
 	}{
+		{name: "unchanged snapshots"},
 		{name: "text", action: map[string]any{"type": "text", "text": "Mona"}, want: "Name: Mona"},
 		{name: "uppercase key", action: map[string]any{"type": "key", "key": "M"}, want: "Name: M"},
 		{name: "named key", action: map[string]any{"type": "key", "key": "down"}, want: "Selected: Blue"},
@@ -114,10 +115,19 @@ func nativeAdapterCases(t *testing.T) {
 			capture.wait(t, "READY")
 			if tc.request != nil {
 				require.Error(t, adapter.request(ctx, tc.request))
-			} else {
+			} else if tc.action != nil {
 				raw, err := json.Marshal(tc.action)
 				require.NoError(t, err)
 				require.NoError(t, adapter.Input(ctx, raw))
+			} else {
+				capture.mu.Lock()
+				before := len(capture.events)
+				capture.mu.Unlock()
+				time.Sleep(150 * time.Millisecond)
+				capture.mu.Lock()
+				after := len(capture.events)
+				capture.mu.Unlock()
+				require.Equal(t, before, after, "a static screen must not emit a snapshot on every sampling tick")
 			}
 			if tc.want != "" {
 				capture.wait(t, tc.want)

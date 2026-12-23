@@ -45,8 +45,7 @@ func checkTerminal(ctx context.Context, session terminal.Session, launch termina
 					if _, err := latest.VisibleText(); err != nil {
 						return err
 					}
-					if len(latest.Cursor) != 2 || latest.CursorVisible == nil || latest.CursorStyle == "" ||
-						latest.Offset == nil || latest.TotalLines == nil {
+					if len(latest.Cursor) != 2 || latest.CursorVisible == nil || latest.CursorStyle == "" {
 						return fmt.Errorf("terminal capability metadata is incomplete")
 					}
 					for _, line := range latest.Lines {

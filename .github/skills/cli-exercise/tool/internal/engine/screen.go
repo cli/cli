@@ -8,6 +8,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf16"
+
+	"github.com/cli/cli/v2/cli-exercise/internal/cliutil"
 )
 
 var optionPattern = regexp.MustCompile(`^([ >❯›]) (?:\[([ xX✓✔])\]\s+)?(\S.*)$`)
@@ -197,7 +199,7 @@ func boundary(value string, offset int) bool {
 }
 
 func (guard *privacyGuard) check(value any, paths bool) error {
-	for _, text := range allStrings(value) {
+	for _, text := range cliutil.JSONStrings(value) {
 		for _, secret := range guard.secrets {
 			if strings.Contains(text, secret) {
 				return problem("privacy_failure", "A declared secret was detected; rejected text was not retained.")

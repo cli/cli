@@ -17,12 +17,9 @@ Keep the caller's original case text. Turn supplied commands and interactions
 into the canonical actions in [the contract](../../references/run-contract.md).
 Keep test ordering and case IDs stable.
 
-Each recording case covers one behavior, with at most one exercise invocation.
-Give it a very short behavior/outcome title, not an inventory of commands or
-flags. A supplied case may include multiple preparation or validation commands.
-If its exact steps conflict with this structure, ask before splitting, reordering,
-omitting, or adding anything. Explicit narrower coverage takes precedence over
-the default preparation/exercise/validation coverage.
+Follow the [recording-session structure](../../references/recording-sessions.md).
+If supplied steps conflict with it, ask before splitting, reordering, omitting,
+or adding anything. Explicit narrower coverage takes precedence.
 
 If the caller specifies literal keys, preserve those keys. If they specify
 an option by name, a mechanical selector can locate it. Ask before inventing
@@ -36,11 +33,6 @@ geometry, data, and timing, with separately identified executables.
 
 Use [the shared run module](../cli-exercise-run/SKILL.md). The exact-action gate
 must remain active for both live AI actions and generated controllers.
-
-Execute each case's preparation, exercise, and validation in that order before
-starting the next case; approved cleanup can follow its validation. Do not batch
-phases across cases or later rearrange captured runs to suggest a different
-execution order. Preserve and clarify conflicting caller-supplied ordering.
 
 Observe the real screen before actions. Condition-based waits can synchronize
 unspecified timing, but cannot replace or defeat a stated timing requirement.

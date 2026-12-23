@@ -23,19 +23,18 @@ import (
 )
 
 type options struct {
-	runDir              string
-	sessionManifest     string
-	preflight           string
-	verification        string
-	inspection          string
-	formats             []string
-	timing              string
-	timingAuthorization string
-	chapter             *chapterPresentation
-	captions            *bool
-	html                bool
-	fontPath            string
-	fontFallbacks       []string
+	runDir          string
+	sessionManifest string
+	preflight       string
+	verification    string
+	inspection      string
+	formats         []string
+	timing          string
+	chapter         *chapterPresentation
+	captions        *bool
+	html            bool
+	fontPath        string
+	fontFallbacks   []string
 }
 
 func parseOptions(args []string) (options, error) {
@@ -84,7 +83,6 @@ func parseOptions(args []string) (options, error) {
 		opts.timing = value
 		return nil
 	})
-	flags.StringVar(&opts.timingAuthorization, "timing-authorization", "", "Optional caller-request note for a condensed presentation")
 	if err := flags.Parse(args); err != nil {
 		return opts, err
 	}
@@ -100,15 +98,7 @@ func parseOptions(args []string) (options, error) {
 	if !slices.Contains([]string{"sampled", "all"}, opts.inspection) {
 		return opts, fmt.Errorf("--inspection must be sampled or all")
 	}
-	if opts.timingAuthorization != "" && opts.timing != "condensed" {
-		return opts, fmt.Errorf("--timing-authorization applies only to --timing condensed")
-	}
 	return opts, nil
-}
-
-func inside(directory, candidate string) bool {
-	relative, err := filepath.Rel(directory, candidate)
-	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(os.PathSeparator)) && !filepath.IsAbs(relative)
 }
 
 func guardWorkspace(workspace, skillRoot string) (string, error) {
@@ -140,20 +130,16 @@ func guardWorkspace(workspace, skillRoot string) (string, error) {
 		return "", err
 	}
 	for _, origin := range append(slices.Clone(protected), cwd) {
-		for current := origin; ; current = filepath.Dir(current) {
-			if _, err := os.Stat(filepath.Join(current, ".git")); err == nil {
-				protected = append(protected, current)
-				break
-			} else if !os.IsNotExist(err) {
-				return "", err
-			}
-			if filepath.Dir(current) == current {
-				break
-			}
+		repository, err := cliutil.RepositoryRoot(origin)
+		if err != nil {
+			return "", err
+		}
+		if repository != "" {
+			protected = append(protected, repository)
 		}
 	}
 	for _, directory := range protected {
-		if inside(directory, root) {
+		if cliutil.Inside(directory, root) {
 			return "", fmt.Errorf("generated evidence must be outside the skill and repository")
 		}
 	}
@@ -312,8 +298,6 @@ func buildReport(ctx context.Context, skillRoot string, opts options, renderMedi
 		return report{}, err
 	}
 	presentation := contract
-	presentation.Terminal.FontPath = ""
-	presentation.Terminal.FontFallbacks = nil
 	if opts.chapter != nil {
 		if !filepath.IsAbs(contract.Command.Executable) {
 			return report{}, fmt.Errorf("session chapters require the recorded command identity")
@@ -323,14 +307,12 @@ func buildReport(ctx context.Context, skillRoot string, opts options, renderMedi
 		chapter.Status = outcome
 		presentation.Chapter = &chapter
 	}
-	var requestedOutput *presentationOptions
 	if len(opts.formats) > 0 || opts.timing != "" || opts.captions != nil {
 		if len(opts.formats) > 0 {
 			presentation.Output.Formats = slices.Clone(opts.formats)
 		}
 		if opts.timing != "" {
 			presentation.Output.Timing = opts.timing
-			presentation.Output.TimingAuthorization = opts.timingAuthorization
 		}
 		if opts.captions != nil {
 			presentation.Output.Captions = opts.captions
@@ -338,15 +320,14 @@ func buildReport(ctx context.Context, skillRoot string, opts options, renderMedi
 		if presentation.Output.Timing == "condensed" && presentation.Output.Captions != nil && !*presentation.Output.Captions {
 			return report{}, fmt.Errorf("unannotated output preserves real timing; use realtime instead of condensed")
 		}
-		requestedOutput = &presentationOptions{presentationOutput: presentationOutput(presentation.Output)}
 	}
 	presentation.Terminal.FontPath = opts.fontPath
 	presentation.Terminal.FontFallbacks = slices.Clone(opts.fontFallbacks)
-	if requestedOutput == nil {
-		requestedOutput = &presentationOptions{presentationOutput: presentationOutput(presentation.Output)}
+	requestedOutput := &presentationOptions{
+		presentationOutput: presentationOutput(presentation.Output),
+		FontPath:           presentation.Terminal.FontPath,
+		FontFallbacks:      slices.Clone(presentation.Terminal.FontFallbacks),
 	}
-	requestedOutput.FontPath = presentation.Terminal.FontPath
-	requestedOutput.FontFallbacks = slices.Clone(presentation.Terminal.FontFallbacks)
 	artifacts := filepath.Join(workspace, "artifacts")
 	if info, err := os.Lstat(artifacts); err == nil && (!info.IsDir() || info.Mode()&os.ModeSymlink != 0) {
 		return report{}, fmt.Errorf("artifact directory must be a real directory, not a symlink")
@@ -469,7 +450,7 @@ func Main(ctx context.Context, skillRoot string, args []string, streams cliutil.
 	opts, err := parseOptions(args)
 	if errors.Is(err, flag.ErrHelp) {
 		if _, err := fmt.Fprintln(streams.Out,
-			"Usage: cli-exercise --skill-root PATH evidence {--run-dir PATH|--session FILE} --preflight FILE [--html] [--verification FILE] [--inspection sampled|all] [--format gif|mp4] [--timing realtime|condensed] [--timing-authorization TEXT] [--font FILE] [--font-fallback FILE ...]"); err != nil {
+			"Usage: cli-exercise --skill-root PATH evidence {--run-dir PATH|--session FILE} --preflight FILE [--html] [--verification FILE] [--inspection sampled|all] [--format gif|mp4] [--timing realtime|condensed] [--font FILE] [--font-fallback FILE ...]"); err != nil {
 			return 1
 		}
 		return 0

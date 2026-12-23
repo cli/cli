@@ -80,7 +80,7 @@ func sessionInspectionCases(t *testing.T) {
 		reader := &inspectionPixelReader{remaining: 100_000 * 4}
 		selected := []int{0, 50_000, 99_999}
 		frames, paths := []int{}, []string{}
-		require.NoError(t, readSessionInspectionFrames(t.Context(), reader, 1, 1, 100_000, selected, func(frame int, canvas *image.RGBA) error {
+		require.NoError(t, readMediaFrames(t.Context(), reader, 1, 1, 100_000, selected, func(frame int, canvas *image.RGBA) error {
 			path, err := store.save(canvas)
 			frames, paths = append(frames, frame), append(paths, path)
 			return err
@@ -89,6 +89,10 @@ func sessionInspectionCases(t *testing.T) {
 		require.Equal(t, paths[0], paths[2])
 		require.Len(t, store.images, 1)
 		require.LessOrEqual(t, reader.maxRead, 8192, "unselected pixels are streamed, not retained")
+		reader = &inspectionPixelReader{remaining: 100_000 * 4}
+		require.NoError(t, readMediaFrames(t.Context(), reader, 1, 1, 100_000, nil, nil))
+		require.Zero(t, reader.remaining)
+		require.LessOrEqual(t, reader.maxRead, 8192)
 		for _, tc := range []struct {
 			name                  string
 			width, height, frames int
@@ -105,18 +109,20 @@ func sessionInspectionCases(t *testing.T) {
 			{"short frame", 1, 1, 1, []int{0}, 1},
 			{"missing unselected frame", 1, 1, 2, []int{0}, 4},
 			{"extra frame", 1, 1, 1, []int{0}, 8},
+			{"missing frame without samples", 1, 1, 2, nil, 4},
+			{"extra frame without samples", 1, 1, 1, nil, 8},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				err := readSessionInspectionFrames(t.Context(), bytes.NewReader(make([]byte, tc.bytes)),
+				err := readMediaFrames(t.Context(), bytes.NewReader(make([]byte, tc.bytes)),
 					tc.width, tc.height, tc.frames, tc.selected, func(int, *image.RGBA) error { return nil })
 				require.Error(t, err)
 			})
 		}
 		cancelled, cancel := context.WithCancel(t.Context())
-		err = readSessionInspectionFrames(cancelled, bytes.NewReader(make([]byte, 8)), 1, 1, 2, []int{0, 1},
+		err = readMediaFrames(cancelled, bytes.NewReader(make([]byte, 8)), 1, 1, 2, []int{0, 1},
 			func(int, *image.RGBA) error { cancel(); return nil })
 		require.ErrorIs(t, err, context.Canceled)
-		err = readSessionInspectionFrames(t.Context(), bytes.NewReader(make([]byte, 4)), 1, 1, 1, []int{0},
+		err = readMediaFrames(t.Context(), bytes.NewReader(make([]byte, 4)), 1, 1, 1, []int{0},
 			func(int, *image.RGBA) error { return errors.New("image write failed") })
 		require.ErrorContains(t, err, "image write failed")
 	})

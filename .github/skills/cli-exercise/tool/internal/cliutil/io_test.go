@@ -11,6 +11,23 @@ import (
 )
 
 func TestJSONFiles(t *testing.T) {
+	t.Run("decoded string traversal", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, source string
+			want         []string
+		}{
+			{name: "nested keys and values", source: `{"outer":{"credential-key":"value"},"array":["first",{"name":"second"},3,false,null]}`,
+				want: []string{"outer", "credential-key", "value", "array", "first", "name", "second"}},
+			{name: "repeated and empty values", source: `["same",{"same":"same"},""]`, want: []string{"same", "same", "same", ""}},
+			{name: "non-string values", source: `[12,true,null,{}]`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var value any
+				require.NoError(t, json.Unmarshal([]byte(tc.source), &value))
+				require.ElementsMatch(t, tc.want, JSONStrings(value))
+			})
+		}
+	})
 	for _, tc := range []struct {
 		name  string
 		input string

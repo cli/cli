@@ -41,7 +41,6 @@ func terminalData(state tuitest.State, cells []tuitest.Cell) (recording.Terminal
 	data := recording.TerminalData{
 		Columns: int(state.Cols), Rows: int(state.Rows), Cursor: []int{int(state.Cursor.X), int(state.Cursor.Y)},
 		CursorVisible: &state.Cursor.Visible, CursorStyle: state.Cursor.Shape,
-		Offset: new(int), TotalLines: new(int(state.Rows)),
 		AlternateScreen: state.Modes["alternate_screen"], MouseMode: state.MouseMode,
 		Lines: make([]recording.Line, state.Rows),
 	}

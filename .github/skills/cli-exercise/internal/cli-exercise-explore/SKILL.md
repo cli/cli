@@ -16,10 +16,8 @@ Translate the goal into a small set of observable claims. Preserve supplied
 expected outcomes. Label additional expectations as inferred; ask when multiple
 reasonable interpretations would materially change the work.
 
-Plan one behavior per case, not one case per command family. Give each a very
-short natural-language behavior/outcome title, such as
-`gh issue create without arguments prompts`. Use at most one exercise invocation
-per case; multiple commands may prepare or validate that same behavior.
+Read and follow [recording sessions](../../references/recording-sessions.md)
+for case boundaries, short behavior/outcome titles, and phase order.
 Keep any exact caller-supplied cases and narrower coverage unchanged. Ask about
 conflicts instead of silently splitting or reordering them.
 
@@ -34,11 +32,6 @@ because uploading is technically possible.
 ## Choose the execution strategy
 
 Use [the shared run module](../cli-exercise-run/SKILL.md).
-
-Actually execute and record one case's preparation, exercise, and immediate
-validation before moving to the next. Approved cleanup can follow validation.
-Do not batch setup or validation across cases, or reorder old clips to make a
-batched execution appear sequential.
 
 - Use live observation/action calls when choices or behavior are unfamiliar.
 - Author a bounded controller when a portion is predictable or repeatable.

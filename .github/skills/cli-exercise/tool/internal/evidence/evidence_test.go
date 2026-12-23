@@ -40,10 +40,8 @@ func TestParseOptions(t *testing.T) {
 		{name: "all and manual", args: []string{"--run-dir", "run", "--preflight", "receipt", "--inspection", "all", "--verification", "manual"}},
 		{name: "companion MP4", args: []string{"--run-dir", "run", "--preflight", "receipt", "--format", "mp4"}},
 		{name: "companion formats", args: []string{"--run-dir", "run", "--preflight", "receipt", "--format", "gif", "--format", "mp4"}},
-		{name: "condensed companion", args: []string{"--run-dir", "run", "--preflight", "receipt", "--timing", "condensed", "--timing-authorization", "The user requested a condensed version."}},
-		{name: "condensed needs no extra approval", args: []string{"--run-dir", "run", "--preflight", "receipt", "--timing", "condensed"}},
+		{name: "condensed companion", args: []string{"--run-dir", "run", "--preflight", "receipt", "--timing", "condensed"}},
 		{name: "explicit real-time companion", args: []string{"--run-dir", "run", "--preflight", "receipt", "--timing", "realtime"}},
-		{name: "authorization without timing", args: []string{"--run-dir", "run", "--preflight", "receipt", "--timing-authorization", "unused"}, err: "applies only"},
 		{name: "unsupported format", args: []string{"--run-dir", "run", "--preflight", "receipt", "--format", "webm"}, err: "must be gif or mp4"},
 		{name: "unsupported timing", args: []string{"--run-dir", "run", "--preflight", "receipt", "--timing", "fast"}, err: "must be realtime or condensed"},
 		{name: "missing run", args: []string{"--preflight", "receipt"}, err: "requires --run-dir"},
@@ -84,10 +82,6 @@ func TestParseOptions(t *testing.T) {
 				require.Equal(t, []string{"gif", "mp4"}, opts.formats)
 			case "condensed companion":
 				require.Equal(t, "condensed", opts.timing)
-				require.NotEmpty(t, opts.timingAuthorization)
-			case "condensed needs no extra approval":
-				require.Equal(t, "condensed", opts.timing)
-				require.Empty(t, opts.timingAuthorization)
 			case "explicit real-time companion":
 				require.Equal(t, "realtime", opts.timing)
 			}
@@ -125,7 +119,40 @@ func testState(text string, timestamp float64) state {
 	}}
 }
 
+func workspaceCases(t *testing.T) {
+	for _, name := range []string{"outside repository", "inside repository", "inside worktree", "inside standalone skill"} {
+		t.Run(name, func(t *testing.T) {
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			require.NoError(t, err)
+			repository, skill := filepath.Join(root, "repository"), filepath.Join(root, "skill")
+			require.NoError(t, os.MkdirAll(filepath.Join(repository, "nested"), 0o700))
+			require.NoError(t, os.Mkdir(skill, 0o700))
+			if name == "inside worktree" {
+				require.NoError(t, os.WriteFile(filepath.Join(repository, ".git"), []byte("gitdir: separate-git-directory\n"), 0o600))
+			} else {
+				require.NoError(t, os.Mkdir(filepath.Join(repository, ".git"), 0o700))
+			}
+			t.Chdir(filepath.Join(repository, "nested"))
+			workspace := filepath.Join(root, "recording")
+			if name == "inside repository" || name == "inside worktree" {
+				workspace = filepath.Join(repository, "recording")
+			} else if name == "inside standalone skill" {
+				workspace = filepath.Join(skill, "recording")
+			}
+			require.NoError(t, os.Mkdir(workspace, 0o700))
+			actual, err := guardWorkspace(workspace, skill)
+			if name == "outside repository" {
+				require.NoError(t, err)
+				require.Equal(t, workspace, actual)
+			} else {
+				require.ErrorContains(t, err, "outside the skill and repository")
+			}
+		})
+	}
+}
+
 func TestRun(t *testing.T) {
+	t.Run("workspace boundaries", workspaceCases)
 	t.Run("recording sessions", sessionCases)
 	t.Run("case sequencing", sessionOrderCases)
 	t.Run("recording presentation", presentationCases)
@@ -141,7 +168,6 @@ func TestRun(t *testing.T) {
 		companion       bool
 		recordedTiming  string
 		companionTiming string
-		timingNote      string
 		wantStatus      string
 		wantCode        int
 		html            bool
@@ -158,7 +184,6 @@ func TestRun(t *testing.T) {
 		{name: "incomplete exact steps cannot pass", expected: "hello", capture: "complete", incomplete: true, wantStatus: "blocked", wantCode: 1},
 		{name: "companion does not alter the recorded contract", expected: "hello", capture: "complete", recordedTiming: "realtime", companion: true, wantStatus: "passed"},
 		{name: "companion cannot rewrite a failed case", expected: "missing", capture: "complete", companion: true, wantStatus: "failed", wantCode: 1},
-		{name: "optional companion request note", expected: "hello", capture: "complete", companion: true, timingNote: "The user requested a condensed companion.", wantStatus: "passed"},
 		{name: "real-time companion overrides default", expected: "hello", capture: "complete", companion: true, companionTiming: "realtime", wantStatus: "passed"},
 		{name: "real-time companion overrides recorded condensed", expected: "hello", capture: "complete", recordedTiming: "condensed", companion: true, companionTiming: "realtime", wantStatus: "passed"},
 	} {
@@ -204,7 +229,6 @@ func TestRun(t *testing.T) {
 				if opts.timing == "" {
 					opts.timing = "condensed"
 				}
-				opts.timingAuthorization = tc.timingNote
 				wantTiming = opts.timing
 			}
 			code, err := run(context.Background(), t.TempDir(), opts,
@@ -212,7 +236,6 @@ func TestRun(t *testing.T) {
 					require.Equal(t, wantTiming, received.Output.Timing)
 					if tc.companion {
 						require.Equal(t, []string{"gif"}, received.Output.Formats)
-						require.Equal(t, opts.timingAuthorization, received.Output.TimingAuthorization)
 					}
 					if tc.renderError {
 						return rendering{}, errors.New("encoder failed")
@@ -234,7 +257,6 @@ func TestRun(t *testing.T) {
 			require.Equal(t, opts.fontPath, report.Presentation.FontPath)
 			if tc.companion {
 				require.Equal(t, wantTiming, report.Presentation.Timing)
-				require.Equal(t, opts.timingAuthorization, report.Presentation.TimingAuthorization)
 			}
 			if !tc.renderError {
 				require.Equal(t, wantTiming, report.Rendering.Timing)

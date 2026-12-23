@@ -14,10 +14,9 @@ const DefaultOutputTiming = "condensed"
 
 // OutputOptions describes presentation choices, separate from execution evidence.
 type OutputOptions struct {
-	Formats             []string `json:"formats"`
-	Timing              string   `json:"timing,omitempty"`
-	Captions            *bool    `json:"captions"`
-	TimingAuthorization string   `json:"timingAuthorization,omitempty"`
+	Formats  []string `json:"formats"`
+	Timing   string   `json:"timing,omitempty"`
+	Captions *bool    `json:"captions"`
 }
 
 // UnmarshalJSON defaults only an omitted timing value, not a blank or null value.
@@ -83,8 +82,6 @@ type TerminalData struct {
 	Cursor          []int  `json:"cursor"`
 	CursorVisible   *bool  `json:"cursorVisible"`
 	CursorStyle     string `json:"cursorStyle"`
-	Offset          *int   `json:"offset,omitempty"`
-	TotalLines      *int   `json:"totalLines,omitempty"`
 	Lines           []Line `json:"lines"`
 	AlternateScreen bool   `json:"alternateScreen,omitempty"`
 	MouseMode       string `json:"mouseMode,omitempty"`

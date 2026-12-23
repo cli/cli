@@ -292,7 +292,9 @@ func TestRun(t *testing.T) {
 				_, err = cliutil.ReadJSON(evidence.Rendering.Inspection.Manifest, 4<<20, &manifest)
 				require.NoError(t, err)
 				next := 0
+				images := map[string]bool{}
 				for _, occurrence := range manifest.Rendered {
+					images[occurrence.Image] = true
 					require.Equal(t, next, occurrence.First)
 					require.GreaterOrEqual(t, occurrence.Last, occurrence.First)
 					require.Contains(t, manifest.Frames, occurrence.Image)
@@ -301,10 +303,12 @@ func TestRun(t *testing.T) {
 				}
 				require.Equal(t, evidence.Rendering.Frames, next, "deduplication must preserve every video frame")
 				for index, occurrence := range manifest.SourceStates {
+					images[occurrence.Image] = true
 					require.Equal(t, index, occurrence.State)
 					require.Contains(t, manifest.Frames, occurrence.Image)
 				}
-				require.Less(t, evidence.Rendering.Inspection.UniqueImages, len(manifest.Rendered)+len(manifest.SourceStates))
+				require.Less(t, len(images), len(manifest.Rendered)+len(manifest.SourceStates))
+				require.Equal(t, len(manifest.Frames), evidence.Rendering.Inspection.UniqueImages)
 				if mode == "explore" {
 					require.FileExists(t, evidence.Rendering.Media["mp4"])
 				} else {

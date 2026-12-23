@@ -180,16 +180,17 @@ func sessionMediaRateMatches(rate string, fps int) bool {
 	return ok && fps > 0 && value.Cmp(big.NewRat(int64(fps), 1)) == 0
 }
 
-func inspectSessionMediaClip(ctx context.Context, filename string, tools recording.Tools, environment []string, width, height, frames, fps int) (mediaInfo, error) {
-	info, err := inspectMedia(ctx, filename, "mp4", tools, environment, width, height, frames)
+func inspectSessionMediaClip(ctx context.Context, filename string, tools recording.Tools, environment []string,
+	width, height, frames, fps int, selected []int, store *imageStore) (mediaInfo, map[int]string, error) {
+	info, paths, err := inspectMedia(ctx, filename, "mp4", tools, environment, width, height, frames, selected, store)
 	if err != nil {
-		return info, err
+		return info, nil, err
 	}
 	if !sessionMediaRateMatches(info.FrameRate, fps) ||
 		math.Abs(info.DurationSeconds-float64(frames)/float64(fps)) > 0.001001 {
-		return info, fmt.Errorf("MP4 frame rate or duration differs from the session timeline")
+		return info, nil, fmt.Errorf("MP4 frame rate or duration differs from the session timeline")
 	}
-	return info, nil
+	return info, paths, nil
 }
 
 type sessionMediaChapterProbe struct {
@@ -311,7 +312,7 @@ func assembleSession(ctx context.Context, directory string, receipt recording.Re
 		if err := copySessionMedia(bounded, clip.Media["mp4"], source); err != nil {
 			return empty, nil, fmt.Errorf("copy chapter %d MP4: %w", index+1, err)
 		}
-		original, err := inspectSessionMediaClip(bounded, source, receipt.Tools, environment, clip.Width, clip.Height, clip.Frames, planned.FPS)
+		original, _, err := inspectSessionMediaClip(bounded, source, receipt.Tools, environment, clip.Width, clip.Height, clip.Frames, planned.FPS, nil, nil)
 		if err != nil {
 			return empty, nil, fmt.Errorf("inspect chapter %d MP4: %w", index+1, err)
 		}
@@ -337,7 +338,7 @@ func assembleSession(ctx context.Context, directory string, receipt recording.Re
 			}, environment, directory, io.Discard); err != nil {
 				return empty, nil, fmt.Errorf("pad chapter %d MP4: %w", index+1, err)
 			}
-			padded, err = inspectSessionMediaClip(bounded, normalized, receipt.Tools, environment, planned.Width, planned.Height, clip.Frames, planned.FPS)
+			padded, _, err = inspectSessionMediaClip(bounded, normalized, receipt.Tools, environment, planned.Width, planned.Height, clip.Frames, planned.FPS, nil, nil)
 			if err != nil {
 				return empty, nil, fmt.Errorf("inspect padded chapter %d MP4: %w", index+1, err)
 			}
@@ -349,6 +350,18 @@ func assembleSession(ctx context.Context, directory string, receipt recording.Re
 	selected, err := sessionInspectionFrames(timeline, inspectionMode)
 	if err != nil {
 		return empty, nil, err
+	}
+	inspection := filepath.Join(directory, "inspection")
+	if err := os.Mkdir(inspection, 0o700); err != nil {
+		return empty, nil, err
+	}
+	store, err := newImageStore(inspection)
+	if err != nil {
+		return empty, nil, err
+	}
+	mp4Selected := selected
+	if !slices.Contains(formats, "mp4") {
+		mp4Selected = nil
 	}
 	list := filepath.Join(staging, "clips.ffconcat")
 	metadata := filepath.Join(staging, "chapters.ffmetadata")
@@ -375,7 +388,8 @@ func assembleSession(ctx context.Context, directory string, receipt recording.Re
 	if err := runCommand(bounded, arguments, environment, directory, io.Discard); err != nil {
 		return empty, nil, fmt.Errorf("assemble session MP4: %w", err)
 	}
-	mp4Info, err := inspectSessionMediaClip(bounded, mp4, receipt.Tools, environment, planned.Width, planned.Height, planned.Frames, planned.FPS)
+	mp4Info, mp4Paths, err := inspectSessionMediaClip(bounded, mp4, receipt.Tools, environment,
+		planned.Width, planned.Height, planned.Frames, planned.FPS, mp4Selected, store)
 	if err != nil {
 		return empty, nil, fmt.Errorf("inspect assembled session MP4: %w", err)
 	}
@@ -390,8 +404,10 @@ func assembleSession(ctx context.Context, directory string, receipt recording.Re
 		return empty, nil, err
 	}
 	planned.Media, planned.MediaDetails = map[string]string{}, map[string]mediaInfo{}
+	decoded := map[string]map[int]string{}
 	if slices.Contains(formats, "mp4") {
 		planned.Media["mp4"], planned.MediaDetails["mp4"] = mp4, mp4Info
+		decoded["mp4"] = mp4Paths
 	}
 	if slices.Contains(formats, "gif") {
 		gif := filepath.Join(directory, "session.gif")
@@ -402,43 +418,20 @@ func assembleSession(ctx context.Context, directory string, receipt recording.Re
 		}, environment, directory, io.Discard); err != nil {
 			return empty, nil, fmt.Errorf("encode session GIF: %w", err)
 		}
-		details, err := inspectMedia(bounded, gif, "gif", receipt.Tools, environment, planned.Width, planned.Height, planned.Frames)
+		details, paths, err := inspectMedia(bounded, gif, "gif", receipt.Tools, environment,
+			planned.Width, planned.Height, planned.Frames, selected, store)
 		if err != nil {
 			return empty, nil, fmt.Errorf("inspect session GIF: %w", err)
 		}
 		planned.Media["gif"], planned.MediaDetails["gif"] = gif, details
+		decoded["gif"] = paths
 	}
-	inspection := filepath.Join(directory, "inspection")
-	if err := os.Mkdir(inspection, 0o700); err != nil {
-		return empty, nil, err
-	}
-	store, err := newImageStore(inspection)
-	if err != nil {
-		return empty, nil, err
-	}
-	encoded, images, unique := map[string][]string{}, map[string]string{}, map[string]bool{}
-	decoded := map[string]map[int]string{}
+	encoded, images := map[string][]string{}, map[string]string{}
 	for _, kind := range []string{"mp4", "gif"} {
-		filename, exists := planned.Media[kind]
+		paths, exists := decoded[kind]
 		if !exists {
 			continue
 		}
-		paths := map[int]string{}
-		if inspectionMode == "all" {
-			paths, err = decodeSessionInspection(bounded, filename, receipt.Tools, environment,
-				planned.Width, planned.Height, planned.Frames, selected, store)
-		} else {
-			var samples []string
-			samples, err = decodedSamples(bounded, filename, kind, receipt.Tools, environment,
-				planned.Width, planned.Height, planned.Frames, inspection)
-			for index, path := range samples {
-				paths[selected[index]] = path
-			}
-		}
-		if err != nil {
-			return empty, nil, err
-		}
-		decoded[kind] = paths
 		for _, frame := range inspectionRangeSamples(0, planned.Frames-1) {
 			encoded[kind] = append(encoded[kind], paths[frame])
 		}
@@ -450,7 +443,7 @@ func assembleSession(ctx context.Context, directory string, receipt recording.Re
 			if err != nil {
 				return empty, nil, err
 			}
-			images[path], unique[hash] = hash, true
+			images[path] = hash
 		}
 	}
 	manifest := filepath.Join(inspection, "manifest.json")
@@ -466,12 +459,8 @@ func assembleSession(ctx context.Context, directory string, receipt recording.Re
 	if err != nil {
 		return empty, nil, err
 	}
-	imageCount := len(unique)
-	if inspectionMode == "all" {
-		imageCount = len(store.images)
-	}
 	planned.Inspection = &inspectionInfo{Mode: inspectionMode, Directory: inspection, Manifest: manifest, ManifestSHA256: hash,
-		EncodedSamples: encoded, VisualReview: "pending", UniqueImages: imageCount}
+		EncodedSamples: encoded, VisualReview: "pending", UniqueImages: len(store.images)}
 	if err := bounded.Err(); err != nil {
 		return empty, nil, err
 	}

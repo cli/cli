@@ -25,7 +25,7 @@ func (session *probeSession) snapshot(text string, columns, rows int) error {
 		width = nil
 	}
 	data, err := json.Marshal(map[string]any{"cols": columns, "rows": rows, "cursor": []int{0, 0},
-		"cursorVisible": true, "cursorStyle": "block", "offset": 0, "totalLines": rows,
+		"cursorVisible": true, "cursorStyle": "block",
 		"lines": []any{map[string]any{"spans": []any{map[string]any{"text": text, "width": width, "flags": 0}}}},
 	})
 	if err != nil {

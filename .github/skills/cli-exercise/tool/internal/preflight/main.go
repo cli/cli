@@ -77,8 +77,6 @@ func emit(value report, output string, streams cliutil.Streams) (int, error) {
 	code := 2
 	if status == "ready" {
 		code = 0
-	} else if status == "needs-install" {
-		code = 1
 	}
 	if output == "" {
 		return code, cliutil.JSON(streams.Out, value)
@@ -99,8 +97,6 @@ func emit(value report, output string, streams cliutil.Streams) (int, error) {
 	switch status {
 	case "ready":
 		result["next"] = "Use the saved receipt with the Go run helper."
-	case "needs-install":
-		result["next"] = "Propose setup commands using the pinned requirements, ask for approval, then rerun check."
 	default:
 		result["next"] = "Resolve the listed blockers; full diagnostics are in the saved report."
 	}

@@ -35,8 +35,7 @@ A ready receipt has this shape:
 }
 ```
 
-Missing or incompatible capabilities produce `status: "needs-install"` or
-`status: "blocked"` with itemized reasons and proposed remedies.
+Missing or incompatible capabilities produce `status: "blocked"` with itemized reasons.
 If setup is needed, the agent proposes commands using the pinned requirements,
 asks the caller to approve them, and rechecks after executing the approved setup.
 An omitted native-library selection is blocked while the bundled upstream
@@ -299,14 +298,9 @@ For the normal final deliverable, including a single case, use
   --session <manifest.json> --preflight <receipt.json>
 ```
 
-Each case covers one behavior, with its preparation, one exercise invocation,
-and immediate validation captured before the next case. Assembly preserves
-actual order, not a rearrangement of previously batched phases. The annotated
-session includes a task-specific overview and continuous whole-session progress.
-Every readable overview page lasts 10 seconds; long lists gain pages rather
-than losing cases. Fidelity is derived from exercise contracts as `Exact run`,
-`Exploration`, or `Mixed run`, and recorded with overview timing in rendered
-session metadata. No new session input fields are needed.
+Follow that reference for phase order, chronology, overview presentation, and
+whole-session progress. These are derived from the recorded cases, not extra
+fields to add to the session manifest.
 
 The low-level form
 `<helper> --skill-root <package-root> evidence --run-dir <workspace> --preflight <receipt.json>`
@@ -341,8 +335,7 @@ The selected formats must have passed preflight. These flags affect only the
 new rendering, not the command, assertions, original contract, or raw capture.
 The report records a separate `presentation` object and retains the original
 contract hash. Without overrides, output follows the recorded contract, using
-condensed timing only when that field is omitted. `--timing-authorization` may
-optionally record the caller's request for a condensed companion.
+condensed timing only when that field is omitted.
 
 Rendering can also select `--font FILE` and repeated `--font-fallback FILE`
 options. Every new rendering requires `--font`; supplying `--font-fallback`

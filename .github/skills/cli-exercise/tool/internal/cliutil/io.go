@@ -74,6 +74,29 @@ func ReadJSON(filename string, limit int64, target any) ([]byte, error) {
 	return data, nil
 }
 
+// JSONStrings returns string values and object keys from decoded JSON.
+func JSONStrings(value any) []string {
+	switch value := value.(type) {
+	case string:
+		return []string{value}
+	case []any:
+		var strings []string
+		for _, item := range value {
+			strings = append(strings, JSONStrings(item)...)
+		}
+		return strings
+	case map[string]any:
+		var strings []string
+		for key, item := range value {
+			strings = append(strings, key)
+			strings = append(strings, JSONStrings(item)...)
+		}
+		return strings
+	default:
+		return nil
+	}
+}
+
 // SHA256File fingerprints an existing regular file without loading it all into memory.
 func SHA256File(filename string) (string, error) {
 	file, err := os.Open(filename)

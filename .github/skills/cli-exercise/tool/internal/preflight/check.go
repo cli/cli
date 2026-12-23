@@ -35,12 +35,9 @@ type options struct {
 }
 
 type issue struct {
-	Item         string `json:"item"`
-	Kind         string `json:"kind,omitempty"`
-	Detail       string `json:"detail"`
-	NeedsInstall bool   `json:"needsInstall"`
-	Remedy       string `json:"remedy,omitempty"`
-	Source       string `json:"source,omitempty"`
+	Item   string `json:"item"`
+	Kind   string `json:"kind,omitempty"`
+	Detail string `json:"detail"`
 }
 
 type report struct {
@@ -77,13 +74,13 @@ func (processRunner) Run(ctx context.Context, args []string, cwd string, env []s
 }
 
 type service struct {
-	options        options
-	root, manifest string
-	helper         string
-	runner         runner
-	lookup         func(string, string) (string, error)
-	managed        bool
-	nativeProbe    func(context.Context, terminal.Session, terminal.LaunchOptions) error
+	options     options
+	manifest    string
+	helper      string
+	runner      runner
+	lookup      func(string, string) (string, error)
+	managed     bool
+	nativeProbe func(context.Context, terminal.Session, terminal.LaunchOptions) error
 }
 
 func executable(selection, fallback string) (string, error) {
@@ -130,7 +127,7 @@ func newService(root string, selected options) (*service, error) {
 	if !pinned.Match(module) {
 		return nil, fmt.Errorf("the helper manifest does not pin the supported tui-test version")
 	}
-	return &service{options: selected, root: root, manifest: manifest, helper: helper,
+	return &service{options: selected, manifest: manifest, helper: helper,
 		runner: processRunner{}, lookup: executable, managed: cliutil.ManagedProcesses(),
 		nativeProbe: checkTerminal}, nil
 }
@@ -157,15 +154,11 @@ func isolatedEnvironment(workspace string) (map[string]string, error) {
 func (service *service) check(ctx context.Context) (result report, err error) {
 	result = report{SchemaVersion: 2, Manifest: service.manifest, Issues: []issue{}}
 	result.Checks.Formats = map[string]bool{}
-	problem := func(item, kind, detail string, needsInstall bool) {
-		remedy := "Select a working existing capability and rerun check; system installation is a separate user decision."
-		if needsInstall {
-			remedy = "Propose setup commands using the pinned requirements, ask for approval, then rerun check."
-		}
-		result.Issues = append(result.Issues, issue{Item: item, Kind: kind, Detail: detail, NeedsInstall: needsInstall, Remedy: remedy})
+	problem := func(item, kind, detail string) {
+		result.Issues = append(result.Issues, issue{Item: item, Kind: kind, Detail: detail})
 	}
 	if !service.managed {
-		problem("runtime", "unsupported-platform", "Owned terminal process cleanup and private ownership checks are not implemented on this platform.", false)
+		problem("runtime", "unsupported-platform", "Owned terminal process cleanup and private ownership checks are not implemented on this platform.")
 	}
 	work, err := os.MkdirTemp("", "cli-exercise-probe-")
 	if err != nil {
@@ -188,18 +181,18 @@ func (service *service) check(ctx context.Context) (result report, err error) {
 	} {
 		path, err := service.lookup(item.selection, item.name)
 		if err != nil {
-			problem(item.name, "missing", "No usable executable was selected.", false)
+			problem(item.name, "missing", "No usable executable was selected.")
 			continue
 		}
 		value, err := run([]string{path, "-version"})
 		hash, hashErr := cliutil.SHA256File(path)
 		if err != nil || hashErr != nil {
-			problem(item.name, "unusable", fmt.Sprint(errors.Join(err, hashErr)), false)
+			problem(item.name, "unusable", fmt.Sprint(errors.Join(err, hashErr)))
 			continue
 		}
 		observed, _, _ := strings.Cut(strings.TrimSpace(string(value)), "\n")
 		if !strings.HasPrefix(observed, item.name+" version ") {
-			problem(item.name, "unusable", "Executable returned an unrecognized version.", false)
+			problem(item.name, "unusable", "Executable returned an unrecognized version.")
 			continue
 		}
 		selection := &recording.Executable{Path: path, Version: observed, SHA256: hash}
@@ -218,7 +211,7 @@ func (service *service) check(ctx context.Context) (result report, err error) {
 	library := ""
 	if service.options.NativeLibrary == "" {
 		problem("tuiTest", "fixed-engine-required",
-			"The bundled v0.1.2 engine can crash while reading cells. Select an existing engine containing microsoft/tui-test#335 with --native-library.", false)
+			"The bundled v0.1.2 engine can crash while reading cells. Select an existing engine containing microsoft/tui-test#335 with --native-library.")
 	} else {
 		library, err = filepath.Abs(service.options.NativeLibrary)
 		if err != nil {
@@ -226,7 +219,7 @@ func (service *service) check(ctx context.Context) (result report, err error) {
 		}
 		hash, err := cliutil.SHA256File(library)
 		if err != nil {
-			problem("tuiTest", "native-library-unavailable", "The selected native engine must be a readable regular file.", false)
+			problem("tuiTest", "native-library-unavailable", "The selected native engine must be a readable regular file.")
 			library = ""
 		} else {
 			result.Tools.NativeLibrary = &recording.NativeLibrary{Path: library, SHA256: hash}
@@ -242,7 +235,7 @@ func (service *service) check(ctx context.Context) (result report, err error) {
 		})
 		cancel()
 		if err != nil {
-			problem("tuiTest", "native-probe-failed", err.Error(), false)
+			problem("tuiTest", "native-probe-failed", err.Error())
 		} else {
 			result.Checks.NativePTY = true
 		}
@@ -305,17 +298,13 @@ func (service *service) check(ctx context.Context) (result report, err error) {
 			}
 			result.Checks.Formats[kind] = err == nil
 			if err != nil {
-				problem(kind, "encoder-probe-failed", err.Error(), false)
+				problem(kind, "encoder-probe-failed", err.Error())
 			}
 		}
 	}
 	result.Status = "ready"
-	for _, issue := range result.Issues {
-		if !issue.NeedsInstall {
-			result.Status = "blocked"
-			break
-		}
-		result.Status = "needs-install"
+	if len(result.Issues) != 0 {
+		result.Status = "blocked"
 	}
 	return result, nil
 }
