@@ -33,7 +33,7 @@ func NewCmdShellAlias(io *iostreams.IOStreams, aliasName, aliasValue string) *co
 			preparedCmd := run.PrepareCmd(externalCmd)
 			if err = preparedCmd.Run(); err != nil {
 				if execError, ok := errors.AsType[*exec.ExitError](err); ok {
-					return &ExternalCommandExitError{execError}
+					return &ExternalCommandExitError{ExitError: execError}
 				}
 				return fmt.Errorf("failed to run external command: %w\n", err)
 			}

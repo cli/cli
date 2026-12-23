@@ -5,13 +5,16 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 
 	"github.com/MakeNowJust/heredoc"
 	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/git"
+	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/cli/cli/v2/internal/gh"
 	"github.com/cli/cli/v2/internal/ghrepo"
+	"github.com/cli/cli/v2/internal/identity"
 	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/cli/cli/v2/pkg/iostreams"
 	"github.com/spf13/cobra"
@@ -19,10 +22,14 @@ import (
 )
 
 type CloneOptions struct {
-	HttpClient func() (*http.Client, error)
-	GitClient  *git.Client
-	Config     func() (gh.Config, error)
-	IO         *iostreams.IOStreams
+	HttpClient      func() (*http.Client, error)
+	GitClient       *git.Client
+	Config          func() (gh.Config, error)
+	IO              *iostreams.IOStreams
+	AccountResolver *authresolve.Resolver
+	IdentityStore   *identity.Store
+	ExecutablePath  string
+	EnvLookup       func(string) (string, bool)
 
 	GitArgs      []string
 	Repository   string
@@ -32,10 +39,14 @@ type CloneOptions struct {
 
 func NewCmdClone(f *cmdutil.Factory, runF func(*CloneOptions) error) *cobra.Command {
 	opts := &CloneOptions{
-		IO:         f.IOStreams,
-		HttpClient: f.HttpClient,
-		GitClient:  f.GitClient,
-		Config:     f.Config,
+		IO:              f.IOStreams,
+		HttpClient:      f.HttpClient,
+		GitClient:       f.GitClient,
+		Config:          f.Config,
+		AccountResolver: f.AccountResolver,
+		IdentityStore:   f.IdentityStore,
+		ExecutablePath:  f.ExecutablePath,
+		EnvLookup:       os.LookupEnv,
 	}
 
 	cmd := &cobra.Command{
@@ -190,7 +201,11 @@ func cloneRun(opts *CloneOptions) error {
 
 	gitClient := opts.GitClient
 	ctx := context.Background()
-	cloneDir, err := gitClient.Clone(ctx, canonicalCloneURL, opts.GitArgs)
+	cloneMods, cloneIdentity, err := sshCloneCommandModifiers(ctx, opts, cfg, canonicalRepo.RepoHost(), canonicalRepo.RepoOwner(), protocol, "")
+	if err != nil {
+		return err
+	}
+	cloneDir, err := gitClient.Clone(ctx, canonicalCloneURL, opts.GitArgs, cloneMods...)
 	if err != nil {
 		return err
 	}
@@ -220,7 +235,15 @@ func cloneRun(opts *CloneOptions) error {
 				return err
 			}
 
-			if err := gc.Fetch(ctx, upstreamName, ""); err != nil {
+			fallbackIdentity := ""
+			if cloneIdentity != "" && strings.EqualFold(canonicalRepo.Parent.RepoHost(), canonicalRepo.RepoHost()) {
+				fallbackIdentity = cloneIdentity
+			}
+			upstreamMods, _, err := sshCloneCommandModifiers(ctx, opts, cfg, canonicalRepo.Parent.RepoHost(), canonicalRepo.Parent.RepoOwner(), protocol, fallbackIdentity)
+			if err != nil {
+				return err
+			}
+			if err := gc.Fetch(ctx, upstreamName, "", upstreamMods...); err != nil {
 				return err
 			}
 
@@ -250,6 +273,98 @@ func remoteURL(repo *api.Repository, protocol string) (string, error) {
 		return "", fmt.Errorf("invalid API response: repository %s is missing sshUrl", ghrepo.FullName(repo))
 	}
 	return repo.SSHURL, nil
+}
+
+// sshCloneCommandModifiers injects GIT_SSH_COMMAND (`gh auth git-ssh`) ONLY
+// when cloning over SSH and the resolved account/binding for (host, owner)
+// selects an identity with SSHHost configured, preserving any pre-existing
+// GIT_SSH_COMMAND in GH_IDENTITY_SSH_COMMAND. When an authoritative env token
+// is set for host and an SSH-enabled identity would govern, it fails closed so
+// Git does not silently fall back to OpenSSH's default key. Returns nil with
+// zero side effects for HTTPS clones or identities without SSHHost.
+func sshCloneCommandModifiers(ctx context.Context, opts *CloneOptions, cfg gh.Config, host, owner, protocol, fallbackIdentity string) ([]git.CommandModifier, string, error) {
+	if protocol != "ssh" {
+		return nil, "", nil
+	}
+	normHost, err := identity.NormalizeHost(host)
+	if err != nil {
+		return nil, "", nil //nolint:nilerr
+	}
+
+	store := opts.IdentityStore
+
+	resolvedIdentity := ""
+	hasExplicitBinding := false
+	sel := opts.AccountResolver.Selection()
+	if sel.Account != "" {
+		allIDs, listErr := store.ListIdentities()
+		if listErr != nil {
+			return nil, "", listErr
+		}
+		if chosen, found, findErr := identity.FindSSHIdentityForAccount(allIDs, normHost, sel.Account); findErr != nil {
+			return nil, "", findErr
+		} else if found {
+			resolvedIdentity = chosen.Name
+		}
+	} else if sp := opts.AccountResolver.ScopeProvider(); sp != nil {
+		match, ok, err := sp.ResolveScopeForOwner(ctx, normHost, owner)
+		if err != nil {
+			return nil, "", err
+		}
+		if ok {
+			hasExplicitBinding = true
+			id, idErr := store.GetIdentity(match.Identity)
+			if idErr != nil {
+				if fallbackIdentity != "" {
+					return nil, "", fmt.Errorf("loading bound identity %q: %w", match.Identity, idErr)
+				}
+			} else if id.SSHHost != "" {
+				resolvedIdentity = id.Name
+			} else if fallbackIdentity != "" {
+				return nil, "", fmt.Errorf("identity %[1]q has no SSH host alias; run `gh auth identity edit %[1]s --ssh-host <alias>`", id.Name)
+			}
+		}
+	}
+
+	if resolvedIdentity == "" && !hasExplicitBinding && fallbackIdentity != "" {
+		if id, idErr := store.GetIdentity(fallbackIdentity); idErr == nil && strings.EqualFold(id.Host, normHost) && id.SSHHost != "" {
+			resolvedIdentity = id.Name
+		}
+	}
+
+	if resolvedIdentity == "" {
+		return nil, "", nil
+	}
+
+	if cred, hasEnvToken := cfg.Authentication().EnvToken(normHost); hasEnvToken {
+		return nil, "", &identity.EnvTokenSSHConflictError{
+			Host:   normHost,
+			EnvVar: cred.Source,
+			Action: "clone over HTTPS",
+		}
+	}
+
+	ghPath := opts.ExecutablePath
+	if ghPath == "" {
+		ghPath = opts.GitClient.GhPath
+	}
+	sshCmd := identity.FormatGitSSHCommand(ghPath)
+
+	overrides := make([]string, 0, 4)
+	if existingPreserved, ok := opts.EnvLookup(identity.EnvIdentitySSHCommand); !ok || strings.TrimSpace(existingPreserved) == "" {
+		if existingSSH, ok := opts.EnvLookup("GIT_SSH_COMMAND"); ok && strings.TrimSpace(existingSSH) != "" && !identity.IsGHGitSSHCommand(existingSSH) {
+			overrides = append(overrides, identity.EnvIdentitySSHCommand+"="+existingSSH)
+		}
+	}
+	overrides = append(overrides, "GIT_SSH_COMMAND="+sshCmd)
+	if fallbackIdentity != "" && resolvedIdentity == fallbackIdentity {
+		overrides = append(overrides, identity.EnvIdentitySSHIdentity+"="+resolvedIdentity)
+	}
+	if existingVariant, ok := opts.EnvLookup("GIT_SSH_VARIANT"); !ok || strings.TrimSpace(existingVariant) == "" {
+		overrides = append(overrides, "GIT_SSH_VARIANT=ssh")
+	}
+
+	return []git.CommandModifier{git.WithEnv(overrides...)}, resolvedIdentity, nil
 }
 
 // simplifyURL strips given URL of extra parts like extra path segments (i.e.,

@@ -99,6 +99,22 @@ func formatGitHelperCommand(isWindows bool, ghPath string) string {
 	return "!" + posixSingleQuote(ghPath) + " auth git-credential"
 }
 
+// formatGitSSHCommand builds the Git core.sshCommand / GIT_SSH_COMMAND value
+// that invokes ghPath as `auth git-ssh`.
+func formatGitSSHCommand(isWindows bool, ghPath string) string {
+	if isWindows {
+		ghPath = strings.ReplaceAll(ghPath, `\`, "/")
+	}
+	return posixSingleQuote(ghPath) + " auth git-ssh"
+}
+
+// FormatGitSSHCommand formats ghPath as a Git core.sshCommand / GIT_SSH_COMMAND
+// string for the current operating system, normalizing any "." or ".." path
+// segments in the parent directory without dereferencing binary symlinks.
+func FormatGitSSHCommand(ghPath string) string {
+	return formatGitSSHCommand(isWindowsPlatform, normalizeGhPath(ghPath))
+}
+
 func posixSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
@@ -285,6 +301,112 @@ func isGHHelperValue(isWindows bool, raw string) bool {
 		return false
 	}
 	return tokens[1] == "auth" && tokens[2] == "git-credential"
+}
+
+// IsGHGitSSHCommand reports whether raw invokes plain `gh auth git-ssh` with
+// no extra arguments, comments, or shell chaining operators.
+func IsGHGitSSHCommand(raw string) bool {
+	return isGHGitSSHValue(isWindowsPlatform, raw)
+}
+
+// isGHGitSSHValue reports whether a Git core.sshCommand / GIT_SSH_COMMAND value
+// invokes plain `gh auth git-ssh` with no extra arguments, comments, or shell
+// chaining operators.
+func isGHGitSSHValue(isWindows bool, raw string) bool {
+	cmdStr := strings.TrimSpace(raw)
+	if cmdStr == "" || hasUnquotedShellMeta(cmdStr) {
+		return false
+	}
+	if isWindows {
+		cmdStr = normalizeWindowsSSHCommandEscapes(cmdStr)
+	}
+	tokens, err := shlex.Split(cmdStr)
+	if err != nil || len(tokens) != 3 {
+		return false
+	}
+	return isGHGitSSHTokens(isWindows, tokens)
+}
+
+// normalizeWindowsSSHCommandEscapes converts Windows path backslashes to
+// forward slashes for POSIX shlex tokenization while preserving single-quoted
+// literals, quote escapes, and unquoted shell-escaped spaces (such as
+// `C:/Program\ Files/OpenSSH/ssh.exe`).
+func normalizeWindowsSSHCommandEscapes(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			b.WriteByte(c)
+			continue
+		}
+		if inDouble {
+			if c == '\\' {
+				if i+1 < len(s) && s[i+1] == '"' {
+					b.WriteByte('\\')
+					b.WriteByte('"')
+					i++
+					continue
+				}
+				b.WriteByte('/')
+				continue
+			}
+			if c == '"' {
+				inDouble = false
+			}
+			b.WriteByte(c)
+			continue
+		}
+		switch c {
+		case '\'':
+			inSingle = true
+			b.WriteByte(c)
+		case '"':
+			inDouble = true
+			b.WriteByte(c)
+		case '\\':
+			if i+1 < len(s) && (s[i+1] == ' ' || s[i+1] == '\t' || s[i+1] == '\'' || s[i+1] == '"') {
+				b.WriteByte('\\')
+				b.WriteByte(s[i+1])
+				i++
+				continue
+			}
+			b.WriteByte('/')
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+func isGHGitSSHTokens(isWindows bool, tokens []string) bool {
+	if len(tokens) < 3 {
+		return false
+	}
+	exe := tokens[0]
+	if isWindows {
+		exe = strings.ReplaceAll(exe, `\`, "/")
+	}
+	base := path.Base(exe)
+	isGHExe := base == "gh"
+	if isWindows {
+		isGHExe = strings.EqualFold(base, "gh") || strings.EqualFold(base, "gh.exe")
+	}
+	if !isGHExe {
+		return false
+	}
+	// Detect `gh auth git-ssh` even if extra flags appear between tokens.
+	for i := 1; i+1 < len(tokens); i++ {
+		if tokens[i] == "auth" && tokens[i+1] == "git-ssh" {
+			return true
+		}
+	}
+	return false
 }
 
 // hasUnquotedShellMeta reports whether s contains unquoted shell comments (#)

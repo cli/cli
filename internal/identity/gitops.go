@@ -501,6 +501,16 @@ func RepoRemoteHosts(ctx context.Context, gitClient *git.Client, repoDir string,
 	return slices.Sorted(maps.Keys(seen)), nil
 }
 
+// sshOver443Host returns GitHub's official SSH-over-443 endpoint hostname
+// ("ssh.github.com" or "ssh.<tenant>.ghe.com") for canonical host, if one exists.
+func sshOver443Host(host string) (string, bool) {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "github.com" || ghauth.IsTenancy(h) {
+		return "ssh." + h, true
+	}
+	return "", false
+}
+
 // normalizeSSHRemoteHost maps GitHub's official SSH-over-443 hostnames (such
 // as ssh.github.com and ssh.<tenant>.ghe.com) back to their canonical host.
 func normalizeSSHRemoteHost(host string) string {
@@ -508,11 +518,10 @@ func normalizeSSHRemoteHost(host string) string {
 	if h == "" {
 		return ""
 	}
-	if h == "ssh.github.com" {
-		return "github.com"
-	}
-	if stripped, ok := strings.CutPrefix(h, "ssh."); ok && ghauth.IsTenancy(stripped) {
-		return stripped
+	if stripped, ok := strings.CutPrefix(h, "ssh."); ok {
+		if _, has443 := sshOver443Host(stripped); has443 {
+			return stripped
+		}
 	}
 	return h
 }
@@ -619,6 +628,153 @@ func RepoHTTPSRemoteOwners(ctx context.Context, gitClient *git.Client, repoDir, 
 	}
 	slices.Sort(owners)
 	return owners, nil
+}
+
+// isSSH443Host reports whether h is GitHub's official SSH-over-443 endpoint
+// (ssh.github.com or ssh.<tenant>.ghe.com).
+func isSSH443Host(h string) bool {
+	stripped, ok := strings.CutPrefix(strings.ToLower(strings.TrimSpace(h)), "ssh.")
+	if !ok {
+		return false
+	}
+	_, has443 := sshOver443Host(stripped)
+	return has443
+}
+
+// isAllowedSSHRemotePort checks explicit ports on ssh:// and git+ssh:// URLs
+// BEFORE git.ParseURL strips ports: omitted and :22 are allowed on normal
+// hosts, and :443 is allowed ONLY on ssh.github.com and ssh.<tenant>.ghe.com.
+func isAllowedSSHRemotePort(rawURL string) bool {
+	lower := strings.ToLower(strings.TrimSpace(rawURL))
+	if !strings.HasPrefix(lower, "ssh://") && !strings.HasPrefix(lower, "git+ssh://") {
+		// SCP-style URLs cannot carry an explicit port.
+		return true
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	port := parsed.Port()
+	if port == "" {
+		return true
+	}
+	n, convErr := strconv.Atoi(port)
+	if convErr != nil {
+		return false
+	}
+	if n == 22 {
+		return true
+	}
+	return n == 443 && isSSH443Host(parsed.Hostname())
+}
+
+// RepoSSHRemoteOwners returns the sorted unique normalized repository owners
+// across all SSH fetch remotes (`remote.<name>.url`, excluding `pushurl` to
+// match Git's `hasconfig:remote.*.url:`) targeting host, ssh.<host> (for
+// github.com and *.ghe.com tenancies), or sshHost in repoDir. Arbitrary
+// ~/.ssh/config aliases and aliases from other bindings are not matched so
+// owner discovery stays strictly aligned with Git's rendered hasconfig rules.
+// Remotes using non-default ports (anything other than omitted/:22, or :443 on
+// ssh.github.com / ssh.<tenant>.ghe.com) are ignored.
+func RepoSSHRemoteOwners(ctx context.Context, gitClient *git.Client, repoDir, host, sshHost string) ([]string, error) {
+	urls, err := readRepoFetchRemoteURLs(ctx, gitClient, repoDir)
+	if err != nil {
+		return nil, err
+	}
+	return RepoSSHRemoteOwnersForURLs(urls, host, sshHost)
+}
+
+// RepoSSHRemoteOwnersForURLs extracts the sorted unique normalized repository
+// owners from pre-read SSH fetch remote URLs matching ONLY host, ssh.<host>
+// (for github.com and *.ghe.com tenancies), or sshHost (matching Git's
+// ownerSSHIncludePatterns for a single binding).
+func RepoSSHRemoteOwnersForURLs(urls []string, host, sshHost string) ([]string, error) {
+	normHost, err := NormalizeHost(host)
+	if err != nil {
+		return nil, err
+	}
+	allowedHosts := map[string]struct{}{
+		normHost: {},
+	}
+	if ssh443, ok := sshOver443Host(normHost); ok {
+		allowedHosts[ssh443] = struct{}{}
+	}
+	if trimmed := strings.TrimSpace(sshHost); trimmed != "" {
+		allowedHosts[strings.ToLower(trimmed)] = struct{}{}
+	}
+
+	seen := map[string]struct{}{}
+	var owners []string
+	for _, rawURL := range urls {
+		if !isAllowedSSHRemotePort(rawURL) {
+			continue
+		}
+		u, parseErr := git.ParseURL(rawURL)
+		if parseErr != nil || u.Scheme != "ssh" {
+			continue
+		}
+		if _, matched := allowedHosts[strings.ToLower(u.Hostname())]; !matched {
+			continue
+		}
+		owner, ok := ExtractGitPathOwner(u.Path)
+		if !ok {
+			continue
+		}
+		if _, exists := seen[owner]; exists {
+			continue
+		}
+		seen[owner] = struct{}{}
+		owners = append(owners, owner)
+	}
+	slices.Sort(owners)
+	return owners, nil
+}
+
+// CollectBindingScopeDirs collects the filesystem directories that should be
+// inspected for a set of bindings on host (worktree paths for repository
+// bindings, and directory + non-overridden child repositories for directory
+// bindings), plus whether any owner binding was present.
+func CollectBindingScopeDirs(ctx context.Context, gitClient *git.Client, bindings, allBindings []Binding, host string) (scopeDirs []string, hasOwner bool) {
+	for _, b := range bindings {
+		switch b.Kind {
+		case ScopeOwner:
+			hasOwner = true
+		case ScopeRepository:
+			repoDir := b.Path
+			if filepath.Base(repoDir) == ".git" {
+				repoDir = filepath.Dir(repoDir)
+			}
+			if _, statErr := os.Stat(repoDir); statErr != nil {
+				continue
+			}
+			if repoScope, scopeErr := ResolveRepoScope(ctx, gitClient, repoDir); scopeErr == nil && len(repoScope.WorktreePaths) > 0 {
+				scopeDirs = append(scopeDirs, repoScope.WorktreePaths...)
+			} else {
+				scopeDirs = append(scopeDirs, repoDir)
+			}
+		case ScopeDirectory:
+			if _, statErr := os.Stat(b.Path); statErr != nil {
+				continue
+			}
+			scopeDirs = append(scopeDirs, b.Path)
+			scopeDirs = append(scopeDirs, FilterChildRepoScopeDirs(ctx, gitClient, allBindings, host, b.Path, DiscoverChildRepoScopeDirs(ctx, gitClient, b.Path).ScopeDirs)...)
+		}
+	}
+	return scopeDirs, hasOwner
+}
+
+// FilterChildRepoScopeDirs returns those childDirs beneath dirScopePath that
+// are not already governed for host by a more specific repository or deeper
+// directory binding in bindings.
+func FilterChildRepoScopeDirs(ctx context.Context, gitClient *git.Client, bindings []Binding, host, dirScopePath string, childDirs []string) []string {
+	var out []string
+	for _, childDir := range childDirs {
+		if HasMoreSpecificBinding(ctx, gitClient, bindings, host, dirScopePath, childDir) {
+			continue
+		}
+		out = append(out, childDir)
+	}
+	return out
 }
 
 // readRepoFetchRemoteURLs reads configured `remote.<name>.url` fetch URLs for
