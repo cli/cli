@@ -563,6 +563,34 @@ func TestInspectCredentialHelpers(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.True(t, report.Clean())
+
+	// 14. Rebinding an already-bound repo does not re-flag pre-include global helpers,
+	// while an unbound repo still reports them as Overridable.
+	runGit(t, gitPath, repoDir, "config", "--local", "--unset-all", "credential.https://github.com/org/repo.helper")
+	require.NoError(t, os.WriteFile(globalGitCfg, []byte(
+		"[credential]\n\thelper = osxkeychain\n"+
+			"[include]\n\tpath = \""+authCanon+"\"\n",
+	), 0o600))
+	report, err = InspectCredentialHelpers(ctx, store, gc, InspectOptions{
+		Host:      "github.com",
+		Account:   "alice",
+		ScopeDirs: []string{repoDir},
+	})
+	require.NoError(t, err)
+	assert.True(t, report.Clean(), "already-bound repo with managed reset should not re-prompt")
+
+	unboundRepo := filepath.Join(tmp, "unbound-repo")
+	require.NoError(t, os.MkdirAll(unboundRepo, 0o755))
+	runGit(t, gitPath, unboundRepo, "init", "-q")
+	report, err = InspectCredentialHelpers(ctx, store, gc, InspectOptions{
+		Host:      "github.com",
+		Account:   "alice",
+		ScopeDirs: []string{unboundRepo},
+	})
+	require.NoError(t, err)
+	assert.Empty(t, report.Blocking)
+	require.Len(t, report.Overridable, 1)
+	assert.Equal(t, "osxkeychain", report.Overridable[0].Value)
 }
 
 func TestScopeProviderReadOnlyConfigDirWithLeftoverLock(t *testing.T) {
@@ -593,4 +621,29 @@ func TestScopeProviderReadOnlyConfigDirWithLeftoverLock(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, ok)
 	assert.Equal(t, authresolve.ScopeMatch{}, match)
+}
+
+func TestDiscoverChildRepoScopeDirsFindsNestedStandaloneRepos(t *testing.T) {
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not found in PATH")
+	}
+
+	ctx := context.Background()
+	gc := &git.Client{GitPath: gitPath}
+	workDir := filepath.Join(t.TempDir(), "work")
+	outerRepo := filepath.Join(workDir, "outer")
+	nestedRepo := filepath.Join(outerRepo, "nested")
+	require.NoError(t, os.MkdirAll(nestedRepo, 0o755))
+	runGit(t, gitPath, outerRepo, "init", "-q")
+	runGit(t, gitPath, nestedRepo, "init", "-q")
+
+	discovery := DiscoverChildRepoScopeDirs(ctx, gc, workDir)
+	canonOuter, err := CanonicalizeFSPath(outerRepo)
+	require.NoError(t, err)
+	canonNested, err := CanonicalizeFSPath(nestedRepo)
+	require.NoError(t, err)
+	assert.Contains(t, discovery.ScopeDirs, canonOuter)
+	assert.Contains(t, discovery.ScopeDirs, canonNested)
+	assert.False(t, discovery.Partial)
 }

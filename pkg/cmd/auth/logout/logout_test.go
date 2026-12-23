@@ -20,6 +20,7 @@ import (
 	"github.com/cli/cli/v2/internal/config"
 	"github.com/cli/cli/v2/internal/gh"
 	ghmock "github.com/cli/cli/v2/internal/gh/mock"
+	"github.com/cli/cli/v2/internal/identity"
 	"github.com/cli/cli/v2/internal/prompter"
 	"github.com/cli/cli/v2/internal/run"
 	"github.com/cli/cli/v2/pkg/cmdutil"
@@ -429,6 +430,9 @@ func Test_logoutRun_tty(t *testing.T) {
 
 			tt.opts.Config = func() (gh.Config, error) {
 				return cfg, nil
+			}
+			if tt.opts.IdentityStore == nil {
+				tt.opts.IdentityStore = identity.NewStore(identity.StoreOptions{ConfigDir: os.Getenv("GH_CONFIG_DIR"), GitClient: &git.Client{}})
 			}
 
 			ios, _, stdout, stderr := iostreams.Test()
@@ -1091,6 +1095,39 @@ func Test_logoutRun_nontty(t *testing.T) {
 			wantHosts:     "{}\n",
 			wantStderr:    "✓ Revoked GitHub CLI OAuth token for monalisa (github.com)\n✓ Logged out of github.com account monalisa\n",
 		},
+		{
+			name:     "warns when saved identity references logged-out account without deleting it",
+			opts:     &LogoutOptions{NoRevoke: true},
+			cfgHosts: []hostUsers{{"github.com", []user{{"monalisa", "gho_saved"}}}},
+			setupConfig: func(t *testing.T, _ gh.Config) {
+				store := identity.NewStore(identity.StoreOptions{ConfigDir: os.Getenv("GH_CONFIG_DIR"), GitClient: &git.Client{}})
+				_, err := store.CreateIdentity(t.Context(), identity.Identity{Name: "work", Host: "github.com", Account: "monalisa"})
+				require.NoError(t, err)
+			},
+			assertToken: func(t *testing.T, _ gh.Config) {
+				store := identity.NewStore(identity.StoreOptions{ConfigDir: os.Getenv("GH_CONFIG_DIR"), GitClient: &git.Client{}})
+				got, err := store.GetIdentity("work")
+				require.NoError(t, err)
+				require.Equal(t, "monalisa", got.Account)
+			},
+			wantHosts: "{}\n",
+			wantStderr: "✓ Logged out of github.com account monalisa\n" +
+				"! Authentication token was not revoked.\n" +
+				"! Saved identity work still references github.com account monalisa.\n" +
+				"  Bound scopes using it will fail until you run `gh auth login --hostname github.com` or `gh auth identity delete work`.\n",
+		},
+		{
+			name:     "ignores unreadable identity store during logout",
+			opts:     &LogoutOptions{NoRevoke: true},
+			cfgHosts: []hostUsers{{"github.com", []user{{"monalisa", "gho_saved"}}}},
+			setupConfig: func(t *testing.T, _ gh.Config) {
+				identDir := filepath.Join(os.Getenv("GH_CONFIG_DIR"), "identities")
+				require.NoError(t, os.MkdirAll(identDir, 0o700))
+				require.NoError(t, os.WriteFile(filepath.Join(identDir, "broken.gitconfig"), []byte("[broken"), 0o600))
+			},
+			wantHosts:  "{}\n",
+			wantStderr: "✓ Logged out of github.com account monalisa\n! Authentication token was not revoked.\n",
+		},
 	}
 
 	for _, tt := range tests {
@@ -1127,6 +1164,9 @@ func Test_logoutRun_nontty(t *testing.T) {
 			}
 			tt.opts.Config = func() (gh.Config, error) {
 				return commandCfg, nil
+			}
+			if tt.opts.IdentityStore == nil {
+				tt.opts.IdentityStore = identity.NewStore(identity.StoreOptions{ConfigDir: os.Getenv("GH_CONFIG_DIR"), GitClient: &git.Client{}})
 			}
 
 			ios, _, stdout, stderr := iostreams.Test()

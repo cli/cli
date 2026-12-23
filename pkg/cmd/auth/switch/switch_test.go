@@ -2,11 +2,13 @@ package authswitch
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"testing"
 
+	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/cli/cli/v2/internal/config"
 	"github.com/cli/cli/v2/internal/gh"
 	"github.com/cli/cli/v2/internal/keyring"
@@ -100,6 +102,18 @@ func TestSwitchRun(t *testing.T) {
 		activeToken  string
 		hostsCfg     string
 		stderr       string
+		notStderr    string
+	}
+
+	type stubScopeProvider struct {
+		match authresolve.ScopeMatch
+		ok    bool
+		err   error
+	}
+	resolveStub := func(sp stubScopeProvider) authresolve.ScopeProvider {
+		return scopeProviderFunc(func(_ context.Context, _ string) (authresolve.ScopeMatch, bool, error) {
+			return sp.match, sp.ok, sp.err
+		})
 	}
 
 	type failedExpectation struct {
@@ -354,6 +368,84 @@ func TestSwitchRun(t *testing.T) {
 			},
 		},
 		{
+			name: "warns when cwd has a persistent repository binding for switched host",
+			opts: SwitchOptions{
+				ScopeProvider: resolveStub(stubScopeProvider{
+					match: authresolve.ScopeMatch{
+						Identity:  "work",
+						Host:      "github.com",
+						Account:   "active-user",
+						Source:    authresolve.SourceBindingRepository,
+						ScopePath: "/work/repo/.git",
+					},
+					ok: true,
+				}),
+			},
+			cfgHosts: []hostUsers{
+				{"github.com", []user{
+					{"inactive-user", "inactive-user-token"},
+					{"active-user", "active-user-token"},
+				}},
+			},
+			expectedSuccess: successfulExpectation{
+				switchedHost: "github.com",
+				activeUser:   "inactive-user",
+				activeToken:  "inactive-user-token",
+				hostsCfg:     "github.com:\n    git_protocol: ssh\n    users:\n        inactive-user:\n        active-user:\n    user: inactive-user\n",
+				stderr:       "this repository is bound to identity work (github.com account active-user), which overrides the saved active account here.\n  Run `gh auth use --unset --hostname github.com`",
+			},
+		},
+		{
+			name: "warns with quoted --directory unset advice for directory binding",
+			opts: SwitchOptions{
+				ScopeProvider: resolveStub(stubScopeProvider{
+					match: authresolve.ScopeMatch{
+						Identity:  "work",
+						Host:      "github.com",
+						Account:   "active-user",
+						Source:    authresolve.SourceBindingDirectory,
+						ScopePath: "/tmp/my work",
+					},
+					ok: true,
+				}),
+			},
+			cfgHosts: []hostUsers{
+				{"github.com", []user{
+					{"inactive-user", "inactive-user-token"},
+					{"active-user", "active-user-token"},
+				}},
+			},
+			expectedSuccess: successfulExpectation{
+				switchedHost: "github.com",
+				activeUser:   "inactive-user",
+				activeToken:  "inactive-user-token",
+				hostsCfg:     "github.com:\n    git_protocol: ssh\n    users:\n        inactive-user:\n        active-user:\n    user: inactive-user\n",
+				stderr:       "Run `" + authresolve.FormatUnsetCommand(authresolve.SourceBindingDirectory, "/tmp/my work", "github.com") + "`",
+			},
+		},
+		{
+			name: "ignores scope provider error during switch",
+			opts: SwitchOptions{
+				ScopeProvider: resolveStub(stubScopeProvider{
+					err: errors.New("broken git config"),
+				}),
+			},
+			cfgHosts: []hostUsers{
+				{"github.com", []user{
+					{"inactive-user", "inactive-user-token"},
+					{"active-user", "active-user-token"},
+				}},
+			},
+			expectedSuccess: successfulExpectation{
+				switchedHost: "github.com",
+				activeUser:   "inactive-user",
+				activeToken:  "inactive-user-token",
+				hostsCfg:     "github.com:\n    git_protocol: ssh\n    users:\n        inactive-user:\n        active-user:\n    user: inactive-user\n",
+				stderr:       "✓ Switched active account for github.com to inactive-user",
+				notStderr:    "bound to identity",
+			},
+		},
+		{
 			name: "when switching fails due to something other than user error, an informative message is printed to explain their new state",
 			opts: SwitchOptions{
 				Username: userWithMissingToken,
@@ -412,8 +504,11 @@ func TestSwitchRun(t *testing.T) {
 			ios.SetStdinTTY(isInteractive)
 			ios.SetStdoutTTY(isInteractive)
 			tt.opts.IO = ios
+			if tt.opts.ScopeProvider == nil {
+				tt.opts.ScopeProvider = resolveStub(stubScopeProvider{})
+			}
 
-			err := switchRun(&tt.opts)
+			err := switchRun(t.Context(), &tt.opts)
 			if tt.expectedFailure.err != nil {
 				require.Equal(t, tt.expectedFailure.err, err)
 				require.Contains(t, stderr.String(), tt.expectedFailure.stderr)
@@ -435,6 +530,15 @@ func TestSwitchRun(t *testing.T) {
 			require.Equal(t, tt.expectedSuccess.hostsCfg, hostsBuf.String())
 
 			require.Contains(t, stderr.String(), tt.expectedSuccess.stderr)
+			if tt.expectedSuccess.notStderr != "" {
+				require.NotContains(t, stderr.String(), tt.expectedSuccess.notStderr)
+			}
 		})
 	}
+}
+
+type scopeProviderFunc func(context.Context, string) (authresolve.ScopeMatch, bool, error)
+
+func (f scopeProviderFunc) ResolveScope(ctx context.Context, host string) (authresolve.ScopeMatch, bool, error) {
+	return f(ctx, host)
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"github.com/cli/cli/v2/internal/gh"
 	pkgauth "github.com/cli/cli/v2/pkg/auth"
 	ghauth "github.com/cli/go-gh/v2/pkg/auth"
+	shellquote "github.com/kballard/go-shellquote"
 )
 
 // Source describes how an account or credential was chosen for a host.
@@ -34,6 +36,36 @@ const (
 	// SourceActive indicates the saved active account for the host.
 	SourceActive Source = "active"
 )
+
+// IsBinding reports whether s represents a persistent identity binding.
+func (s Source) IsBinding() bool {
+	return s == SourceBindingRepository || s == SourceBindingDirectory
+}
+
+// ScopeLabel returns the human-readable binding scope name for s
+// ("repository" or "directory"), or "scope" for non-binding sources.
+func (s Source) ScopeLabel() string {
+	switch s {
+	case SourceBindingRepository:
+		return "repository"
+	case SourceBindingDirectory:
+		return "directory"
+	default:
+		return "scope"
+	}
+}
+
+// GistParentHost strips a case-insensitive leading "gist." subdomain prefix
+// from host (covering gist.github.com, gist.<tenant>.ghe.com, and gist.<ghes>)
+// and returns the remaining parent hostname.
+func GistParentHost(host string) (string, bool) {
+	lower := strings.ToLower(host)
+	stripped, ok := strings.CutPrefix(lower, "gist.")
+	if !ok || stripped == "" {
+		return "", false
+	}
+	return host[len("gist."):], true
+}
 
 // AccountEnvVar is the environment variable selecting a saved GitHub account
 // login for a single command invocation.
@@ -163,21 +195,49 @@ type BoundAccountMissingError struct {
 }
 
 func (e *BoundAccountMissingError) Error() string {
-	scopeLabel := "scope"
-	switch e.Source {
-	case SourceBindingRepository:
-		scopeLabel = "repository"
-	case SourceBindingDirectory:
-		scopeLabel = "directory"
-	}
 	return fmt.Sprintf(
-		"identity %[1]q binds this %[2]s to %[3]s account %[4]q, which is not logged in; run `gh auth login --hostname %[3]s` or `gh auth use --unset`",
-		e.Identity, scopeLabel, e.Host, e.Account,
+		"identity %[1]q binds this %[2]s to %[3]s account %[4]q, which is not logged in; run `gh auth login --hostname %[3]s` or `%[5]s`",
+		e.Identity, e.Source.ScopeLabel(), e.Host, e.Account, FormatUnsetCommand(e.Source, e.ScopePath, e.Host),
 	)
 }
 
 func (e *BoundAccountMissingError) Is(target error) bool {
 	return target == pkgauth.ErrMustAbort
+}
+
+// FormatUnsetCommand returns the shell-quoted `gh auth use --unset` command
+// targeting the given binding scope and host.
+func FormatUnsetCommand(src Source, scopePath, host string) string {
+	return formatUnsetCommandForOS(runtime.GOOS == "windows", src, scopePath, host)
+}
+
+func formatUnsetCommandForOS(isWindows bool, src Source, scopePath, host string) string {
+	args := []string{"gh", "auth", "use", "--unset"}
+	if src == SourceBindingDirectory && scopePath != "" {
+		args = append(args, "--directory", scopePath)
+	}
+	if host != "" {
+		args = append(args, "--hostname", host)
+	}
+	if !isWindows {
+		return shellquote.Join(args...)
+	}
+	quoted := make([]string, len(args))
+	for i, arg := range args {
+		quoted[i] = quoteWindowsArg(arg)
+	}
+	return strings.Join(quoted, " ")
+}
+
+func quoteWindowsArg(arg string) string {
+	if arg == "" {
+		return `""`
+	}
+	if !strings.ContainsAny(arg, " \t\n\r&|<>^%\"'()") {
+		return arg
+	}
+	escaped := strings.ReplaceAll(arg, `"`, `\"`)
+	return `"` + escaped + `"`
 }
 
 // ExpiredTokenError is returned when a selected or bound account's refresh
