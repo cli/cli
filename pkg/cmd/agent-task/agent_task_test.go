@@ -3,6 +3,7 @@ package agent
 import (
 	"testing"
 
+	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/cli/cli/v2/internal/config"
 	"github.com/cli/cli/v2/internal/gh"
 	ghmock "github.com/cli/cli/v2/internal/gh/mock"
@@ -78,14 +79,12 @@ func TestNewCmdAgentTask(t *testing.T) {
 		{
 			name: "plaintext refreshable oauth token is accepted",
 			customConfig: func() (gh.Config, error) {
-				return &ghmock.ConfigMock{
-					AuthenticationFunc: func() gh.AuthConfig {
-						c := &config.AuthConfig{}
-						c.SetDefaultHost("github.com", "default")
-						c.SetActiveToken("gho_REFRESH123", gh.TokenSourceRefreshableOAuthToken)
-						return c
-					},
-				}, nil
+				c := config.NewMockConfig()
+				authCfg := c.Authentication().(*config.AuthConfig)
+				authCfg.SetDefaultHost("github.com", "default")
+				authCfg.SetActiveToken("gho_REFRESH123", gh.TokenSourceRefreshableOAuthToken)
+				c.AuthenticationFunc = func() gh.AuthConfig { return authCfg }
+				return c, nil
 			},
 			wantErr:    false,
 			wantStdout: "",
@@ -123,6 +122,20 @@ func TestNewCmdAgentTask(t *testing.T) {
 			tokenSource: "",
 			wantErr:     true,
 		},
+		{
+			name: "selected oauth account via AccountResolver is accepted",
+			customConfig: func() (gh.Config, error) {
+				cfg, _ := config.NewIsolatedTestConfig(t, "")
+				_, err := cfg.Authentication().Login("github.com", "classic-active", "ghp_CLASSIC", "", false)
+				require.NoError(t, err)
+				_, err = cfg.Authentication().Login("github.com", "oauth-user", "gho_OAUTH_SELECTED", "", false)
+				require.NoError(t, err)
+				require.NoError(t, cfg.Authentication().SwitchUser("github.com", "classic-active"))
+				return cfg, nil
+			},
+			wantErr:    false,
+			wantStdout: "",
+		},
 	}
 
 	for _, tt := range tests {
@@ -131,9 +144,16 @@ func TestNewCmdAgentTask(t *testing.T) {
 			ios, _, stdout, _ := iostreams.Test()
 			f.IOStreams = ios
 			if tt.customConfig != nil {
-				f.Config = tt.customConfig
+				cfg, err := tt.customConfig()
+				require.NoError(t, err)
+				f.Config = func() (gh.Config, error) { return cfg, nil }
 			} else {
-				f.Config = func() (gh.Config, error) { return setupMockOAuthConfig(t, tt.tokenSource), nil }
+				cfg := setupMockOAuthConfig(t, tt.tokenSource)
+				f.Config = func() (gh.Config, error) { return cfg, nil }
+			}
+			f.AccountResolver = authresolve.New(f.Config)
+			if tt.name == "selected oauth account via AccountResolver is accepted" {
+				f.AccountResolver.SetSelection(authresolve.Selection{Account: "oauth-user", Source: authresolve.SourceFlag})
 			}
 
 			cmd := NewCmdAgentTask(f)

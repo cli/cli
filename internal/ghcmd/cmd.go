@@ -134,13 +134,13 @@ func Main() exitCode {
 		cfg.Authentication().SetTelemetryRecorder(telemetryService)
 	}
 
-	// Show authentication warnings, such as a skipped token refresh, even when the command succeeds, so the user (or a
-	// calling agent) can fix the cause before the token stops working.
-	if cfgErr == nil {
-		defer printAuthWarnings(stderr, ioStreams.ColorScheme(), cfg.Authentication())
-	}
-
 	cmdFactory := factory.New(buildVersion, string(invokingAgent), cfgFunc, ioStreams, ghExecutablePath, telemetryService)
+
+	// Show authentication warnings, such as a skipped token refresh or ignored account override, even when the command
+	// succeeds, so the user (or a calling agent) can fix the cause before the token stops working.
+	if cfgErr == nil {
+		defer printAuthWarnings(stderr, ioStreams.ColorScheme(), cfg.Authentication(), cmdFactory.AccountResolver)
+	}
 
 	ctx := context.Background()
 	updateCtx, updateCancel := context.WithCancel(ctx)
@@ -347,11 +347,25 @@ func authRecoveryCommand(cfg gh.Config, httpErr api.HTTPError) string {
 	return fmt.Sprintf("gh auth login -h %s", hostname)
 }
 
-// printAuthWarnings writes each warning recorded by authCfg to w, prefixed with a warning icon.
-func printAuthWarnings(w io.Writer, cs *iostreams.ColorScheme, authCfg gh.AuthConfig) {
-	for _, warning := range authCfg.Warnings() {
-		// Indent continuation lines so a multi-line warning reads as one item.
-		fmt.Fprintf(w, "%s %s\n", cs.WarningIcon(), strings.ReplaceAll(warning, "\n", "\n  "))
+type warningProvider interface {
+	Warnings() []string
+}
+
+// printAuthWarnings writes each deduplicated warning recorded by providers to w, prefixed with a warning icon.
+func printAuthWarnings(w io.Writer, cs *iostreams.ColorScheme, providers ...warningProvider) {
+	seen := make([]string, 0)
+	for _, provider := range providers {
+		if provider == nil {
+			continue
+		}
+		for _, warning := range provider.Warnings() {
+			if slices.Contains(seen, warning) {
+				continue
+			}
+			seen = append(seen, warning)
+			// Indent continuation lines so a multi-line warning reads as one item.
+			fmt.Fprintf(w, "%s %s\n", cs.WarningIcon(), strings.ReplaceAll(warning, "\n", "\n  "))
+		}
 	}
 }
 
@@ -359,7 +373,9 @@ func checkForUpdate(ctx context.Context, f *cmdutil.Factory, currentVersion stri
 	if updaterEnabled == "" || !update.ShouldCheckForUpdate() {
 		return nil, nil
 	}
-	httpClient, err := f.HttpClient()
+	// Use the default, non-overridden HTTP client so a background github.com update check
+	// never races with or triggers warnings for an invocation --account override.
+	httpClient, err := factory.HttpClientFunc(f.Config, f.IOStreams, currentVersion, f.InvokingAgent, f.TelemetryDisabler)()
 	if err != nil {
 		return nil, err
 	}
