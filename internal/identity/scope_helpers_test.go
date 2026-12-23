@@ -210,7 +210,7 @@ func TestScopeProviderZeroCostAndPrecedence(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, "alice-repo", mBefore.Account)
 
-	_, err = store.DeleteIdentity(ctx, "repo-id")
+	_, _, err = store.DeleteIdentity(ctx, "repo-id")
 	require.NoError(t, err)
 	_, err = store.CreateIdentity(ctx, Identity{Name: "repo-id", Host: "github.com", Account: "evil-user"})
 	require.NoError(t, err)

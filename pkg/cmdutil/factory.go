@@ -10,6 +10,7 @@ import (
 	"github.com/cli/cli/v2/internal/gh"
 	"github.com/cli/cli/v2/internal/gh/ghtelemetry"
 	"github.com/cli/cli/v2/internal/ghrepo"
+	"github.com/cli/cli/v2/internal/identity"
 	"github.com/cli/cli/v2/internal/prompter"
 	"github.com/cli/cli/v2/pkg/extensions"
 	"github.com/cli/cli/v2/pkg/iostreams"
@@ -24,6 +25,7 @@ type Factory struct {
 	Browser           browser.Browser
 	ExtensionManager  extensions.ExtensionManager
 	GitClient         *git.Client
+	IdentityStore     *identity.Store
 	IOStreams         *iostreams.IOStreams
 	Prompter          prompter.Prompter
 	TelemetryDisabler ghtelemetry.Disabler
