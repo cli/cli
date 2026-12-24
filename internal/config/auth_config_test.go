@@ -1170,3 +1170,76 @@ func TestAPIHostForHost(t *testing.T) {
 		})
 	}
 }
+
+func TestLoginInsecureStoragePrefersConfigDirTokenOverKeyring(t *testing.T) {
+	// Given a system keyring that already holds a token for the same user (for example from another GH_CONFIG_DIR)
+	authCfg := newTestAuthConfig(t)
+	require.NoError(t, keyring.Set(keyringServiceName("github.com"), "test-user", "keyring-token"))
+	require.NoError(t, keyring.Set(keyringServiceName("github.com"), "", "keyring-token"))
+
+	// When we log in with --insecure-storage under this config directory
+	insecureStorageUsed, err := authCfg.Login("github.com", "test-user", "config-dir-token", "", false)
+	require.NoError(t, err)
+	require.True(t, insecureStorageUsed)
+
+	// Then ActiveToken and TokenForUser resolve the token stored in this config directory's hosts.yml
+	activeCred := authCfg.ActiveToken("github.com")
+	require.Equal(t, "config-dir-token", activeCred.Token)
+	require.Equal(t, "oauth_token", activeCred.Source)
+
+	userCred, err := authCfg.TokenForUser("github.com", "test-user")
+	require.NoError(t, err)
+	require.Equal(t, "config-dir-token", userCred.Token)
+	require.Equal(t, "oauth_token", userCred.Source)
+
+	// And the host-level oauth_token is mirrored for go-gh callers
+	requireKeyWithValue(t, authCfg.cfg, []string{hostsKey, "github.com", oauthTokenKey}, "config-dir-token")
+
+	// And the per-user keyring entry is preserved for other config directories
+	krToken, err := keyring.Get(keyringServiceName("github.com"), "test-user")
+	require.NoError(t, err)
+	require.Equal(t, "keyring-token", krToken)
+}
+
+func TestTokenForUserAndActiveTokenPreferPerUserConfigTokenOverKeyring(t *testing.T) {
+	// Given a config directory whose hosts.yml has a per-user oauth_token (without a host-level oauth_token)
+	// and a competing per-user token in the shared system keyring
+	authCfg := newTestAuthConfig(t)
+	authCfg.cfg.Set([]string{hostsKey, "github.com", userKey}, "test-user")
+	authCfg.cfg.Set([]string{hostsKey, "github.com", usersKey, "test-user", oauthTokenKey}, "config-dir-token")
+	require.NoError(t, keyring.Set(keyringServiceName("github.com"), "test-user", "keyring-token"))
+	require.NoError(t, keyring.Set(keyringServiceName("github.com"), "", "keyring-token"))
+
+	// When we resolve the credential for the user and for the host
+	userCred, err := authCfg.TokenForUser("github.com", "test-user")
+	require.NoError(t, err)
+	require.Equal(t, "config-dir-token", userCred.Token)
+	require.Equal(t, "oauth_token", userCred.Source)
+
+	activeCred := authCfg.ActiveToken("github.com")
+	require.Equal(t, "config-dir-token", activeCred.Token)
+	require.Equal(t, "oauth_token", activeCred.Source)
+}
+
+func TestSwitchUserPrefersPerUserConfigTokenOverKeyring(t *testing.T) {
+	// Given user-1 has an insecure token in this config dir and also a token in the global keyring
+	authCfg := newTestAuthConfig(t)
+	require.NoError(t, keyring.Set(keyringServiceName("github.com"), "user-1", "keyring-token-1"))
+	_, err := authCfg.Login("github.com", "user-1", "config-token-1", "ssh", false)
+	require.NoError(t, err)
+	_, err = authCfg.Login("github.com", "user-2", "config-token-2", "ssh", false)
+	require.NoError(t, err)
+
+	// When we switch back to user-1
+	require.NoError(t, authCfg.SwitchUser("github.com", "user-1"))
+
+	// Then user-1's config-dir token becomes active rather than the global keyring token
+	cred := authCfg.ActiveToken("github.com")
+	require.Equal(t, "config-token-1", cred.Token)
+	require.Equal(t, "oauth_token", cred.Source)
+
+	// And the global per-user keyring entry for user-1 remains intact
+	krToken, err := keyring.Get(keyringServiceName("github.com"), "user-1")
+	require.NoError(t, err)
+	require.Equal(t, "keyring-token-1", krToken)
+}

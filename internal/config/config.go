@@ -729,10 +729,17 @@ func (c *AuthConfig) setActiveCredential(hostname, user string) (bool, error) {
 	_ = keyring.Delete(keyringServiceName(hostname), "")
 	_ = c.cfg.Remove([]string{hostsKey, hostname, oauthTokenKey})
 
-	// The non-expiring keyring token is checked first so the common non-refreshable user does not pay an extra
-	// refreshable-slot keyring miss on every lookup. On a hit, copy it into the host active slot. This keyring-first
-	// order is kept identical to TokenForUser so activation and resolution never disagree about which credential is
-	// current, even in the mixed state that write paths keep unreachable.
+	// Check the per-user insecure config token first. The config file is scoped to the selected GH_CONFIG_DIR, whereas
+	// the system keyring is shared across config directories; checking the config file first ensures that an explicit
+	// per-user oauth_token in the active config directory is not shadowed by a keyring entry created from another
+	// config directory. This order is kept identical to TokenForUser so activation and resolution never disagree.
+	if token, err := c.cfg.Get([]string{hostsKey, hostname, usersKey, user, oauthTokenKey}); err == nil && token != "" {
+		c.cfg.Set([]string{hostsKey, hostname, oauthTokenKey}, token)
+		return true, nil
+	}
+
+	// Next check the non-expiring keyring token so the common non-refreshable user does not pay an extra
+	// refreshable-slot keyring miss on every lookup. On a hit, copy it into the host active slot.
 	if token, err := keyring.Get(keyringServiceName(hostname), user); err == nil {
 		if err = keyring.Set(keyringServiceName(hostname), "", token); err != nil {
 			return false, fmt.Errorf("failed to move active token in keyring: %v", err)
@@ -746,12 +753,6 @@ func (c *AuthConfig) setActiveCredential(hostname, user string) (bool, error) {
 		return true, nil
 	} else if !errors.Is(err, errRefreshableNotFound) {
 		return false, err
-	}
-
-	// Otherwise fall back to a non-expiring credential in the insecure config.
-	if token, err := c.cfg.Get([]string{hostsKey, hostname, usersKey, user, oauthTokenKey}); err == nil {
-		c.cfg.Set([]string{hostsKey, hostname, oauthTokenKey}, token)
-		return true, nil
 	}
 
 	return false, nil
@@ -770,12 +771,17 @@ func (c *AuthConfig) UsersForHost(hostname string) []string {
 // token as-is, including the current access token of a refreshable credential, and never refreshes it; use
 // TokenForUserWithRefresh when the token must be valid for API calls.
 //
-// It checks the non-refreshable keyring token first, then the managed refreshable credential, then the non-refreshable
-// config token. The ordinary keyring is probed first so the common non-refreshable user pays a single keyring lookup
+// It checks the per-user non-refreshable config token first, then the non-refreshable keyring token, then the managed
+// refreshable credential. Probing the config file first ensures that a token explicitly stored in the active
+// GH_CONFIG_DIR is not shadowed by a global system keyring entry from another config directory. The ordinary keyring
+// is probed before the refreshable slot so the common non-refreshable secure-storage user pays a single keyring lookup
 // rather than an extra miss on the refreshable slot on every request. This order is kept identical to
-// setActiveCredential so activation and resolution always agree on which credential is current, even in the mixed
-// state that should never occur because logging in with one kind removes the other.
+// setActiveCredential so activation and resolution always agree on which credential is current.
 func (c *AuthConfig) TokenForUser(hostname, user string) (gh.Credential, error) {
+	if token, err := c.cfg.Get([]string{hostsKey, hostname, usersKey, user, oauthTokenKey}); err == nil && token != "" {
+		return gh.Credential{Source: gh.TokenSourceOAuthToken, Token: token}, nil
+	}
+
 	if token, err := keyring.Get(keyringServiceName(hostname), user); err == nil {
 		return gh.Credential{Source: gh.TokenSourceKeyring, Token: token}, nil
 	}
@@ -784,10 +790,6 @@ func (c *AuthConfig) TokenForUser(hostname, user string) (gh.Credential, error) 
 		return credential, nil
 	} else if !errors.Is(err, errRefreshableNotFound) {
 		return gh.Credential{}, err
-	}
-
-	if token, err := c.cfg.Get([]string{hostsKey, hostname, usersKey, user, oauthTokenKey}); err == nil {
-		return gh.Credential{Source: gh.TokenSourceOAuthToken, Token: token}, nil
 	}
 
 	return gh.Credential{Source: gh.TokenSourceDefault}, fmt.Errorf("no token found for '%s'", user)
