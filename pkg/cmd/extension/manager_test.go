@@ -316,6 +316,39 @@ func TestManager_Upgrade_NoMatchingExtension(t *testing.T) {
 	gcOne.AssertExpectations(t)
 }
 
+func TestManager_UpgradeAll_LatestVersionLookupFailure(t *testing.T) {
+	dataDir := t.TempDir()
+	for _, name := range []string{"gh-broken", "gh-stable"} {
+		require.NoError(t, stubBinaryExtension(filepath.Join(dataDir, "extensions", name), binManifest{
+			Name:  name,
+			Owner: "owner",
+			Host:  "github.com",
+			Tag:   "v1.0.0",
+		}))
+	}
+	reg := &httpmock.Registry{}
+	defer reg.Verify(t)
+	reg.Register(
+		httpmock.REST("GET", "repos/owner/gh-broken/releases/latest"),
+		httpmock.StatusStringResponse(http.StatusNotFound, "Not Found"),
+	)
+	reg.Register(
+		httpmock.REST("GET", "repos/owner/gh-stable/releases/latest"),
+		httpmock.JSONResponse(release{Tag: "v1.0.0"}),
+	)
+
+	ios, _, stdout, stderr := iostreams.Test()
+	m := newTestManager(dataDir, t.TempDir(), &http.Client{Transport: reg}, nil, ios)
+	err := m.Upgrade("", false)
+
+	require.EqualError(t, err, "some extensions failed to upgrade")
+	assert.Equal(t, heredoc.Doc(`
+		[broken]: unable to retrieve latest version for extension "broken"
+		[stable]: already up to date
+	`), stdout.String())
+	assert.Empty(t, stderr.String())
+}
+
 func TestManager_UpgradeExtensions(t *testing.T) {
 	dataDir := t.TempDir()
 	updateDir := t.TempDir()
