@@ -250,11 +250,11 @@ func fetchJobWithBackoff(ctx context.Context, client capi.CapiClient, repo ghrep
 	}, retryOpts...)
 
 	if retryErr != nil {
+		retryErr = backoff.LastError(retryErr)
 		if errors.Is(retryErr, errPRNotReady) {
 			// Timed out
 			return nil, nil
 		}
-		retryErr = backoff.LastError(retryErr)
 		return nil, retryErr
 	}
 	return result, nil

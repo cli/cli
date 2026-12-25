@@ -541,3 +541,19 @@ func Test_createRun(t *testing.T) {
 		})
 	}
 }
+
+func TestFetchJobWithBackoff_ReturnsContextErrorWhenCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	client := &capi.CapiClientMock{
+		GetJobFunc: func(ctx context.Context, owner, repo, jobID string) (*capi.Job, error) {
+			cancel()
+			return &capi.Job{}, nil
+		},
+	}
+	opts := []backoff.RetryOption{backoff.WithBackOff(&backoff.ZeroBackOff{}), backoff.WithMaxTries(4)}
+
+	job, err := fetchJobWithBackoff(ctx, client, ghrepo.New("OWNER", "REPO"), "job", opts)
+
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Nil(t, job)
+}

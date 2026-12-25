@@ -248,3 +248,18 @@ type mockProgressIndicator struct{}
 
 func (m *mockProgressIndicator) StartProgressIndicatorWithLabel(s string) {}
 func (m *mockProgressIndicator) StopProgressIndicator()                   {}
+
+func TestWaitUntilCodespaceConnectionReady_ReturnsContextErrorWhenCanceled(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	apiClient := &mockApiClient{
+		onGetCodespace: func() (*api.Codespace, error) {
+			cancel()
+			return &api.Codespace{State: api.CodespaceStateStarting}, nil
+		},
+	}
+	_, err := waitUntilCodespaceConnectionReady(ctx, &mockProgressIndicator{}, apiClient, &api.Codespace{State: api.CodespaceStateStarting})
+
+	require.ErrorIs(t, err, context.Canceled)
+}
