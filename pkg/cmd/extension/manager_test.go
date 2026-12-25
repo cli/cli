@@ -332,6 +332,7 @@ func TestManager_UpgradeAll_LatestVersionLookupFailure(t *testing.T) {
 		httpmock.REST("GET", "repos/owner/gh-broken/releases/latest"),
 		httpmock.StatusStringResponse(http.StatusNotFound, "Not Found"),
 	)
+	reg.Exclude(t, httpmock.REST("GET", "repos/owner/gh-broken/releases/latest"))
 	reg.Register(
 		httpmock.REST("GET", "repos/owner/gh-stable/releases/latest"),
 		httpmock.JSONResponse(release{Tag: "v1.0.0"}),
