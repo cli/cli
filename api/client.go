@@ -307,8 +307,7 @@ func UnexpectedStatusError(resp *http.Response) error {
 func handleRequestError(err error, endpointScopes string) error {
 	if endpointScopes != "" {
 		if restErr, ok := errors.AsType[*ghAPI.HTTPError](err); ok && restErr.Headers != nil && restErr.StatusCode >= 400 && restErr.StatusCode < 500 {
-			oldScopes := restErr.Headers.Get("X-Accepted-Oauth-Scopes")
-			restErr.Headers.Set("X-Accepted-Oauth-Scopes", fmt.Sprintf("%s, %s", oldScopes, endpointScopes))
+			appendHeaderScopes(restErr.Headers, endpointScopesHeader, endpointScopes)
 		}
 	}
 	return handleResponse(err)
@@ -326,6 +325,7 @@ func handleResponse(err error) error {
 			HTTPError: restErr,
 			scopesSuggestion: generateScopesSuggestion(restErr.StatusCode,
 				restErr.Headers.Get("X-Accepted-Oauth-Scopes"),
+				restErr.Headers.Get(endpointScopesHeader),
 				restErr.Headers.Get("X-Oauth-Scopes"),
 				restErr.RequestURL.Hostname()),
 		}
@@ -345,8 +345,19 @@ func handleResponse(err error) error {
 func ScopesSuggestion(resp *http.Response) string {
 	return generateScopesSuggestion(resp.StatusCode,
 		resp.Header.Get("X-Accepted-Oauth-Scopes"),
+		resp.Header.Get(endpointScopesHeader),
 		resp.Header.Get("X-Oauth-Scopes"),
 		resp.Request.URL.Hostname())
+}
+
+const endpointScopesHeader = "X-Gh-Endpoint-Scopes"
+
+func appendHeaderScopes(headers http.Header, key, scopes string) {
+	if existing := headers.Get(key); existing != "" {
+		headers.Set(key, fmt.Sprintf("%s, %s", existing, scopes))
+	} else {
+		headers.Set(key, scopes)
+	}
 }
 
 // EndpointNeedsScopes adds additional OAuth scopes to an HTTP response as if they were returned from the
@@ -354,12 +365,11 @@ func ScopesSuggestion(resp *http.Response) string {
 // OAuth scopes they need.
 func EndpointNeedsScopes(resp *http.Response, s string) {
 	if resp.StatusCode >= 400 && resp.StatusCode < 500 {
-		oldScopes := resp.Header.Get("X-Accepted-Oauth-Scopes")
-		resp.Header.Set("X-Accepted-Oauth-Scopes", fmt.Sprintf("%s, %s", oldScopes, s))
+		appendHeaderScopes(resp.Header, endpointScopesHeader, s)
 	}
 }
 
-func generateScopesSuggestion(statusCode int, endpointNeedsScopes, tokenHasScopes, hostname string) string {
+func generateScopesSuggestion(statusCode int, acceptedScopes, extraEndpointScopes, tokenHasScopes, hostname string) string {
 	if statusCode < 400 || statusCode > 499 || statusCode == 422 {
 		return ""
 	}
@@ -390,22 +400,49 @@ func generateScopesSuggestion(statusCode int, endpointNeedsScopes, tokenHasScope
 			gotScopes["codespace:secrets"] = struct{}{}
 		} else if after, ok := strings.CutPrefix(s, "admin:"); ok {
 			gotScopes["read:"+after] = struct{}{}
-			gotScopes["write:"+strings.TrimPrefix(s, "admin:")] = struct{}{}
+			gotScopes["write:"+after] = struct{}{}
+			if s == "admin:enterprise" {
+				gotScopes["manage_billing:enterprise"] = struct{}{}
+			}
 		} else if after, ok := strings.CutPrefix(s, "write:"); ok {
 			gotScopes["read:"+after] = struct{}{}
 		}
 	}
 
-	for s := range strings.SplitSeq(endpointNeedsScopes, ",") {
+	formatSuggestion := func(scope string) string {
+		return fmt.Sprintf(
+			"This API operation needs the %[1]q scope. To request it, run:  gh auth refresh -h %[2]s -s %[1]s",
+			scope,
+			ghauth.NormalizeHostname(hostname),
+		)
+	}
+
+	for s := range strings.SplitSeq(extraEndpointScopes, ",") {
 		s = strings.TrimSpace(s)
 		if _, gotScope := gotScopes[s]; s == "" || gotScope {
 			continue
 		}
-		return fmt.Sprintf(
-			"This API operation needs the %[1]q scope. To request it, run:  gh auth refresh -h %[2]s -s %[1]s",
-			s,
-			ghauth.NormalizeHostname(hostname),
-		)
+		return formatSuggestion(s)
+	}
+
+	// X-Accepted-Oauth-Scopes lists alternative scopes accepted by the endpoint (OR semantics).
+	// If the token already holds any accepted scope, the error is not due to a missing scope.
+	var firstMissingScope string
+	for s := range strings.SplitSeq(acceptedScopes, ",") {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if _, gotScope := gotScopes[s]; gotScope {
+			return ""
+		}
+		if firstMissingScope == "" {
+			firstMissingScope = s
+		}
+	}
+
+	if firstMissingScope != "" {
+		return formatSuggestion(firstMissingScope)
 	}
 
 	return ""

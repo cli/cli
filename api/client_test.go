@@ -294,6 +294,21 @@ func TestHTTPError_ScopesSuggestion(t *testing.T) {
 			want: `This API operation needs the "gist" scope. To request it, run:  gh auth refresh -h github.com -s gist`,
 		},
 		{
+			name: "has one of multiple accepted scopes",
+			resp: makeResponse(403, "https://api.github.com/repos/ORG/REPO/dependabot/alerts", "admin:public_key, admin:repo_hook, gist, read:org, repo", "admin:repo_hook, delete_repo, read:repo_hook, repo, repo:invite, repo:status, repo_deployment, security_events, write:repo_hook"),
+			want: ``,
+		},
+		{
+			name: "has parent enterprise scope",
+			resp: makeResponse(400, "https://api.github.com/enterprises/ENT/settings/billing/budgets/1", "admin:enterprise", "admin:enterprise, manage_billing:enterprise"),
+			want: ``,
+		},
+		{
+			name: "has parent enterprise scope for implied billing scope",
+			resp: makeResponse(403, "https://api.github.com/enterprises/ENT/settings/billing/budgets/1", "admin:enterprise", "manage_billing:enterprise"),
+			want: ``,
+		},
+		{
 			name: "server error",
 			resp: makeResponse(500, "https://api.github.com/gists", "repo", "gist"),
 			want: ``,
