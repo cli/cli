@@ -3,6 +3,8 @@ package label
 import (
 	"bytes"
 	"net/http"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/cli/cli/v2/internal/ghrepo"
@@ -11,6 +13,7 @@ import (
 	"github.com/cli/cli/v2/pkg/iostreams"
 	"github.com/google/shlex"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNewCmdClone(t *testing.T) {
@@ -582,4 +585,30 @@ func TestCloneRun(t *testing.T) {
 			assert.Equal(t, tt.wantStdout, stdout.String())
 		})
 	}
+}
+
+func TestCloneRunCreateLabelError(t *testing.T) {
+	reg := &httpmock.Registry{}
+	defer reg.Verify(t)
+	reg.Register(httpmock.GraphQL(`query LabelList\b`), httpmock.StringResponse(
+		`{"data":{"repository":{"labels":{"nodes":[`+strings.Repeat(`{},`, 10)+`{}]}}}}`))
+	// Hold every response until all 10 workers have sent a request, so that each
+	// stub is used and no worker is left to receive the last label.
+	var requests sync.WaitGroup
+	requests.Add(10)
+	for range 10 {
+		reg.Register(httpmock.REST("POST", "repos/OWNER/REPO/labels"), func(req *http.Request) (*http.Response, error) {
+			requests.Done()
+			requests.Wait()
+			return httpmock.StatusStringResponse(403, `{}`)(req)
+		})
+	}
+	ios, _, _, _ := iostreams.Test()
+	err := cloneRun(&cloneOptions{
+		IO:         ios,
+		SourceRepo: ghrepo.New("cli", "cli"),
+		HttpClient: func() (*http.Client, error) { return &http.Client{Transport: reg}, nil },
+		BaseRepo:   func() (ghrepo.Interface, error) { return ghrepo.New("OWNER", "REPO"), nil },
+	})
+	require.ErrorContains(t, err, "HTTP 403")
 }
