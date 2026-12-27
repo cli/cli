@@ -2,8 +2,10 @@ package list
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -347,6 +349,41 @@ ID  KEY  SIZE      CREATED            ACCESSED
 			assert.Equal(t, tt.wantStderr, stderr.String())
 		})
 	}
+}
+
+// A pager that cannot be started must not leak into the exported output:
+// stdout stays valid JSON and the diagnostic goes to stderr.
+func TestListRunPagerStartErrorWithExporter(t *testing.T) {
+	reg := &httpmock.Registry{}
+	reg.Register(
+		httpmock.REST("GET", "repos/OWNER/REPO/actions/caches"),
+		httpmock.JSONResponse(shared.CachePayload{
+			ActionsCaches: []shared.Cache{},
+			TotalCount:    0,
+		}),
+	)
+	defer reg.Verify(t)
+
+	ios, _, stdout, stderr := iostreams.Test()
+	ios.SetStdoutTTY(true)
+	ios.SetPager(filepath.Join(t.TempDir(), "no-such-pager"))
+
+	opts := ListOptions{
+		HttpClient: func() (*http.Client, error) {
+			return &http.Client{Transport: reg}, nil
+		},
+		IO:       ios,
+		Exporter: cmdutil.NewJSONExporter(),
+		Now:      time.Date(2023, 1, 1, 1, 1, 1, 1, time.UTC),
+		BaseRepo: func() (ghrepo.Interface, error) {
+			return ghrepo.New("OWNER", "REPO"), nil
+		},
+	}
+
+	err := listRun(&opts)
+	assert.NoError(t, err)
+	assert.True(t, json.Valid(stdout.Bytes()), "stdout should contain only JSON, got %q", stdout.String())
+	assert.Contains(t, stderr.String(), "Failed to start pager:")
 }
 
 // The verboseExporter just writes data formatted as %+v to stdout.
