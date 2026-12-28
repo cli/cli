@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/MakeNowJust/heredoc"
-	"github.com/cenkalti/backoff/v4"
+	"github.com/cenkalti/backoff/v7"
 	"github.com/cli/cli/v2/internal/ghrepo"
 	"github.com/cli/cli/v2/internal/prompter"
 	"github.com/cli/cli/v2/pkg/cmd/agent-task/capi"
@@ -515,7 +515,7 @@ func Test_createRun(t *testing.T) {
 			}
 
 			// fast backoff
-			tt.opts.BackOff = backoff.WithMaxRetries(&backoff.ZeroBackOff{}, 3)
+			tt.opts.RetryOptions = []backoff.RetryOption{backoff.WithBackOff(&backoff.ZeroBackOff{}), backoff.WithMaxTries(4)}
 
 			logRenderer := &shared.LogRendererMock{}
 			if tt.logRendererStubs != nil {
@@ -540,4 +540,20 @@ func Test_createRun(t *testing.T) {
 			require.Equal(t, tt.wantStdErr, stderr.String())
 		})
 	}
+}
+
+func TestFetchJobWithBackoff_ReturnsContextErrorWhenCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	client := &capi.CapiClientMock{
+		GetJobFunc: func(ctx context.Context, owner, repo, jobID string) (*capi.Job, error) {
+			cancel()
+			return &capi.Job{}, nil
+		},
+	}
+	opts := []backoff.RetryOption{backoff.WithBackOff(&backoff.ZeroBackOff{}), backoff.WithMaxTries(4)}
+
+	job, err := fetchJobWithBackoff(ctx, client, ghrepo.New("OWNER", "REPO"), "job", opts)
+
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Nil(t, job)
 }

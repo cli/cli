@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cenkalti/backoff/v4"
+	"github.com/cenkalti/backoff/v7"
 	"github.com/cli/cli/v2/api"
 	"github.com/cli/cli/v2/internal/safeurl"
 	"github.com/cli/cli/v2/pkg/cmdutil"
@@ -145,13 +145,15 @@ func uploadWithDelete(ctx context.Context, httpClient *http.Client, hostname str
 		}
 	}
 	bo := backoff.NewConstantBackOff(retryInterval)
-	return backoff.Retry(func() error {
+	_, err := backoff.Retry(ctx, func() (struct{}, error) {
 		_, err := uploadAsset(ctx, httpClient, uploadURL, a)
 		if err == nil || shouldRetry(err) {
-			return err
+			return struct{}{}, err
 		}
-		return backoff.Permanent(err)
-	}, backoff.WithContext(backoff.WithMaxRetries(bo, 3), ctx))
+		return struct{}{}, backoff.Permanent(err)
+	}, backoff.WithBackOff(bo), backoff.WithMaxTries(4), backoff.WithMaxElapsedTime(0))
+	err = backoff.LastError(err)
+	return err
 }
 
 func uploadAsset(ctx context.Context, httpClient *http.Client, uploadURL safeurl.SafeURL, asset AssetForUpload) (*ReleaseAsset, error) {

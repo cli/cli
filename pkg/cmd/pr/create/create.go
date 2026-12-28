@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/MakeNowJust/heredoc"
-	"github.com/cenkalti/backoff/v4"
+	"github.com/cenkalti/backoff/v7"
 	"github.com/cli/cli/v2/api"
 	ghContext "github.com/cli/cli/v2/context"
 	"github.com/cli/cli/v2/git"
@@ -1343,17 +1343,19 @@ func handlePush(opts CreateOptions, ctx CreateContext) error {
 		ref := fmt.Sprintf("HEAD:refs/heads/%s", ctx.PRRefs.UnqualifiedHeadRef())
 		bo := backoff.NewConstantBackOff(2 * time.Second)
 		root := context.Background()
-		return backoff.Retry(func() error {
+		_, err := backoff.Retry(root, func() (struct{}, error) {
 			if err := ctx.GitClient.Push(root, headRemote.Name, ref, git.WithStderr(w)); err != nil {
 				// Only retry if we have forked the repo else the push should succeed the first time.
 				if requiresFork {
 					fmt.Fprintf(opts.IO.ErrOut, "waiting 2 seconds before retrying...\n")
-					return err
+					return struct{}{}, err
 				}
-				return backoff.Permanent(err)
+				return struct{}{}, backoff.Permanent(err)
 			}
-			return nil
-		}, backoff.WithContext(backoff.WithMaxRetries(bo, 3), root))
+			return struct{}{}, nil
+		}, backoff.WithBackOff(bo), backoff.WithMaxTries(4), backoff.WithMaxElapsedTime(0))
+		err = backoff.LastError(err)
+		return err
 	}
 
 	return pushBranch()

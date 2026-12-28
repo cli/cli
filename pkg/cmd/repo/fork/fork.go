@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/MakeNowJust/heredoc"
-	"github.com/cenkalti/backoff/v4"
+	"github.com/cenkalti/backoff/v7"
 	"github.com/cli/cli/v2/api"
 	ghContext "github.com/cli/cli/v2/context"
 	"github.com/cli/cli/v2/git"
@@ -358,7 +358,7 @@ func forkRun(opts *ForkOptions) error {
 				opts.BackOff = bo
 			}
 
-			cloneDir, err := backoff.RetryWithData(func() (string, error) {
+			cloneDir, err := backoff.Retry(ctx, func() (string, error) {
 				forkedRepoURL := ghrepo.FormatRemoteURL(forkedRepo, protocol)
 				dir, err := gitClient.Clone(ctx, forkedRepoURL, opts.GitArgs)
 				if err == nil {
@@ -369,8 +369,9 @@ func forkRun(opts *ForkOptions) error {
 					return "", err
 				}
 				return "", backoff.Permanent(err)
-			}, backoff.WithContext(backoff.WithMaxRetries(opts.BackOff, 3), ctx))
+			}, backoff.WithBackOff(opts.BackOff), backoff.WithMaxTries(4), backoff.WithMaxElapsedTime(0))
 
+			err = backoff.LastError(err)
 			if err != nil {
 				return fmt.Errorf("failed to clone fork: %w", err)
 			}

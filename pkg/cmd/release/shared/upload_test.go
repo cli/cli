@@ -116,6 +116,36 @@ func Test_uploadWithDelete_retry(t *testing.T) {
 	}
 }
 
+func Test_uploadWithDelete_canceledBetweenRetries(t *testing.T) {
+	retryInterval = 0
+	ctx, cancel := context.WithCancel(context.Background())
+
+	tries := 0
+	client := &http.Client{Transport: funcTripper(func(req *http.Request) (*http.Response, error) {
+		tries++
+		cancel()
+		return &http.Response{
+			Request:    req,
+			StatusCode: 500,
+			Body:       io.NopCloser(bytes.NewBufferString(`{}`)),
+		}, nil
+	})}
+	err := uploadWithDelete(ctx, client, "github.com", safeurl.NewImmutableSafeURL("http://example.com/upload"), AssetForUpload{
+		Name: "asset",
+		Size: 8,
+		Open: func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewBufferString(`somebody`)), nil
+		},
+		MIMEType: "application/octet-stream",
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("uploadWithDelete() error = %v, want %v", err, context.Canceled)
+	}
+	if tries != 1 {
+		t.Errorf("tries = %d, expected %d", tries, 1)
+	}
+}
+
 // funcTripper drives uploadWithDelete from a plain function. It is a RoundTripper rather than
 // a Do-er because the upload path takes a concrete *http.Client, which is what api.Client needs.
 type funcTripper func(*http.Request) (*http.Response, error)
