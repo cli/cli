@@ -28,11 +28,14 @@ func (s *RegexpWriter) Write(data []byte) (int, error) {
 
 	if len(s.buf) > 0 {
 		lines[0] = append(s.buf, lines[0]...)
+		s.buf = nil
 	}
 
 	for i, line := range lines {
-		if i == len(lines) {
-			s.buf = line
+		// The last element is a partial line unless the input ended in a newline.
+		// Keep it until the next Write or Flush so the regexp sees whole lines.
+		if i == len(lines)-1 && !bytes.HasSuffix(line, []byte("\n")) {
+			s.buf = append([]byte(nil), line...)
 		} else {
 			f := s.re.ReplaceAll(line, repl)
 			if len(f) > 0 {
@@ -52,9 +55,11 @@ func (s *RegexpWriter) Write(data []byte) (int, error) {
 }
 
 func (s *RegexpWriter) Flush() (int, error) {
-	if len(s.buf) > 0 {
+	buf := s.buf
+	s.buf = nil
+	if len(buf) > 0 {
 		repl := []byte(s.repl)
-		filtered := s.re.ReplaceAll(s.buf, repl)
+		filtered := s.re.ReplaceAll(buf, repl)
 		if len(filtered) > 0 {
 			return s.out.Write(filtered)
 		}

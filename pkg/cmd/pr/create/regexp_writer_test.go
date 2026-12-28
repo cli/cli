@@ -136,6 +136,19 @@ func Test_Write(t *testing.T) {
 				length:   36,
 			},
 		},
+		{
+			name: "line to remove is split across writes",
+			input: input{
+				in:   []string{"remove this whole", " line\nkeep\n"},
+				re:   regexp.MustCompile("^remove.*\n?$"),
+				repl: "",
+			},
+			output: output{
+				wantsErr: false,
+				out:      "keep\n",
+				length:   28,
+			},
+		},
 	}
 
 	for _, tt := range tests {
