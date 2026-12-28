@@ -128,11 +128,17 @@ func TestNewCmdList(t *testing.T) {
 
 func TestListRun(t *testing.T) {
 	var now = time.Date(2023, 1, 1, 1, 1, 1, 1, time.UTC)
+	jsonExporter := func(fields ...string) cmdutil.Exporter {
+		e := cmdutil.NewJSONExporter()
+		e.SetFields(fields)
+		return e
+	}
 	tests := []struct {
 		name       string
 		opts       ListOptions
 		stubs      func(*httpmock.Registry)
 		tty        bool
+		pager      string
 		wantErr    bool
 		wantErrMsg string
 		wantStderr string
@@ -311,6 +317,34 @@ ID  KEY  SIZE      CREATED            ACCESSED
 			wantErr:    false,
 			wantStdout: "[]",
 		},
+		{
+			name: "writes pager startup error to stderr without corrupting json stdout",
+			opts: ListOptions{
+				Exporter: jsonExporter("id", "key"),
+			},
+			tty:   true,
+			pager: "'unclosed",
+			stubs: func(reg *httpmock.Registry) {
+				reg.Register(
+					httpmock.REST("GET", "repos/OWNER/REPO/actions/caches"),
+					httpmock.JSONResponse(shared.CachePayload{
+						ActionsCaches: []shared.Cache{
+							{
+								Id:             1,
+								Key:            "foo",
+								CreatedAt:      time.Date(2021, 1, 1, 1, 1, 1, 1, time.UTC),
+								LastAccessedAt: time.Date(2022, 1, 1, 1, 1, 1, 1, time.UTC),
+								SizeInBytes:    100,
+							},
+						},
+						TotalCount: 1,
+					}),
+				)
+			},
+			wantErr:    false,
+			wantStdout: "[{\"id\":1,\"key\":\"foo\"}]\n",
+			wantStderr: "failed to start pager: EOF found when expecting closing quote\n",
+		},
 	}
 
 	for _, tt := range tests {
@@ -326,6 +360,7 @@ ID  KEY  SIZE      CREATED            ACCESSED
 			ios.SetStdoutTTY(tt.tty)
 			ios.SetStdinTTY(tt.tty)
 			ios.SetStderrTTY(tt.tty)
+			ios.SetPager(tt.pager)
 			tt.opts.IO = ios
 			tt.opts.Now = now
 			tt.opts.BaseRepo = func() (ghrepo.Interface, error) {

@@ -114,7 +114,7 @@ func listRun(opts *ListOptions) error {
 	if err := opts.IO.StartPager(); err == nil {
 		defer opts.IO.StopPager()
 	} else {
-		fmt.Fprintf(opts.IO.Out, "Failed to start pager: %v\n", err)
+		fmt.Fprintf(opts.IO.ErrOut, "failed to start pager: %v\n", err)
 	}
 
 	if opts.Exporter != nil {
