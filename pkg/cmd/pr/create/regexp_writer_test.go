@@ -2,11 +2,13 @@ package create
 
 import (
 	"bytes"
+	"errors"
 	"regexp"
 	"testing"
 
 	"github.com/MakeNowJust/heredoc"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func Test_Write(t *testing.T) {
@@ -170,4 +172,73 @@ func Test_Write(t *testing.T) {
 			assert.Equal(t, tt.output.length, length)
 		})
 	}
+}
+
+type recordedWriter struct {
+	writes []string
+	err    error
+}
+
+func (w *recordedWriter) Write(p []byte) (int, error) {
+	w.writes = append(w.writes, string(p))
+	if w.err != nil {
+		err := w.err
+		w.err = nil
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func Test_Write_ReviewRegressions(t *testing.T) {
+	t.Run("buffered input is copied from the caller's slice", func(t *testing.T) {
+		out := &bytes.Buffer{}
+		w := NewRegexpWriter(out, regexp.MustCompile("wrong"), "right")
+
+		in := []byte("buffered wrong line")
+		n, err := w.Write(in)
+		require.NoError(t, err)
+		assert.Equal(t, len(in), n)
+		for i := range in {
+			in[i] = 'x'
+		}
+
+		_, err = w.Write([]byte(" with wrong ending\n"))
+		require.NoError(t, err)
+		_, err = w.Flush()
+		require.NoError(t, err)
+		assert.Equal(t, "buffered right line with right ending\n", out.String())
+	})
+
+	t.Run("flush consumes the buffer", func(t *testing.T) {
+		out := &recordedWriter{}
+		w := NewRegexpWriter(out, regexp.MustCompile("wrong"), "right")
+
+		_, err := w.Write([]byte("first wrong line"))
+		require.NoError(t, err)
+		_, err = w.Flush()
+		require.NoError(t, err)
+		_, err = w.Flush()
+		require.NoError(t, err)
+		assert.Equal(t, []string{"first right line"}, out.writes)
+
+		_, err = w.Write([]byte("second wrong line\n"))
+		require.NoError(t, err)
+		_, err = w.Flush()
+		require.NoError(t, err)
+		assert.Equal(t, []string{"first right line", "second right line\n"}, out.writes)
+	})
+
+	t.Run("failed output write does not retain the trailing partial line", func(t *testing.T) {
+		out := &recordedWriter{err: errors.New("write failed")}
+		w := NewRegexpWriter(out, regexp.MustCompile("wrong"), "right")
+
+		n, err := w.Write([]byte("keep wrong line\npartial wrong line"))
+		require.Error(t, err)
+		assert.Equal(t, 0, n)
+		assert.Equal(t, []string{"keep right line\n"}, out.writes)
+
+		_, err = w.Flush()
+		require.NoError(t, err)
+		assert.Equal(t, []string{"keep right line\n"}, out.writes)
+	})
 }
