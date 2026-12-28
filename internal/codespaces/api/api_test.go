@@ -588,6 +588,36 @@ func TestRetries(t *testing.T) {
 	}
 }
 
+func TestWithRetryExhaustionAndPermanentError(t *testing.T) {
+	requestErr := errors.New("request failed")
+	tests := []struct {
+		name      string
+		response  *http.Response
+		err       error
+		wantErr   string
+		wantCalls int
+	}{
+		{name: "server error", response: &http.Response{StatusCode: 503}, wantErr: "received response with status code 503", wantCalls: 4},
+		{name: "request error", err: requestErr, wantErr: "request failed", wantCalls: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a := &API{}
+			calls := 0
+			resp, err := a.withRetry(func() (*http.Response, error) {
+				calls++
+				return tt.response, tt.err
+			})
+			if resp != nil || err == nil || err.Error() != tt.wantErr || calls != tt.wantCalls {
+				t.Fatalf("got response %v, error %v, calls %d; want nil, %q, %d", resp, err, calls, tt.wantErr, tt.wantCalls)
+			}
+			if tt.err != nil && !errors.Is(err, tt.err) {
+				t.Fatalf("expected original error, got %v", err)
+			}
+		})
+	}
+}
+
 func TestCodespace_ExportData(t *testing.T) {
 	type fields struct {
 		Name        string

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/cli/cli/v2/internal/safeurl"
+	"github.com/stretchr/testify/require"
 )
 
 func Test_typeForFilename(t *testing.T) {
@@ -113,6 +114,47 @@ func Test_uploadWithDelete_retry(t *testing.T) {
 	}
 	if tries != 3 {
 		t.Errorf("tries = %d, expected %d", tries, 3)
+	}
+}
+
+func Test_uploadWithDelete_retryTermination(t *testing.T) {
+	oldInterval := retryInterval
+	retryInterval = 0
+	t.Cleanup(func() { retryInterval = oldInterval })
+
+	for _, tt := range []struct {
+		name      string
+		status    int
+		cancel    bool
+		wantTries int
+	}{
+		{name: "exhausted", status: 500, wantTries: 4},
+		{name: "permanent", status: 400, wantTries: 1},
+		{name: "canceled", cancel: true, wantTries: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			tries := 0
+			client := &http.Client{Transport: funcTripper(func(req *http.Request) (*http.Response, error) {
+				tries++
+				if tt.cancel {
+					cancel()
+					return nil, errors.New("network failure")
+				}
+				return &http.Response{Request: req, StatusCode: tt.status, Body: io.NopCloser(bytes.NewBufferString(`{}`))}, nil
+			})}
+			err := uploadWithDelete(ctx, client, "github.com", safeurl.NewImmutableSafeURL("http://example.com/upload"), AssetForUpload{
+				Name: "asset",
+				Open: func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewBufferString("data")), nil },
+			})
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), "backoff:")
+			require.Equal(t, tt.wantTries, tries)
+			if tt.cancel {
+				require.ErrorIs(t, err, context.Canceled)
+			}
+		})
 	}
 }
 
