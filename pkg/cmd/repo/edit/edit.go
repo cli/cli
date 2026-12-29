@@ -273,6 +273,7 @@ func editRun(ctx context.Context, opts *EditOptions) error {
 		if repoFeatures.AutoMerge {
 			fieldsToRetrieve = append(fieldsToRetrieve, "autoMergeAllowed")
 		}
+		fieldsToRetrieve = append(fieldsToRetrieve, "isFork")
 
 		opts.IO.StartProgressIndicator()
 		fetchedRepo, err := api.FetchRepository(apiClient, opts.Repository, fieldsToRetrieve)
@@ -456,7 +457,7 @@ func interactiveRepoEdit(opts *EditOptions, r *api.Repository) error {
 			opts.Edits.EnableProjects = &a
 		case optionVisibility:
 			if r.IsFork {
-				return errors.New("cannot change the visibility of a forked repository")
+				return fmt.Errorf("cannot change the visibility of a forked repository")
 			}
 			cs := opts.IO.ColorScheme()
 			fmt.Fprintf(opts.IO.ErrOut, "%s Danger zone: changing repository visibility can have unexpected consequences; consult https://gh.io/setting-repository-visibility before continuing.\n", cs.WarningIcon())
