@@ -317,6 +317,42 @@ func TestPaginatedArrayReader(t *testing.T) {
 			readLimit:  1,
 			wantValues: []any{float64(1), float64(2), float64(3), float64(4)},
 		},
+		{
+			name:       "brackets inside strings with one byte reads",
+			pages:      []string{`["a]b"]`, `[1]`},
+			readLimit:  1,
+			wantValues: []any{"a]b", float64(1)},
+		},
+		{
+			name:       "escaped quotes and brackets inside strings with one byte reads",
+			pages:      []string{`["a\"].b"]`, `["]"]`},
+			readLimit:  1,
+			wantValues: []any{`a"].b`, "]"},
+		},
+		{
+			name:       "nested arrays with one byte reads",
+			pages:      []string{`[[1],[2]]`, `[3]`},
+			readLimit:  1,
+			wantValues: []any{[]any{float64(1)}, []any{float64(2)}, float64(3)},
+		},
+		{
+			name:       "empty nested array element",
+			pages:      []string{`[[]]`, `[1]`},
+			readLimit:  1,
+			wantValues: []any{[]any{}, float64(1)},
+		},
+		{
+			name:       "objects containing arrays with one byte reads",
+			pages:      []string{`[{"a":[1,2]},{}]`, `[{"b":[]}]`},
+			readLimit:  1,
+			wantValues: []any{map[string]any{"a": []any{float64(1), float64(2)}}, map[string]any{}, map[string]any{"b": []any{}}},
+		},
+		{
+			name:       "pages with inner whitespace and short reads",
+			pages:      []string{`[ ]`, `[ 1 , 2 ]`, `[ ]`},
+			readLimit:  1,
+			wantValues: []any{float64(1), float64(2)},
+		},
 	}
 
 	for _, tt := range tests {

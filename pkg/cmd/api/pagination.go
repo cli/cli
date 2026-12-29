@@ -116,10 +116,22 @@ type paginatedArrayReader struct {
 	isFirstPage bool
 	isLastPage  bool
 
-	isSubsequentRead bool
-	hasEmittedValue  *bool
-	pending          []byte
-	err              error
+	hasEmittedValue *bool
+
+	// State for the current page
+	pending     []byte
+	out         []byte
+	err         error
+	pageStarted bool
+	pageDone    bool
+	raw         bool
+	inString    bool
+	escaped     bool
+	depth       int
+}
+
+func isJSONWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 
 func (r *paginatedArrayReader) Read(p []byte) (int, error) {
@@ -127,73 +139,159 @@ func (r *paginatedArrayReader) Read(p []byte) (int, error) {
 		return 0, nil
 	}
 
-	atPageStart := !r.isSubsequentRead
-	minBytes := 1
-	if atPageStart && !r.isFirstPage {
-		// Inspect the first two bytes before deciding whether the page is an
-		// empty array, even when the caller reads one byte at a time.
-		minBytes = 2
+	for len(r.out) == 0 {
+		if r.err != nil {
+			return 0, r.err
+		}
+
+		buf := make([]byte, 4096)
+		n, err := r.Reader.Read(buf)
+		if n > 0 {
+			r.consume(buf[:n])
+		}
+		r.err = err
 	}
 
-	if r.err == nil && len(r.pending) < minBytes {
-		maxBytes := len(p)
-		if maxBytes < minBytes {
-			maxBytes = minBytes
-		}
-		for len(r.pending) < minBytes {
-			buf := make([]byte, maxBytes-len(r.pending))
-			n, err := r.Reader.Read(buf)
-			r.pending = append(r.pending, buf[:n]...)
-			if err != nil {
-				r.err = err
-				break
-			}
-		}
+	n := copy(p, r.out)
+	r.out = r.out[n:]
+	if len(r.out) == 0 && r.err != nil {
+		return n, r.err
 	}
+	return n, nil
+}
 
-	if len(r.pending) == 0 {
-		return 0, r.err
-	}
+// consume transforms the bytes of the current page as they arrive. It tracks
+// string state and bracket depth so that only the structural brackets of the
+// page's outer array are rewritten, regardless of read sizes.
+func (r *paginatedArrayReader) consume(data []byte) {
+	r.pending = append(r.pending, data...)
 
 	if r.hasEmittedValue == nil {
 		r.hasEmittedValue = new(bool)
 	}
 
-	if atPageStart {
-		r.isSubsequentRead = true
-		if !r.isFirstPage && r.pending[0] == '[' {
-			switch {
-			case len(r.pending) > 1 && r.pending[1] == ']':
-				// Empty array page: do not introduce a comma.
-				r.pending[0] = ' '
-			case *r.hasEmittedValue:
-				// Avoid starting a new array; continue with a comma instead.
-				r.pending[0] = ','
-			default:
-				// No element has been emitted yet (e.g. empty first page).
-				r.pending[0] = ' '
+	if !r.pageStarted {
+		// Find the first non-whitespace byte of the page
+		i := 0
+		for i < len(r.pending) && isJSONWhitespace(r.pending[i]) {
+			i++
+		}
+		if i == len(r.pending) {
+			// Wait for more input
+			return
+		}
+
+		if r.pending[i] != '[' {
+			// Not a JSON array; pass the page through unchanged
+			r.out = append(r.out, r.pending...)
+			r.pending = r.pending[:0]
+			r.pageStarted = true
+			r.raw = true
+			return
+		}
+
+		if r.isFirstPage {
+			// Keep the opening bracket of the first page
+			r.out = append(r.out, r.pending[:i+1]...)
+			r.pending = append(r.pending[:0], r.pending[i+1:]...)
+			r.depth = 1
+			r.pageStarted = true
+		} else {
+			// Inspect the first non-whitespace byte after the opening bracket to
+			// detect an empty page, even when the reader returns one byte at a time
+			j := i + 1
+			for j < len(r.pending) && isJSONWhitespace(r.pending[j]) {
+				j++
+			}
+			if j == len(r.pending) {
+				// Wait for more input
+				return
+			}
+
+			if r.pending[j] == ']' {
+				// Empty page: omit both brackets, except that the closing bracket
+				// of the last page closes the combined array
+				r.out = append(r.out, ' ')
+				if r.isLastPage {
+					r.out = append(r.out, ']')
+				}
+				r.pending = append(r.pending[:0], r.pending[j+1:]...)
+				r.pageStarted = true
+				r.pageDone = true
+			} else {
+				if *r.hasEmittedValue {
+					r.out = append(r.out, ',')
+				}
+				r.pending = append(r.pending[:0], r.pending[i+1:]...)
+				r.depth = 1
+				r.pageStarted = true
 			}
 		}
 	}
 
-	if !r.isLastPage && r.pending[len(r.pending)-1] == ']' {
-		// Avoid closing off an array in case we determine we are at EOF.
-		r.pending = r.pending[:len(r.pending)-1]
+	if r.raw {
+		r.out = append(r.out, r.pending...)
+		r.pending = r.pending[:0]
+		return
 	}
 
 	for _, b := range r.pending {
-		if b != ' ' && b != '\n' && b != '\r' && b != '\t' && b != '[' && b != ']' && b != ',' {
-			*r.hasEmittedValue = true
-			break
+		if r.pageDone {
+			r.out = append(r.out, b)
+			continue
+		}
+
+		if r.inString {
+			r.out = append(r.out, b)
+			if r.escaped {
+				r.escaped = false
+			} else if b == '\\' {
+				r.escaped = true
+			} else if b == '"' {
+				r.inString = false
+			}
+			continue
+		}
+
+		switch b {
+		case '"':
+			r.out = append(r.out, b)
+			r.inString = true
+			if r.depth == 1 {
+				*r.hasEmittedValue = true
+			}
+
+		case '[':
+			r.out = append(r.out, b)
+			if r.depth >= 1 {
+				*r.hasEmittedValue = true
+			}
+			r.depth++
+
+		case ']':
+			if r.depth > 1 {
+				r.out = append(r.out, b)
+				r.depth--
+			} else {
+				// Closing bracket of the page's outer array: keep it only on the
+				// last page so that the combined output stays a single array
+				if r.depth == 1 {
+					if r.isLastPage {
+						r.out = append(r.out, b)
+					}
+					r.depth--
+				}
+				r.pageDone = true
+			}
+
+		default:
+			r.out = append(r.out, b)
+			if r.depth == 1 && !isJSONWhitespace(b) && b != ',' {
+				*r.hasEmittedValue = true
+			}
 		}
 	}
-
-	n := copy(p, r.pending)
-	r.pending = r.pending[n:]
-	if len(r.pending) == 0 {
-		return n, r.err
-	}
-	return n, nil
+	r.pending = r.pending[:0]
 }
 
 // jsonArrayWriter wraps a Writer which writes multiple pages of both JSON arrays
