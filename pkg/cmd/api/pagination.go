@@ -117,36 +117,83 @@ type paginatedArrayReader struct {
 	isLastPage  bool
 
 	isSubsequentRead bool
-	cachedByte       byte
+	hasEmittedValue  *bool
+	pending          []byte
+	err              error
 }
 
 func (r *paginatedArrayReader) Read(p []byte) (int, error) {
-	var n int
-	var err error
-	if r.cachedByte != 0 && len(p) > 0 {
-		p[0] = r.cachedByte
-		n, err = r.Reader.Read(p[1:])
-		n += 1
-		r.cachedByte = 0
-	} else {
-		n, err = r.Reader.Read(p)
+	if len(p) == 0 {
+		return 0, nil
 	}
-	if !r.isSubsequentRead && !r.isFirstPage && n > 0 && p[0] == '[' {
-		if n > 1 && p[1] == ']' {
-			// empty array case
-			p[0] = ' '
-		} else {
-			// avoid starting a new array and continue with a comma instead
-			p[0] = ','
+
+	atPageStart := !r.isSubsequentRead
+	minBytes := 1
+	if atPageStart && !r.isFirstPage {
+		// Inspect the first two bytes before deciding whether the page is an
+		// empty array, even when the caller reads one byte at a time.
+		minBytes = 2
+	}
+
+	if r.err == nil && len(r.pending) < minBytes {
+		maxBytes := len(p)
+		if maxBytes < minBytes {
+			maxBytes = minBytes
+		}
+		for len(r.pending) < minBytes {
+			buf := make([]byte, maxBytes-len(r.pending))
+			n, err := r.Reader.Read(buf)
+			r.pending = append(r.pending, buf[:n]...)
+			if err != nil {
+				r.err = err
+				break
+			}
 		}
 	}
-	if !r.isLastPage && n > 0 && p[n-1] == ']' {
-		// avoid closing off an array in case we determine we are at EOF
-		r.cachedByte = p[n-1]
-		n -= 1
+
+	if len(r.pending) == 0 {
+		return 0, r.err
 	}
-	r.isSubsequentRead = true
-	return n, err
+
+	if r.hasEmittedValue == nil {
+		r.hasEmittedValue = new(bool)
+	}
+
+	if atPageStart {
+		r.isSubsequentRead = true
+		if !r.isFirstPage && r.pending[0] == '[' {
+			switch {
+			case len(r.pending) > 1 && r.pending[1] == ']':
+				// Empty array page: do not introduce a comma.
+				r.pending[0] = ' '
+			case *r.hasEmittedValue:
+				// Avoid starting a new array; continue with a comma instead.
+				r.pending[0] = ','
+			default:
+				// No element has been emitted yet (e.g. empty first page).
+				r.pending[0] = ' '
+			}
+		}
+	}
+
+	if !r.isLastPage && r.pending[len(r.pending)-1] == ']' {
+		// Avoid closing off an array in case we determine we are at EOF.
+		r.pending = r.pending[:len(r.pending)-1]
+	}
+
+	for _, b := range r.pending {
+		if b != ' ' && b != '\n' && b != '\r' && b != '\t' && b != '[' && b != ']' && b != ',' {
+			*r.hasEmittedValue = true
+			break
+		}
+	}
+
+	n := copy(p, r.pending)
+	r.pending = r.pending[n:]
+	if len(r.pending) == 0 {
+		return n, r.err
+	}
+	return n, nil
 }
 
 // jsonArrayWriter wraps a Writer which writes multiple pages of both JSON arrays

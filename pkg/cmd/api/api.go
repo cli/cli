@@ -437,6 +437,7 @@ func apiRun(opts *ApiOptions) error {
 
 	isFirstPage := true
 	hasNextPage := true
+	var hasArrayElements bool
 	for hasNextPage {
 		resp, err := httpRequest(httpClient, host, apiHost, method, requestPath, requestBody, requestHeaders)
 		if err != nil {
@@ -454,7 +455,7 @@ func apiRun(opts *ApiOptions) error {
 			return err
 		}
 
-		endCursor, err := processResponse(resp, opts, bodyWriter, headersWriter, tmpl, isFirstPage, !hasNextPage)
+		endCursor, err := processResponse(resp, opts, bodyWriter, headersWriter, tmpl, isFirstPage, !hasNextPage, &hasArrayElements)
 		if err != nil {
 			return err
 		}
@@ -485,7 +486,7 @@ func apiRun(opts *ApiOptions) error {
 
 var jsonContentTypeRE = regexp.MustCompile(`[/+]json(;|$)`)
 
-func processResponse(resp *http.Response, opts *ApiOptions, bodyWriter, headersWriter io.Writer, template *template.Template, isFirstPage, isLastPage bool) (endCursor string, err error) {
+func processResponse(resp *http.Response, opts *ApiOptions, bodyWriter, headersWriter io.Writer, template *template.Template, isFirstPage, isLastPage bool, hasArrayElements *bool) (endCursor string, err error) {
 	if opts.ShowResponseHeaders {
 		fmt.Fprintln(headersWriter, resp.Proto, resp.Status)
 		printHeaders(headersWriter, resp.Header, opts.IO.ColorEnabled())
@@ -537,9 +538,10 @@ func processResponse(resp *http.Response, opts *ApiOptions, bodyWriter, headersW
 	} else {
 		if isJSON && opts.Paginate && !opts.Slurp && !isGraphQLPaginate && !opts.ShowResponseHeaders {
 			responseBody = &paginatedArrayReader{
-				Reader:      responseBody,
-				isFirstPage: isFirstPage,
-				isLastPage:  isLastPage,
+				Reader:          responseBody,
+				isFirstPage:     isFirstPage,
+				isLastPage:      isLastPage,
+				hasEmittedValue: hasArrayElements,
 			}
 		}
 		// A raw non-JSON body is the only response the transport does not sanitize.

@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"net/http"
 	"testing"
@@ -273,4 +274,73 @@ func (r *noWriteToReader) Read(p []byte) (int, error) {
 		p = p[:r.limit]
 	}
 	return r.Reader.Read(p)
+}
+
+func TestPaginatedArrayReader(t *testing.T) {
+	tests := []struct {
+		name       string
+		pages      []string
+		readLimit  int
+		wantValues []any
+	}{
+		{
+			name:       "normal pages",
+			pages:      []string{`[1,2]`, `[3]`},
+			wantValues: []any{float64(1), float64(2), float64(3)},
+		},
+		{
+			name:       "empty first page",
+			pages:      []string{`[]`, `[1,2]`},
+			wantValues: []any{float64(1), float64(2)},
+		},
+		{
+			name:       "empty second page with short reads",
+			pages:      []string{`[1,2]`, `[]`},
+			readLimit:  1,
+			wantValues: []any{float64(1), float64(2)},
+		},
+		{
+			name:       "empty middle page with short reads",
+			pages:      []string{`[1]`, `[]`, `[2,3]`},
+			readLimit:  1,
+			wantValues: []any{float64(1), float64(2), float64(3)},
+		},
+		{
+			name:       "multiple empty leading and trailing pages with short reads",
+			pages:      []string{`[]`, `[]`, `[1,2]`, `[]`},
+			readLimit:  2,
+			wantValues: []any{float64(1), float64(2)},
+		},
+		{
+			name:       "normal pages with one byte reads",
+			pages:      []string{`[1,2]`, `[3,4]`},
+			readLimit:  1,
+			wantValues: []any{float64(1), float64(2), float64(3), float64(4)},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out := &bytes.Buffer{}
+			hasEmittedValue := false
+			for i, page := range tt.pages {
+				reader := &noWriteToReader{
+					Reader: bytes.NewBufferString(page),
+					limit:  tt.readLimit,
+				}
+				pr := &paginatedArrayReader{
+					Reader:          reader,
+					isFirstPage:     i == 0,
+					isLastPage:      i == len(tt.pages)-1,
+					hasEmittedValue: &hasEmittedValue,
+				}
+				_, err := io.Copy(out, pr)
+				require.NoError(t, err)
+			}
+
+			var got []any
+			require.NoError(t, json.Unmarshal(out.Bytes(), &got), "invalid JSON output: %q", out.String())
+			assert.Equal(t, tt.wantValues, got)
+		})
+	}
 }
