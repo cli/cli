@@ -4,6 +4,7 @@ on:
     branches:
       - trunk
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read

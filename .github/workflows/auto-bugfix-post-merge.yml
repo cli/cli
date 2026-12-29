@@ -1,0 +1,61 @@
+name: Run checks after bug-fixer merges
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: auto-bugfix-post-merge
+  cancel-in-progress: false
+
+jobs:
+  dispatch-checks:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      pull-requests: write
+    steps:
+      - name: Dispatch checks for merged bug-fixer PRs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          marker_label=auto-bugfix-post-merge-dispatched
+          if ! gh api --silent "repos/$GH_REPO/labels/$marker_label"; then
+            gh api --method POST "repos/$GH_REPO/labels" \
+              -f name="$marker_label" \
+              -f color=ededed \
+              -f description="Post-merge Go and CodeQL workflows were dispatched" \
+              --silent
+          fi
+
+          prs=$(gh pr list \
+            --state merged \
+            --base trunk \
+            --label auto-bugfix-origin \
+            --limit 1000 \
+            --json number,labels,headRepository \
+            --jq '
+              .[]
+              | select(.headRepository.nameWithOwner == env.GH_REPO)
+              | select([.labels[].name] | index("auto-bugfix-post-merge-dispatched") == null)
+              | .number
+            ')
+          if [[ -z "$prs" ]]; then
+            echo "No unprocessed merged bug-fixer PRs."
+            exit 0
+          fi
+
+          echo "Dispatching checks for merged bug-fixer PRs: $(tr '\n' ' ' <<< "$prs")"
+          gh workflow run go.yml --ref trunk
+          gh workflow run codeql.yml --ref trunk
+
+          while IFS= read -r pr; do
+            [[ -n "$pr" ]] || continue
+            gh pr edit "$pr" --add-label "$marker_label"
+          done <<< "$prs"
