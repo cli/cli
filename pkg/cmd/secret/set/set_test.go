@@ -806,13 +806,21 @@ func Test_getBody(t *testing.T) {
 	tests := []struct {
 		name    string
 		bodyArg string
+		bodySet bool
 		want    string
 		stdin   string
+		wantErr string
 	}{
 		{
 			name:    "literal value",
 			bodyArg: "a secret",
 			want:    "a secret",
+		},
+		{
+			name:    "explicit empty body flag",
+			bodyArg: "",
+			bodySet: true,
+			want:    "",
 		},
 		{
 			name:  "from stdin",
@@ -823,6 +831,16 @@ func Test_getBody(t *testing.T) {
 			name:  "from stdin with trailing newline character",
 			want:  "a secret",
 			stdin: "a secret\n",
+		},
+		{
+			name:    "empty stdin without TTY",
+			stdin:   "",
+			wantErr: "no value given on standard input",
+		},
+		{
+			name:    "newline-only stdin without TTY",
+			stdin:   "\r\n",
+			wantErr: "no value given on standard input",
 		},
 	}
 
@@ -836,9 +854,14 @@ func Test_getBody(t *testing.T) {
 			assert.NoError(t, err)
 
 			body, err := getBody(&SetOptions{
-				Body: tt.bodyArg,
-				IO:   ios,
+				Body:    tt.bodyArg,
+				BodySet: tt.bodySet,
+				IO:      ios,
 			})
+			if tt.wantErr != "" {
+				assert.ErrorContains(t, err, tt.wantErr)
+				return
+			}
 			assert.NoError(t, err)
 
 			assert.Equal(t, tt.want, string(body))

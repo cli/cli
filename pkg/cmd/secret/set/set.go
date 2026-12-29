@@ -38,6 +38,7 @@ type SetOptions struct {
 	EnvName         string
 	UserSecrets     bool
 	Body            string
+	BodySet         bool
 	DoNotStore      bool
 	Visibility      string
 	RepositoryNames []string
@@ -131,7 +132,9 @@ func NewCmdSet(f *cmdutil.Factory, runF func(*SetOptions) error) *cobra.Command 
 				return err
 			}
 
-			if err := cmdutil.MutuallyExclusive("specify only one of `--body` or `--env-file`", opts.Body != "", opts.EnvFile != ""); err != nil {
+			opts.BodySet = cmd.Flags().Changed("body")
+
+			if err := cmdutil.MutuallyExclusive("specify only one of `--body` or `--env-file`", opts.BodySet || opts.Body != "", opts.EnvFile != ""); err != nil {
 				return err
 			}
 
@@ -411,7 +414,7 @@ func getSecretsFromOptions(opts *SetOptions) (map[string][]byte, error) {
 }
 
 func getBody(opts *SetOptions) ([]byte, error) {
-	if opts.Body != "" {
+	if opts.BodySet || opts.Body != "" {
 		return []byte(opts.Body), nil
 	}
 
@@ -429,7 +432,12 @@ func getBody(opts *SetOptions) ([]byte, error) {
 		return nil, fmt.Errorf("failed to read from standard input: %w", err)
 	}
 
-	return bytes.TrimRight(body, "\r\n"), nil
+	body = bytes.TrimRight(body, "\r\n")
+	if len(body) == 0 {
+		return nil, errors.New("no value given on standard input; pass `--body \"\"` to explicitly set an empty secret")
+	}
+
+	return body, nil
 }
 
 func mapRepoNamesToIDs(client *api.Client, host, defaultOwner string, repositoryNames []string) ([]int64, error) {
