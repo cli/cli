@@ -47,6 +47,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          shopt -s inherit_errexit
 
           # Prints "state|attached active labels|recorded outcome|other terminal state".
           # shellcheck disable=SC2016
