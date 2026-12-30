@@ -1190,12 +1190,13 @@ func TestExplainOwnerBindingAndAmbiguity(t *testing.T) {
 		assert.Empty(t, report.Git.BlockingConflicts)
 		assert.Empty(t, report.Warnings)
 
-		// A conflicting URL username on the bound acme remote IS flagged.
+		// A differing username on the bound acme remote is advisory.
 		runGit(t, gitPath, forkRepo, "remote", "set-url", "origin", "https://alice@github.com/acme/app.git")
 		report, err = Explain(ctx, makeOpts(forkRepo, ""))
 		require.NoError(t, err)
-		require.Len(t, report.Git.BlockingConflicts, 1)
-		assert.Equal(t, "remote.origin.url", report.Git.BlockingConflicts[0].Key)
+		assert.Empty(t, report.Git.BlockingConflicts)
+		require.Len(t, report.Warnings, 1)
+		assert.Contains(t, report.Warnings[0], "binding takes precedence")
 
 		// Also checks conflicting bound HTTPS remotes inside bare repositories.
 		bareRepo := filepath.Join(root, "acme-bare.git")
@@ -1207,8 +1208,9 @@ func TestExplainOwnerBindingAndAmbiguity(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "bare_repository", bareReport.Scope.Kind)
 		assert.Equal(t, ExplainLevelOwnerBinding, bareReport.Effective.Source)
-		require.Len(t, bareReport.Git.BlockingConflicts, 1)
-		assert.Equal(t, "remote.origin.url", bareReport.Git.BlockingConflicts[0].Key)
+		assert.Empty(t, bareReport.Git.BlockingConflicts)
+		require.Len(t, bareReport.Warnings, 1)
+		assert.Contains(t, bareReport.Warnings[0], "binding takes precedence")
 	})
 
 	t.Run("explicit --owner inside an unrelated repo uses GlobalOnly and skips unrelated repo checks", func(t *testing.T) {

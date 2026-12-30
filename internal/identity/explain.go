@@ -1599,7 +1599,19 @@ func boundHTTPSRemoteUsernameWarnings(
 	}
 	var warnings []string
 	for _, remote := range remotes {
-
+		if ownerFilter != "" {
+			if !strings.EqualFold(remote.Host, host) {
+				continue
+			}
+			u, parseErr := git.ParseURL(remote.URL)
+			if parseErr != nil {
+				continue
+			}
+			remoteOwner, hasOwner := ExtractGitPathOwner(u.Path)
+			if !hasOwner || !strings.EqualFold(remoteOwner, ownerFilter) {
+				continue
+			}
+		}
 		warnings = append(warnings, fmt.Sprintf(
 			"remote %q has an HTTPS username that differs from bound identity %q (%s). The binding takes precedence.",
 			remote.Name, boundIdentity, formatIdentityAccountSummary(boundAccount, boundStatus),

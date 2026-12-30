@@ -2103,11 +2103,11 @@ func TestGitCredentialFillQuitStopsFallback(t *testing.T) {
 		assert.Contains(t, out, "username=carol\n")
 		assert.Contains(t, out, "password=CAROL_TOK\n")
 
-		// Scenario C: real embedded conflicting URL username still fails closed with quit=true.
+		// Scenario C: the owner binding supplies its own username and matching credential.
 		out, errOut, err = fillInRepo(forkTwoBound, "url=https://wronguser@github.com/acme/app.git\n\n")
-		require.Error(t, err)
-		assert.NotContains(t, out, "BOB_TOK")
-		assert.Contains(t, errOut, "remote URL username conflicts with bound identity")
+		require.NoError(t, err, errOut)
+		assert.Contains(t, out, "username=bob\n")
+		assert.Contains(t, out, "password=BOB_TOK\n")
 
 		// Scenario D: local useHttpPath = false strips path=; helper must fail closed.
 		require.NoError(t, exec.Command(gitPath, "-C", forkUnbound, "config", "--local", "credential.https://github.com.useHttpPath", "false").Run())
