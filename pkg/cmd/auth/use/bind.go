@@ -123,17 +123,6 @@ func bindRun(ctx context.Context, opts *UseOptions) error {
 			if err != nil {
 				return fmt.Errorf("inspecting SSH remotes in repository %q: %w", dir, err)
 			}
-			for i := range remotes {
-				u, parseErr := git.ParseURL(remotes[i].URL)
-				if parseErr != nil {
-					remotes[i].URL = "<redacted-url>"
-					continue
-				}
-				u.User = nil
-				u.RawQuery = ""
-				u.Fragment = ""
-				remotes[i].URL = u.String()
-			}
 			if err := sshRemoteRefusal(resolvedID, autoCreate, remotes); err != nil {
 				childErrors = append(childErrors, fmt.Errorf("repository %q: %w", dir, err))
 			}

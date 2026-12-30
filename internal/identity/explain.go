@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -981,12 +980,9 @@ func inspectLiveGitProvenance(ctx context.Context, opts ExplainOptions, in liveG
 			})
 		}
 
-		// Flag HTTPS remotes embedding a conflicting URL username only when the
-		// binding governs.
+		// Warn about differing HTTPS usernames only when the binding governs.
 		if in.bindingGoverns && scope.Kind == string(ScopeRepository) {
-			remoteConflicts, remoteWarnings := detectConflictingBoundHTTPSRemotes(ctx, gitClient, cwdCanon, host, in.boundIdentity, in.boundAccount, in.boundStatus)
-			prov.BlockingConflicts = append(prov.BlockingConflicts, remoteConflicts...)
-			warnings = append(warnings, remoteWarnings...)
+			warnings = append(warnings, boundHTTPSRemoteUsernameWarnings(ctx, gitClient, cwdCanon, host, in.boundIdentity, in.boundAccount, in.boundStatus)...)
 		}
 
 		if len(report.Blocking) > 0 {
@@ -1020,61 +1016,24 @@ func inspectLiveGitProvenance(ctx context.Context, opts ExplainOptions, in liveG
 	return prov, warnings
 }
 
-func detectConflictingBoundHTTPSRemotes(
+func boundHTTPSRemoteUsernameWarnings(
 	ctx context.Context,
 	gitClient *git.Client,
 	repoDir, host, boundIdentity, boundAccount, boundStatus string,
-) ([]ExplainGitConflict, []string) {
-	remotes, err := readRepoRemotes(ctx, gitClient, repoDir)
+) []string {
+	remotes, err := DetectHTTPSUsernameConflicts(ctx, gitClient, repoDir, host, boundAccount)
 	if err != nil {
-		return nil, nil
+		return []string{fmt.Sprintf("could not inspect HTTPS remote usernames: %v", err)}
 	}
-	gistHost, hasGist := GistCredentialHost(host)
-	seen := map[string]bool{}
-	var (
-		conflicts []ExplainGitConflict
-		warnings  []string
-	)
-	for _, r := range remotes {
-		u, parseErr := git.ParseURL(r.url)
-		if parseErr != nil || !strings.EqualFold(u.Scheme, "https") || u.User == nil {
-			continue
-		}
-		if port := u.Port(); port != "" {
-			if n, convErr := strconv.Atoi(port); convErr != nil || n != 443 {
-				continue
-			}
-		}
-		rh := strings.ToLower(u.Hostname())
-		if rh != host && (!hasGist || rh != gistHost) {
-			continue
-		}
-		embeddedUser := u.User.Username()
-		if embeddedUser == "" || strings.EqualFold(embeddedUser, "x-access-token") {
-			continue
-		}
-		if boundAccount != "" && strings.EqualFold(embeddedUser, boundAccount) {
-			continue
-		}
-		safeURL := SanitizeRemoteURL(r.url)
-		key := r.name + "\x00" + safeURL
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		conflicts = append(conflicts, ExplainGitConflict{
-			Scope:  "local",
-			Origin: "remote." + r.name,
-			Key:    "remote." + r.name + ".url",
-			Value:  safeURL,
-			Reason: "remote URL username conflicts with bound identity",
-		})
+	var warnings []string
+	for _, remote := range remotes {
+
 		warnings = append(warnings, fmt.Sprintf(
-			"remote %q (%s) embeds a URL username that conflicts with bound identity %q (%s); Git credential lookup will fail closed",
-			r.name, safeURL, boundIdentity, formatIdentityAccountSummary(boundAccount, boundStatus),
+			"remote %q has an HTTPS username that differs from bound identity %q (%s). The binding takes precedence.",
+			remote.Name, boundIdentity, formatIdentityAccountSummary(boundAccount, boundStatus),
 		))
 	}
-	return conflicts, warnings
+	return warnings
 }
 
 func sanitizedExplainHelperValue(isWindows bool, raw string) string {

@@ -380,6 +380,13 @@ var HelpTopics = []helpTopic{
 
 			CORE HTTPS SCOPE AND REQUIREMENTS
 
+			  - Before binding a repository, HTTPS fetch and push URLs across all its
+			    worktrees must not name a different account for the selected host.
+			    URLs without a username, matching usernames, and %[1]sx-access-token%[1]s are allowed.
+			    Refusal does not modify configuration or create an identity.
+			  - Once a binding governs, the Git credential helper returns that account's
+			    username and matching credential even if a remote URL later names another
+			    user. %[1]sgh auth use --explain%[1]s reports that mismatch as a warning.
 			  - Core HTTPS bindings apply to HTTPS remotes only. Repositories with SSH
 			    remotes for the target host are refused without modifying configuration.
 			  - Requires Git 2.26 or newer.
@@ -388,6 +395,15 @@ var HelpTopics = []helpTopic{
 			    %[1]scredentials/<host>.gitconfig%[1]s) and included from your global Git config.
 			  - Existing non-%[1]sgh%[1]s Git credential helpers are neutralized inside bound scopes
 			    only after confirmation; unbound repositories are not modified.
+			  - Directory bindings check existing inheriting child repositories and
+			    worktrees for SSH remotes. More specific repository or directory bindings
+			    for the host are skipped. The scan is bounded and does not check future remotes.
+			  - Directory bindings always require consent for helper overrides in current
+			    and future inheriting repositories, even when empty. Use
+			    %[1]s--override-git-credential-helper%[1]s non-interactively. Blocking conflicts
+			    cannot be overridden.
+			  - Unsetting one of several bindings leaves the global Git include unchanged,
+			    even if missing or no longer last. The final unset removes the owned include.
 			  - Bound scopes fail closed when the bound account is logged out instead of
 			    falling back to the global active account.
 		`, "`"),

@@ -1554,7 +1554,7 @@ func TestUseRun(t *testing.T) {
 			wantStdout: "work\n",
 		},
 		{
-			name: "explain shows repository binding precedence and live git provenance",
+			name: "explain warns about a later HTTPS username change without a blocking conflict",
 			accounts: []testAcct{
 				{host: "github.com", user: "alice", active: true},
 				{host: "github.com", user: "bob"},
@@ -1571,6 +1571,7 @@ func TestUseRun(t *testing.T) {
 					Kind:     idstore.ScopeRepository,
 					Path:     repoScope.CommonDir,
 				}))
+				runGitCmd(t, env.gitPath, env.repoDir, "remote", "set-url", "origin", "https://EXPLAIN_USER_MARKER:EXPLAIN_PASSWORD_MARKER@github.com/octo/app.git")
 				return []string{"--explain"}, env.repoDir
 			},
 			assertAfter: func(t *testing.T, _ *useTestEnv, stdout, _ string) {
@@ -1584,6 +1585,9 @@ func TestUseRun(t *testing.T) {
 				assert.Contains(t, stdout, "gh auth git-credential")
 				assert.Contains(t, stdout, "Conflicts: none")
 				assert.Contains(t, stdout, "SSH:       none")
+				assert.Contains(t, stdout, "The binding takes precedence.")
+				assert.NotContains(t, stdout, "EXPLAIN_USER_MARKER")
+				assert.NotContains(t, stdout, "EXPLAIN_PASSWORD_MARKER")
 			},
 		},
 		{
@@ -1680,7 +1684,7 @@ func TestUseRun(t *testing.T) {
 			},
 		},
 		{
-			name: "explain with --json emits structured JSON object",
+			name: "explain JSON reports a later username change only as a sanitized warning",
 			accounts: []testAcct{
 				{host: "github.com", user: "alice", active: true},
 				{host: "github.com", user: "bob"},
@@ -1697,6 +1701,7 @@ func TestUseRun(t *testing.T) {
 					Kind:     idstore.ScopeRepository,
 					Path:     repoScope.CommonDir,
 				}))
+				runGitCmd(t, env.gitPath, env.repoDir, "remote", "set-url", "origin", "https://JSON_USER_MARKER:JSON_PASSWORD_MARKER@github.com/octo/app.git")
 				return []string{"--explain", "--json", "host,effective,precedence,git,warnings"}, env.repoDir
 			},
 			assertAfter: func(t *testing.T, _ *useTestEnv, stdout, _ string) {
@@ -1715,8 +1720,11 @@ func TestUseRun(t *testing.T) {
 				assert.Len(t, got.Precedence, 5)
 				assert.True(t, got.Git.Available)
 				assert.True(t, got.Git.AuthConfigIncluded)
-				assert.NotNil(t, got.Warnings)
-				assert.Empty(t, got.Warnings)
+				assert.Empty(t, got.Git.BlockingConflicts)
+				require.Len(t, got.Warnings, 1)
+				assert.Contains(t, got.Warnings[0], "The binding takes precedence.")
+				assert.NotContains(t, stdout, "JSON_USER_MARKER")
+				assert.NotContains(t, stdout, "JSON_PASSWORD_MARKER")
 			},
 		},
 	}

@@ -171,7 +171,7 @@ func TestExplainPrecedenceAndGitProvenance(t *testing.T) {
 		assert.NotContains(t, string(raw), "ghp_SUPER_SECRET_ENV_VALUE")
 	})
 
-	t.Run("bound repo sanitizes shell helpers, keys, SSH URLs, and flags conflicting HTTPS remote username", func(t *testing.T) {
+	t.Run("bound repo sanitizes helpers and URLs while warning about a differing HTTPS username", func(t *testing.T) {
 		secretRepo := filepath.Join(tmp, "secret-repo")
 		require.NoError(t, os.MkdirAll(secretRepo, 0o755))
 		runGit(t, gitPath, secretRepo, "init", "-q")
@@ -188,15 +188,18 @@ func TestExplainPrecedenceAndGitProvenance(t *testing.T) {
 		require.NoError(t, err)
 
 		require.NotEmpty(t, report.Git.BlockingConflicts)
+		for _, conflict := range report.Git.BlockingConflicts {
+			assert.NotEqual(t, "remote.origin.url", conflict.Key)
+		}
 		require.Len(t, report.Git.SSHRemotes, 1)
 		assert.Equal(t, "ssh://github.com/octo/secret.git", report.Git.SSHRemotes[0].URL)
 		foundRemoteWarn := false
 		for _, w := range report.Warnings {
-			if strings.Contains(w, "embeds a URL username that conflicts with bound identity") {
+			if strings.Contains(w, "binding takes precedence") {
 				foundRemoteWarn = true
 			}
 		}
-		assert.True(t, foundRemoteWarn, "expected conflicting HTTPS remote username warning, got %v", report.Warnings)
+		assert.True(t, foundRemoteWarn, "expected advisory HTTPS username warning, got %v", report.Warnings)
 
 		raw, err := json.Marshal(report)
 		require.NoError(t, err)
@@ -207,7 +210,7 @@ func TestExplainPrecedenceAndGitProvenance(t *testing.T) {
 		assert.NotContains(t, serialized, "INLINE_SHELL_SECRET")
 		assert.NotContains(t, serialized, "FLAG_SECRET")
 
-		// When GH_ACCOUNT overrides the binding, do not emit the bound remote URL "will fail closed" warning.
+		// An invocation override suppresses the binding's advisory warning.
 		overrideOpts := baseOpts(secretRepo)
 		overrideOpts.EnvLookup = func(k string) (string, bool) {
 			if k == "GH_ACCOUNT" {
@@ -218,7 +221,7 @@ func TestExplainPrecedenceAndGitProvenance(t *testing.T) {
 		overrideReport, err := Explain(ctx, overrideOpts)
 		require.NoError(t, err)
 		for _, w := range overrideReport.Warnings {
-			assert.NotContains(t, w, "embeds a URL username that conflicts with bound identity")
+			assert.NotContains(t, w, "binding takes precedence")
 		}
 	})
 
