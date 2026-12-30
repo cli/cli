@@ -46,6 +46,13 @@ type SSHRemote struct {
 	Host string `json:"host"`
 }
 
+// HTTPSRemote describes an HTTPS remote with URL userinfo removed.
+type HTTPSRemote struct {
+	Name string
+	URL  string
+	Host string
+}
+
 // CheckGitVersion verifies that the installed Git executable is at least 2.26,
 // which is required for `git config --show-scope`.
 func CheckGitVersion(ctx context.Context, gitClient *git.Client) error {
@@ -316,6 +323,10 @@ var skippedChildWalkDirs = map[string]bool{
 	"vendor":       true,
 }
 
+func searchableChildDir(entry os.DirEntry) bool {
+	return entry.Type()&os.ModeSymlink == 0 && entry.IsDir() && !skippedChildWalkDirs[entry.Name()]
+}
+
 // ChildRepoDiscovery reports child Git repository scope directories found
 // under a directory tree and whether the bounded scan skipped any subtrees.
 type ChildRepoDiscovery struct {
@@ -362,18 +373,14 @@ func DiscoverChildRepoScopeDirs(ctx context.Context, gitClient *git.Client, root
 			return
 		}
 		for _, entry := range entries {
-			if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
-				continue
-			}
-			name := entry.Name()
-			if skippedChildWalkDirs[name] {
+			if !searchableChildDir(entry) {
 				continue
 			}
 			if repoCount >= maxChildRepoCount {
 				res.Partial = true
 				return
 			}
-			child := filepath.Join(dir, name)
+			child := filepath.Join(dir, entry.Name())
 			if dotGitInfo, statErr := os.Lstat(filepath.Join(child, ".git")); statErr == nil {
 				if !dotGitInfo.IsDir() {
 					// Skip gitfiles (linked worktrees or stale .git files) and
@@ -392,7 +399,12 @@ func DiscoverChildRepoScopeDirs(ctx context.Context, gitClient *git.Client, root
 				// are also inspected; skippedChildWalkDirs excludes ".git".
 			}
 			if depth >= maxChildRepoWalkDepth {
-				res.Partial = true
+				// The child's repository was inspected. Only deeper searchable
+				// directories mean the depth bound omitted work.
+				childEntries, err := os.ReadDir(child)
+				if err != nil || slices.ContainsFunc(childEntries, searchableChildDir) {
+					res.Partial = true
+				}
 				continue
 			}
 			walk(child, depth+1)
@@ -454,6 +466,62 @@ func DetectSSHRemotes(ctx context.Context, gitClient *git.Client, repoDir, host 
 		return cmp.Compare(a.URL, b.URL)
 	})
 	return matches, nil
+}
+
+// DetectHTTPSUsernameConflicts returns HTTPS fetch and push remotes whose
+// explicit username differs from account on host or its managed gist host.
+// Matching usernames and x-access-token are allowed, ignoring case.
+func DetectHTTPSUsernameConflicts(ctx context.Context, gitClient *git.Client, repoDir, host, account string) ([]HTTPSRemote, error) {
+	normHost, err := NormalizeHost(host)
+	if err != nil {
+		return nil, err
+	}
+	gistHost, hasGist := GistCredentialHost(normHost)
+	remotes, err := readRepoRemotes(ctx, gitClient, repoDir)
+	if err != nil {
+		return nil, err
+	}
+
+	seen := map[HTTPSRemote]bool{}
+	var conflicts []HTTPSRemote
+	for _, remote := range remotes {
+		u, err := git.ParseURL(remote.url)
+		if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User == nil {
+			continue
+		}
+		if port := u.Port(); port != "" {
+			if n, err := strconv.Atoi(port); err != nil || n != 443 {
+				continue
+			}
+		}
+		remoteHost := strings.ToLower(u.Hostname())
+		if remoteHost != normHost && (!hasGist || remoteHost != gistHost) {
+			continue
+		}
+		username := u.User.Username()
+		if username == "" || strings.EqualFold(username, account) || strings.EqualFold(username, "x-access-token") {
+			continue
+		}
+		u.User = nil
+		u.RawQuery = ""
+		u.Fragment = ""
+		conflict := HTTPSRemote{
+			Name: remote.name,
+			URL:  u.String(),
+			Host: remoteHost,
+		}
+		if !seen[conflict] {
+			seen[conflict] = true
+			conflicts = append(conflicts, conflict)
+		}
+	}
+	slices.SortFunc(conflicts, func(a, b HTTPSRemote) int {
+		if c := cmp.Compare(a.Name, b.Name); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.URL, b.URL)
+	})
+	return conflicts, nil
 }
 
 // RepoRemoteHosts returns the unique normalized hostnames configured on

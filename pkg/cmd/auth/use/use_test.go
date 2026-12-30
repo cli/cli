@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/url"
 	"os"
 	"os/exec"
@@ -223,6 +224,8 @@ type useTestEnv struct {
 	globalGitCfg string
 	repoDir      string
 	workDir      string
+	cfgDir       string
+	confirmCalls int
 }
 
 func newUseTestEnv(t *testing.T, globalConfigContent string) *useTestEnv {
@@ -262,7 +265,35 @@ func newUseTestEnv(t *testing.T, globalConfigContent string) *useTestEnv {
 		globalGitCfg: globalGitCfg,
 		repoDir:      repoDir,
 		workDir:      workDir,
+		cfgDir:       cfgDir,
 	}
+}
+
+func useConfigSnapshot(t *testing.T, env *useTestEnv) map[string]string {
+	t.Helper()
+	snapshot := map[string]string{}
+	for _, root := range []string{env.cfgDir, env.globalGitCfg, filepath.Join(env.repoDir, ".git"), env.workDir} {
+		err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+			if errors.Is(err, os.ErrNotExist) && path == root {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			value := info.Mode().String()
+			if !info.IsDir() {
+				content, err := os.ReadFile(path)
+				if err != nil {
+					return err
+				}
+				value += "\x00" + string(content)
+			}
+			snapshot[path] = value
+			return nil
+		})
+		require.NoError(t, err)
+	}
+	return snapshot
 }
 
 func runGitCmd(t *testing.T, gitPath, dir string, args ...string) {
@@ -271,6 +302,31 @@ func runGitCmd(t *testing.T, gitPath, dir string, args ...string) {
 	cmd.Dir = dir
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "git %v failed: %s", args, string(out))
+}
+
+func addUseChildRepo(t *testing.T, env *useTestEnv, name, remote string) string {
+	t.Helper()
+	dir := filepath.Join(env.workDir, name)
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	runGitCmd(t, env.gitPath, dir, "init", "-q")
+	if remote != "" {
+		runGitCmd(t, env.gitPath, dir, "remote", "add", "origin", remote)
+	}
+	return dir
+}
+
+func addUseBindingPair(t *testing.T, env *useTestEnv) {
+	t.Helper()
+	_, err := env.store.CreateIdentity(t.Context(), idstore.Identity{Name: "work", Host: "github.com", Account: "bob"})
+	require.NoError(t, err)
+	scope, err := idstore.ResolveRepoScope(t.Context(), env.gc, env.repoDir)
+	require.NoError(t, err)
+	require.NoError(t, env.store.SetBinding(t.Context(), idstore.Binding{
+		Identity: "work", Host: "github.com", Kind: idstore.ScopeRepository, Path: scope.CommonDir,
+	}))
+	require.NoError(t, env.store.SetBinding(t.Context(), idstore.Binding{
+		Identity: "work", Host: "github.com", Kind: idstore.ScopeDirectory, Path: env.workDir,
+	}))
 }
 
 type testAcct struct {
@@ -298,18 +354,22 @@ func newTestCfg(t *testing.T, accts ...testAcct) gh.Config {
 
 func TestUseRun(t *testing.T) {
 	tests := []struct {
-		name          string
-		tty           bool
-		globalGitCfg  string
-		accounts      []testAcct
-		setup         func(t *testing.T, env *useTestEnv, cfg gh.Config) (args []string, cwd string)
-		prompterStubs func(t *testing.T, env *useTestEnv, pm *prompter.PrompterMock)
-		wantErrIs     error
-		wantErrMsg    string
-		wantStdout    string
-		wantStderr    []string
-		wantNotStderr []string
-		assertAfter   func(t *testing.T, env *useTestEnv, stdout, stderr string)
+		name                string
+		tty                 bool
+		globalGitCfg        string
+		accounts            []testAcct
+		setup               func(t *testing.T, env *useTestEnv, cfg gh.Config) (args []string, cwd string)
+		prompterStubs       func(t *testing.T, env *useTestEnv, pm *prompter.PrompterMock)
+		wantErrIs           error
+		wantErrMsg          string
+		wantNotErrMsg       []string
+		wantNoWrites        bool
+		wantErrContains     []string
+		wantGlobalUnchanged bool
+		wantStdout          string
+		wantStderr          []string
+		wantNotStderr       []string
+		assertAfter         func(t *testing.T, env *useTestEnv, stdout, stderr string)
 	}{
 		{
 			name: "binds existing saved identity to current repo when gh is only helper",
@@ -489,6 +549,104 @@ func TestUseRun(t *testing.T) {
 				return []string{"work", "--hostname", "enterprise.internal"}, env.repoDir
 			},
 			wantErrMsg: `identity "work" is for host github.com, not enterprise.internal`,
+		},
+		{
+			name: "HTTPS fetch username mismatch refuses before identity creation and redacts userinfo",
+			accounts: []testAcct{
+				{host: "github.com", user: "bob", active: true},
+			},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				runGitCmd(t, env.gitPath, env.repoDir, "remote", "add", "origin", "https://REMOTE_USER_MARKER:REMOTE_PASSWORD_MARKER@github.com/octo/app.git")
+				return []string{"bob"}, env.repoDir
+			},
+			wantErrMsg:    "HTTPS remote usernames differ from account bob",
+			wantNotErrMsg: []string{"REMOTE_USER_MARKER", "REMOTE_PASSWORD_MARKER"},
+			wantNoWrites:  true,
+			assertAfter: func(t *testing.T, env *useTestEnv, _, _ string) {
+				ids, err := env.store.ListIdentities()
+				require.NoError(t, err)
+				assert.Empty(t, ids)
+				bindings, err := env.store.ListBindings()
+				require.NoError(t, err)
+				assert.Empty(t, bindings)
+			},
+		},
+		{
+			name: "saved identity rejects a distinct second HTTPS push URL without writes",
+			accounts: []testAcct{
+				{host: "github.com", user: "bob", active: true},
+			},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				_, err := env.store.CreateIdentity(t.Context(), idstore.Identity{Name: "work", Host: "github.com", Account: "bob"})
+				require.NoError(t, err)
+				runGitCmd(t, env.gitPath, env.repoDir, "remote", "add", "origin", "https://bob@github.com/octo/app.git")
+				runGitCmd(t, env.gitPath, env.repoDir, "remote", "set-url", "--add", "--push", "origin", "https://BoB@github.com/octo/allowed.git")
+				runGitCmd(t, env.gitPath, env.repoDir, "remote", "set-url", "--add", "--push", "origin", "https://PUSH_USER_MARKER:PUSH_PASSWORD_MARKER@github.com:443/octo/other.git")
+				return []string{"work"}, env.repoDir
+			},
+			wantErrMsg:    "HTTPS remote usernames differ from account bob",
+			wantNotErrMsg: []string{"PUSH_USER_MARKER", "PUSH_PASSWORD_MARKER", "allowed.git"},
+			wantNoWrites:  true,
+		},
+		{
+			name: "linked worktree HTTPS push username mismatch refuses before writes",
+			accounts: []testAcct{
+				{host: "github.com", user: "bob", active: true},
+			},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				runGitCmd(t, env.gitPath, env.repoDir, "remote", "add", "origin", "https://github.com/octo/app.git")
+				wtDir := filepath.Join(t.TempDir(), "https-linked-wt")
+				runGitCmd(t, env.gitPath, env.repoDir, "worktree", "add", "-q", "-b", "wt-https", wtDir)
+				runGitCmd(t, env.gitPath, env.repoDir, "config", "extensions.worktreeConfig", "true")
+				runGitCmd(t, env.gitPath, wtDir, "config", "--worktree", "remote.origin.pushurl", "https://alice@github.com/octo/other.git")
+				return []string{"bob"}, env.repoDir
+			},
+			wantErrMsg:   "HTTPS remote usernames differ from account bob",
+			wantNoWrites: true,
+		},
+		{
+			name: "HTTPS username exceptions and unrelated hosts or ports permit binding",
+			accounts: []testAcct{
+				{host: "github.com", user: "bob", active: true},
+			},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				runGitCmd(t, env.gitPath, env.repoDir, "remote", "add", "origin", "https://BoB@GitHub.com:443/octo/app.git")
+				for _, url := range []string{
+					"https://github.com/octo/without-user.git",
+					"https://X-ACCESS-TOKEN@github.com/octo/token.git",
+					"https://BoB@gist.github.com/octo/gist.git",
+					"https://alice@elsewhere.example/octo/app.git",
+					"https://alice@github.com:8443/octo/app.git",
+					"http://alice@github.com/octo/cleartext.git",
+				} {
+					runGitCmd(t, env.gitPath, env.repoDir, "remote", "set-url", "--add", "--push", "origin", url)
+				}
+				return []string{"bob", "--hostname", "github.com"}, env.repoDir
+			},
+			wantStderr: []string{"Created identity bob", "Bound repository"},
+		},
+		{
+			name:         "earlier path-specific username does not block binding based on URL-match specificity",
+			globalGitCfg: "[credential \"https://github.com/acme\"]\n\tusername = alice\n",
+			accounts: []testAcct{
+				{host: "github.com", user: "bob", active: true},
+			},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				runGitCmd(t, env.gitPath, env.repoDir, "remote", "add", "origin", "https://github.com/acme/app.git")
+				return []string{"bob"}, env.repoDir
+			},
+			wantStderr: []string{"Created identity bob", "Bound repository"},
+			assertAfter: func(t *testing.T, env *useTestEnv, _, _ string) {
+				cmd := exec.Command(env.gitPath, "config", "--get-urlmatch", "credential.username", "https://github.com/acme/app.git")
+				cmd.Dir = env.repoDir
+				out, err := cmd.Output()
+				require.NoError(t, err)
+				assert.Equal(t, "alice\n", string(out))
+				bindings, err := env.store.ListBindings()
+				require.NoError(t, err)
+				require.Len(t, bindings, 1)
+				assert.Equal(t, "bob", bindings[0].Identity)
+			},
 		},
 		{
 			name: "SSH remote for target host is refused with zero writes and no auto-created identity",
@@ -715,6 +873,100 @@ func TestUseRun(t *testing.T) {
 			wantErrIs: idstore.ErrDirectoryInsideRepo,
 		},
 		{
+			name:     "empty directory requires non-interactive helper consent before writes",
+			accounts: []testAcct{{host: "github.com", user: "bob", active: true}},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				return []string{"bob", "--directory", env.workDir}, filepath.Dir(env.workDir)
+			},
+			wantErrMsg:   "directory bindings require consent",
+			wantStderr:   []string{"current and future child repositories"},
+			wantNoWrites: true,
+		},
+		{
+			name:         "directory asks once for current and future helper overrides",
+			tty:          true,
+			globalGitCfg: "[credential]\n\thelper = cache\n\thelper = store\n",
+			accounts:     []testAcct{{host: "github.com", user: "bob", active: true}},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				addUseChildRepo(t, env, "one", "")
+				addUseChildRepo(t, env, "two", "")
+				return []string{"bob", "--directory", env.workDir}, filepath.Dir(env.workDir)
+			},
+			prompterStubs: func(t *testing.T, env *useTestEnv, pm *prompter.PrompterMock) {
+				pm.ConfirmFunc = func(prompt string, defaultValue bool) (bool, error) {
+					env.confirmCalls++
+					assert.Contains(t, prompt, "current and future child repositories")
+					assert.False(t, defaultValue)
+					return true, nil
+				}
+			},
+			wantStderr: []string{"cache", "store", "Bound directory"},
+			assertAfter: func(t *testing.T, env *useTestEnv, _, _ string) {
+				assert.Equal(t, 1, env.confirmCalls)
+			},
+		},
+		{
+			name:     "declining empty-directory helper consent leaves all state unchanged",
+			tty:      true,
+			accounts: []testAcct{{host: "github.com", user: "bob", active: true}},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				return []string{"bob", "--directory", env.workDir}, filepath.Dir(env.workDir)
+			},
+			prompterStubs: func(t *testing.T, env *useTestEnv, pm *prompter.PrompterMock) {
+				pm.ConfirmFunc = func(prompt string, defaultValue bool) (bool, error) {
+					env.confirmCalls++
+					assert.Contains(t, prompt, "current and future child repositories")
+					assert.False(t, defaultValue)
+					return false, nil
+				}
+			},
+			wantErrIs:    cmdutil.CancelError,
+			wantNoWrites: true,
+			assertAfter: func(t *testing.T, env *useTestEnv, _, _ string) {
+				assert.Equal(t, 1, env.confirmCalls)
+			},
+		},
+		{
+			name:     "directory SSH checks name all inheriting repositories and redact URL userinfo",
+			accounts: []testAcct{{host: "github.com", user: "bob", active: true}},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				addUseChildRepo(t, env, "ssh-one", "ssh://SSH_USER_MARKER:SSH_PASSWORD_MARKER@github.com/octo/one.git")
+				addUseChildRepo(t, env, "ssh-two", "git@github.com:octo/two.git")
+				return []string{"bob", "--directory", env.workDir, "--override-git-credential-helper"}, filepath.Dir(env.workDir)
+			},
+			wantErrMsg:      "cannot bind directory",
+			wantErrContains: []string{"ssh-one", "ssh-two", "SSH remote"},
+			wantNotErrMsg:   []string{"SSH_USER_MARKER", "SSH_PASSWORD_MARKER"},
+			wantNoWrites:    true,
+		},
+		{
+			name:     "directory SSH checks include external worktrees of inheriting child repositories",
+			accounts: []testAcct{{host: "github.com", user: "bob", active: true}},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				child := addUseChildRepo(t, env, "child-main", "https://github.com/octo/app.git")
+				runGitCmd(t, env.gitPath, child, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "--allow-empty", "-m", "init")
+				linked := filepath.Join(t.TempDir(), "ssh-linked-wt")
+				runGitCmd(t, env.gitPath, child, "worktree", "add", "-q", "-b", "ssh-linked", linked)
+				runGitCmd(t, env.gitPath, child, "config", "extensions.worktreeConfig", "true")
+				runGitCmd(t, env.gitPath, linked, "config", "--worktree", "remote.origin.pushurl", "git@github.com:octo/push.git")
+				return []string{"bob", "--directory", env.workDir, "--override-git-credential-helper"}, filepath.Dir(env.workDir)
+			},
+			wantErrMsg:      "cannot bind directory",
+			wantErrContains: []string{"ssh-linked-wt", "octo/push.git"},
+			wantNoWrites:    true,
+		},
+		{
+			name:     "directory does not apply the repository HTTPS username rule or unrelated SSH host checks",
+			accounts: []testAcct{{host: "github.com", user: "bob", active: true}},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				child := addUseChildRepo(t, env, "https-child", "https://alice@github.com/octo/app.git")
+				runGitCmd(t, env.gitPath, child, "remote", "add", "elsewhere", "git@elsewhere.example:octo/app.git")
+				return []string{"bob", "--directory", env.workDir, "--override-git-credential-helper"}, filepath.Dir(env.workDir)
+			},
+			wantStderr: []string{"Created identity bob", "Bound directory"},
+		},
+
+		{
 			name: "directory binding inspects child repos for gitdir includeIf helper and requires consent",
 			tty:  false,
 			accounts: []testAcct{
@@ -757,7 +1009,7 @@ func TestUseRun(t *testing.T) {
 				extWT := filepath.Join(env.workDir, "external-wt")
 				runGitCmd(t, env.gitPath, env.repoDir, "worktree", "add", "-q", "-b", "ext-wt", extWT)
 
-				return []string{"bob", "--directory", env.workDir}, filepath.Dir(env.workDir)
+				return []string{"bob", "--directory", env.workDir, "--override-git-credential-helper"}, filepath.Dir(env.workDir)
 			},
 			wantStderr: []string{"Created identity bob", "Bound directory"},
 		},
@@ -774,8 +1026,9 @@ func TestUseRun(t *testing.T) {
 				runGitCmd(t, env.gitPath, childRepo, "config", "--local", "credential.https://github.com.username", "wrong-user")
 				return []string{"bob", "--directory", env.workDir, "--override-git-credential-helper"}, filepath.Dir(env.workDir)
 			},
-			wantErrIs:  cmdutil.SilentError,
-			wantStderr: []string{"conflicting Git credential settings take precedence", "wrong-user"},
+			wantErrIs:    cmdutil.SilentError,
+			wantStderr:   []string{"conflicting Git credential settings take precedence", "wrong-user"},
+			wantNoWrites: true,
 		},
 		{
 			name: "directory binding inspects nested standalone repository inside child repo",
@@ -807,6 +1060,7 @@ func TestUseRun(t *testing.T) {
 				require.NoError(t, os.MkdirAll(childRepo, 0o755))
 				runGitCmd(t, env.gitPath, childRepo, "init", "-q")
 				runGitCmd(t, env.gitPath, childRepo, "config", "--local", "credential.https://github.com.username", "alice")
+				runGitCmd(t, env.gitPath, childRepo, "remote", "add", "origin", "git@github.com:octo/app.git")
 
 				_, err := env.store.CreateIdentity(t.Context(), idstore.Identity{Name: "alice-id", Host: "github.com", Account: "alice"})
 				require.NoError(t, err)
@@ -818,7 +1072,7 @@ func TestUseRun(t *testing.T) {
 					Kind:     idstore.ScopeRepository,
 					Path:     childScope.CommonDir,
 				}))
-				return []string{"bob", "--directory", env.workDir}, filepath.Dir(env.workDir)
+				return []string{"bob", "--directory", env.workDir, "--override-git-credential-helper"}, filepath.Dir(env.workDir)
 			},
 			wantStderr: []string{"Created identity bob", "Bound directory"},
 			assertAfter: func(t *testing.T, env *useTestEnv, _, _ string) {
@@ -847,6 +1101,7 @@ func TestUseRun(t *testing.T) {
 				require.NoError(t, os.MkdirAll(childRepo, 0o755))
 				runGitCmd(t, env.gitPath, childRepo, "init", "-q")
 				runGitCmd(t, env.gitPath, childRepo, "config", "--local", "credential.https://github.com.username", "alice")
+				runGitCmd(t, env.gitPath, childRepo, "remote", "add", "origin", "git@github.com:octo/app.git")
 
 				_, err := env.store.CreateIdentity(t.Context(), idstore.Identity{Name: "alice-team", Host: "github.com", Account: "alice"})
 				require.NoError(t, err)
@@ -858,7 +1113,7 @@ func TestUseRun(t *testing.T) {
 					Kind:     idstore.ScopeDirectory,
 					Path:     canonTeam,
 				}))
-				return []string{"bob", "--directory", env.workDir}, filepath.Dir(env.workDir)
+				return []string{"bob", "--directory", env.workDir, "--override-git-credential-helper"}, filepath.Dir(env.workDir)
 			},
 			wantStderr: []string{"Created identity bob", "Bound directory"},
 			assertAfter: func(t *testing.T, env *useTestEnv, _, _ string) {
@@ -873,6 +1128,49 @@ func TestUseRun(t *testing.T) {
 				assert.Equal(t, "alice-team", match.Identity)
 				assert.Equal(t, "alice", match.Account)
 			},
+		},
+		{
+			name:     "nonfinal unset preserves include position and final unset removes the owned include",
+			accounts: []testAcct{{host: "github.com", user: "bob", active: true}},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				addUseBindingPair(t, env)
+				runGitCmd(t, env.gitPath, env.repoDir, "config", "--global", "--add", "credential.https://github.com.helper", "")
+				runGitCmd(t, env.gitPath, env.repoDir, "config", "--global", "--add", "credential.https://github.com.helper", "external-later")
+				return []string{"--unset"}, env.repoDir
+			},
+			wantGlobalUnchanged: true,
+			assertAfter: func(t *testing.T, env *useTestEnv, _, _ string) {
+				bindings, err := env.store.ListBindings()
+				require.NoError(t, err)
+				require.Len(t, bindings, 1)
+				_, err = env.store.UnsetBinding(t.Context(), idstore.ScopeDirectory, env.workDir, "github.com")
+				require.NoError(t, err)
+				data, err := os.ReadFile(env.globalGitCfg)
+				require.NoError(t, err)
+				assert.NotContains(t, string(data), "auth.gitconfig")
+				assert.Contains(t, string(data), "external-later")
+			},
+		},
+		{
+			name:     "nonfinal unset does not repair a missing owned include",
+			accounts: []testAcct{{host: "github.com", user: "bob", active: true}},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				addUseBindingPair(t, env)
+				runGitCmd(t, env.gitPath, env.repoDir, "config", "--global", "--unset-all", "include.path")
+				runGitCmd(t, env.gitPath, env.repoDir, "config", "--global", "alias.preserved", "status")
+				return []string{"--unset"}, env.repoDir
+			},
+			wantGlobalUnchanged: true,
+		},
+		{
+			name:     "nonfinal unset leaves an absent global config absent",
+			accounts: []testAcct{{host: "github.com", user: "bob", active: true}},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				addUseBindingPair(t, env)
+				require.NoError(t, os.Remove(env.globalGitCfg))
+				return []string{"--unset"}, env.repoDir
+			},
+			wantGlobalUnchanged: true,
 		},
 		{
 			name: "unset on current repo removes repository binding cleanly",
@@ -1121,6 +1419,22 @@ func TestUseRun(t *testing.T) {
 			env := newUseTestEnv(t, tt.globalGitCfg)
 			cfg := newTestCfg(t, tt.accounts...)
 			argv, cwd := tt.setup(t, env, cfg)
+			var beforeConfig map[string]string
+			if tt.wantNoWrites {
+				beforeConfig = useConfigSnapshot(t, env)
+			}
+			var globalBefore []byte
+			var globalBeforeInfo os.FileInfo
+			if tt.wantGlobalUnchanged {
+				data, err := os.ReadFile(env.globalGitCfg)
+				if err != nil {
+					require.ErrorIs(t, err, os.ErrNotExist)
+				} else {
+					globalBefore = data
+					globalBeforeInfo, err = os.Stat(env.globalGitCfg)
+					require.NoError(t, err)
+				}
+			}
 
 			ios, _, stdout, stderr := iostreams.Test()
 			ios.SetStdinTTY(tt.tty)
@@ -1161,6 +1475,32 @@ func TestUseRun(t *testing.T) {
 				require.ErrorContains(t, err, tt.wantErrMsg)
 			} else {
 				require.NoError(t, err)
+			}
+			if len(tt.wantNotErrMsg) > 0 {
+				require.Error(t, err)
+				for _, substr := range tt.wantNotErrMsg {
+					assert.NotContains(t, err.Error(), substr)
+				}
+			}
+			for _, expected := range tt.wantErrContains {
+				require.ErrorContains(t, err, expected)
+			}
+			if tt.wantNoWrites {
+				assert.Equal(t, beforeConfig, useConfigSnapshot(t, env))
+			}
+			if tt.wantGlobalUnchanged {
+				data, err := os.ReadFile(env.globalGitCfg)
+				if globalBeforeInfo == nil {
+					require.ErrorIs(t, err, os.ErrNotExist)
+				} else {
+					require.NoError(t, err)
+					assert.Equal(t, globalBefore, data)
+					info, err := os.Stat(env.globalGitCfg)
+					require.NoError(t, err)
+					assert.True(t, os.SameFile(globalBeforeInfo, info))
+					assert.Equal(t, globalBeforeInfo.ModTime(), info.ModTime())
+					assert.Equal(t, globalBeforeInfo.Mode(), info.Mode())
+				}
 			}
 			if tt.wantStdout != "" {
 				assert.Equal(t, tt.wantStdout, stdout.String())
@@ -1213,7 +1553,7 @@ func TestUseRun(t *testing.T) {
 		}
 
 		relLinkParent := "link" + string(filepath.Separator) + ".."
-		require.NoError(t, execUse("bob", "--directory", relLinkParent))
+		require.NoError(t, execUse("bob", "--directory", relLinkParent, "--override-git-credential-helper"))
 		canonParent, err := idstore.CanonicalizeScopePath(realParent)
 		require.NoError(t, err)
 		bindings, err := env.store.ListBindings()

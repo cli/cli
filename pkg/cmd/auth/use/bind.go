@@ -82,37 +82,74 @@ func bindRun(ctx context.Context, opts *UseOptions) error {
 		return err
 	}
 
-	// 3. Refuse repositories with SSH remotes targeting the identity's host
-	// across the main checkout and all linked worktrees before prompting or
-	// writing anything to disk.
-	if scopeKind == idstore.ScopeRepository {
-		sshRemotes, err := detectSSHAcrossWorktrees(ctx, opts.DetectSSHRemotes, opts.GitClient, inspectDirs, resolvedID.Host)
-		if err != nil {
-			return err
-		}
-		if len(sshRemotes) > 0 {
-			return formatSSHRefusalError(resolvedID.Host, sshRemotes)
-		}
-	}
-
-	// 4. Inspect Git >= 2.26 and effective Git credential helpers before any
-	// disk write (blocking conflicts fail; overridable helpers warn and ask).
-	// For directory scopes, skip child repositories already governed for
-	// resolvedID.Host by a repository binding or a strictly deeper directory
-	// binding, since the new parent binding will not take precedence there.
+	// Child repositories with a more specific binding do not inherit this
+	// directory's remote checks or helper overrides.
 	if scopeKind == idstore.ScopeDirectory && len(childScopeDirs) > 0 {
 		existingBindings, err := store.ListBindings()
 		if err != nil {
 			return err
 		}
+		var inheriting []string
 		for _, childDir := range childScopeDirs {
-			if idstore.HasMoreSpecificBinding(ctx, opts.GitClient, existingBindings, resolvedID.Host, scopePath, childDir) {
-				continue
+			if !idstore.HasMoreSpecificBinding(ctx, opts.GitClient, existingBindings, resolvedID.Host, scopePath, childDir) {
+				inheriting = append(inheriting, childDir)
 			}
-			inspectDirs = append(inspectDirs, childDir)
+		}
+		childScopeDirs = inheriting
+		inspectDirs = append(inspectDirs, childScopeDirs...)
+	}
+
+	// 3. Check HTTPS usernames and SSH remotes before any configuration write.
+	// Refuse repositories with SSH remotes targeting the identity's host
+	// across the main checkout and all linked worktrees before prompting or
+	// writing anything to disk.
+	if scopeKind == idstore.ScopeRepository {
+		conflicts, err := detectHTTPSConflictsAcrossWorktrees(ctx, opts.DetectHTTPSConflicts, opts.GitClient, inspectDirs, resolvedID.Host, resolvedID.Account)
+		if err != nil {
+			return err
+		}
+		if len(conflicts) > 0 {
+			return formatHTTPSUsernameRefusalError(resolvedID, conflicts)
+		}
+
+		sshRemotes, err := detectSSHAcrossWorktrees(ctx, opts.DetectSSHRemotes, opts.GitClient, inspectDirs, resolvedID.Host)
+		if err != nil {
+			return err
+		}
+		if err := sshRemoteRefusal(resolvedID, autoCreate, sshRemotes); err != nil {
+			return err
+		}
+	}
+	if scopeKind == idstore.ScopeDirectory {
+		var childErrors []error
+		for _, dir := range childScopeDirs {
+			remotes, err := detectSSHAcrossWorktrees(ctx, opts.DetectSSHRemotes, opts.GitClient, []string{dir}, resolvedID.Host)
+			if err != nil {
+				return fmt.Errorf("inspecting SSH remotes in repository %q: %w", dir, err)
+			}
+			for i := range remotes {
+				u, parseErr := git.ParseURL(remotes[i].URL)
+				if parseErr != nil {
+					remotes[i].URL = "<redacted-url>"
+					continue
+				}
+				u.User = nil
+				u.RawQuery = ""
+				u.Fragment = ""
+				remotes[i].URL = u.String()
+			}
+			if err := sshRemoteRefusal(resolvedID, autoCreate, remotes); err != nil {
+				childErrors = append(childErrors, fmt.Errorf("repository %q: %w", dir, err))
+			}
+		}
+		if len(childErrors) > 0 {
+			return fmt.Errorf("cannot bind directory for %s because child repositories would inherit unsupported SSH remotes:\n%w",
+				resolvedID.Host, errors.Join(childErrors...))
 		}
 	}
 
+	// 4. Inspect Git >= 2.26 and effective Git credential helpers before any
+	// disk write (blocking conflicts fail; overridable helpers warn and ask).
 	report, err := opts.InspectHelpers(ctx, store, opts.GitClient, idstore.InspectOptions{
 		Host:      resolvedID.Host,
 		Account:   resolvedID.Account,
@@ -124,7 +161,7 @@ func bindRun(ctx context.Context, opts *UseOptions) error {
 
 	cs := opts.IO.ColorScheme()
 	if partialChildInspection {
-		fmt.Fprintf(opts.IO.ErrOut, "%s Note: directory helper inspection skipped unreadable or deeply nested subdirectories beyond the scan limit; inspect nested repositories individually if Git credential conflicts occur.\n",
+		fmt.Fprintf(opts.IO.ErrOut, "%s Note: directory inspection skipped unreadable or deeply nested subdirectories beyond the scan limit; inspect nested repositories individually if Git credential conflicts occur.\n",
 			cs.WarningIcon())
 	}
 	if len(report.Blocking) > 0 {
@@ -149,15 +186,26 @@ func bindRun(ctx context.Context, opts *UseOptions) error {
 			fmt.Fprintf(opts.IO.ErrOut, "  - [%s] %s = %s (%s)\n", h.Scope, sanitizeCredentialKey(h.Key), formatHelperDisplay(h.Value), h.Origin)
 		}
 		fmt.Fprintf(opts.IO.ErrOut, "  Binding will neutralize existing credential helpers for %s inside bound scopes only; unbound repositories are not modified.\n", resolvedID.Host)
+	}
 
+	directoryConsent := scopeKind == idstore.ScopeDirectory
+	if directoryConsent {
+		fmt.Fprintf(opts.IO.ErrOut, "%s Directory binding can override Git credential helpers for %s in current and future child repositories that inherit it.\n",
+			cs.WarningIcon(), resolvedID.Host)
+	}
+	if directoryConsent || len(report.Overridable) > 0 {
 		if !opts.OverrideGitCredentialHelper {
 			if !opts.IO.CanPrompt() {
+				if directoryConsent {
+					return cmdutil.FlagErrorf("directory bindings require consent for current and future child repositories; re-run with `--override-git-credential-helper` to acknowledge Git credential helper overrides")
+				}
 				return cmdutil.FlagErrorf("existing Git credential helper(s) active for %s; re-run with `--override-git-credential-helper` to override them inside bound scopes (unbound repositories are not modified)", resolvedID.Host)
 			}
-			confirmed, err := opts.Prompter.Confirm(
-				fmt.Sprintf("Override existing Git credential helpers for %s inside bound scopes?", resolvedID.Host),
-				false,
-			)
+			prompt := fmt.Sprintf("Override existing Git credential helpers for %s inside bound scopes?", resolvedID.Host)
+			if directoryConsent {
+				prompt = fmt.Sprintf("Allow Git credential helper overrides for %s in current and future child repositories inheriting this directory binding?", resolvedID.Host)
+			}
+			confirmed, err := opts.Prompter.Confirm(prompt, false)
 			if err != nil {
 				return fmt.Errorf("could not prompt: %w", err)
 			}
@@ -329,6 +377,46 @@ func mapRemoteHostsForHybridAccount(authCfg gh.AuthConfig, hosts []string) ([]st
 	return out, nil
 }
 
+func detectHTTPSConflictsAcrossWorktrees(
+	ctx context.Context,
+	detectFn func(context.Context, *git.Client, string, string, string) ([]idstore.HTTPSRemote, error),
+	gitClient *git.Client,
+	worktreeDirs []string,
+	host, account string,
+) ([]idstore.HTTPSRemote, error) {
+	seen := map[idstore.HTTPSRemote]bool{}
+	var conflicts []idstore.HTTPSRemote
+	for _, dir := range worktreeDirs {
+		remotes, err := detectFn(ctx, gitClient, dir, host, account)
+		if err != nil {
+			return nil, err
+		}
+		for _, remote := range remotes {
+			if !seen[remote] {
+				seen[remote] = true
+				conflicts = append(conflicts, remote)
+			}
+		}
+	}
+	sort.Slice(conflicts, func(i, j int) bool {
+		if conflicts[i].Name != conflicts[j].Name {
+			return conflicts[i].Name < conflicts[j].Name
+		}
+		return conflicts[i].URL < conflicts[j].URL
+	})
+	return conflicts, nil
+}
+
+func formatHTTPSUsernameRefusalError(id idstore.Identity, remotes []idstore.HTTPSRemote) error {
+	var b strings.Builder
+	fmt.Fprintf(&b, "cannot bind repository for %s: HTTPS remote usernames differ from account %s:", id.Host, id.Account)
+	for _, remote := range remotes {
+		fmt.Fprintf(&b, "\n  - %s (%s)", remote.Name, remote.URL)
+	}
+	b.WriteString("\nRemove or update those remote URL usernames and retry. No configuration was modified.")
+	return errors.New(b.String())
+}
+
 func detectSSHAcrossWorktrees(
 	ctx context.Context,
 	detectFn func(context.Context, *git.Client, string, string) ([]idstore.SSHRemote, error),
@@ -430,6 +518,13 @@ func sanitizeCredentialKey(key string) string {
 		sanitized = strings.TrimPrefix(sanitized, "https://")
 	}
 	return "credential." + sanitized + "." + attr
+}
+
+func sshRemoteRefusal(id idstore.Identity, autoCreate bool, remotes []idstore.SSHRemote) error {
+	if len(remotes) == 0 {
+		return nil
+	}
+	return formatSSHRefusalError(id.Host, remotes)
 }
 
 func formatSSHRefusalError(host string, remotes []idstore.SSHRemote) error {

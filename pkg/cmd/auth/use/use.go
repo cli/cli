@@ -22,17 +22,18 @@ type usePrompter interface {
 
 // UseOptions holds flags and dependencies for `gh auth use`.
 type UseOptions struct {
-	IO               *iostreams.IOStreams
-	Config           func() (gh.Config, error)
-	GitClient        *git.Client
-	Store            *idstore.Store
-	Prompter         usePrompter
-	Cwd              func() (string, error)
-	RepoRemoteHosts  func(context.Context, *git.Client, string) ([]string, error)
-	DetectSSHRemotes func(context.Context, *git.Client, string, string) ([]idstore.SSHRemote, error)
-	InspectHelpers   func(context.Context, *idstore.Store, *git.Client, idstore.InspectOptions) (idstore.HelperReport, error)
-	Exporter         cmdutil.Exporter
-	Context          context.Context
+	IO                   *iostreams.IOStreams
+	Config               func() (gh.Config, error)
+	GitClient            *git.Client
+	Store                *idstore.Store
+	Prompter             usePrompter
+	Cwd                  func() (string, error)
+	RepoRemoteHosts      func(context.Context, *git.Client, string) ([]string, error)
+	DetectSSHRemotes     func(context.Context, *git.Client, string, string) ([]idstore.SSHRemote, error)
+	DetectHTTPSConflicts func(context.Context, *git.Client, string, string, string) ([]idstore.HTTPSRemote, error)
+	InspectHelpers       func(context.Context, *idstore.Store, *git.Client, idstore.InspectOptions) (idstore.HelperReport, error)
+	Exporter             cmdutil.Exporter
+	Context              context.Context
 
 	Target                      string
 	Directory                   string
@@ -67,7 +68,8 @@ func NewCmdUse(f *cmdutil.Factory, runF func(*UseOptions) error) *cobra.Command 
 		DetectSSHRemotes: func(ctx context.Context, gc *git.Client, dir, host string) ([]idstore.SSHRemote, error) {
 			return idstore.DetectSSHRemotes(ctx, gc, dir, host, ghssh.NewTranslator())
 		},
-		InspectHelpers: idstore.InspectCredentialHelpers,
+		DetectHTTPSConflicts: idstore.DetectHTTPSUsernameConflicts,
+		InspectHelpers:       idstore.InspectCredentialHelpers,
 	}
 
 	cmd := &cobra.Command{
@@ -81,14 +83,32 @@ func NewCmdUse(f *cmdutil.Factory, runF func(*UseOptions) error) *cobra.Command 
 			When a logged-in account name is given and no matching identity exists yet,
 			%[1]sgh%[1]s creates an identity with that name automatically before binding it.
 
+			Before binding a repository, %[1]sgh%[1]s checks HTTPS fetch and push URLs across
+			all its worktrees. A URL for the selected host that names another account
+			is refused without modifying configuration. URLs without a username,
+			matching usernames, and %[1]sx-access-token%[1]s are allowed.
+
+			After binding, %[1]sgh%[1]s supplies the bound account's username and matching
+			credential even if Git later requests another username. A logged-out
+			bound account still returns no credential.
+
 			Core HTTPS bindings apply to HTTPS remotes only. Repositories with SSH
 			remotes for the target host are refused without modifying configuration.
+			Directory bindings apply the same SSH checks to existing child repositories
+			and worktrees found by the bounded scan that would inherit the binding.
+			More specific repository and directory bindings for that host are skipped.
 
 			If an existing non-%[1]sgh%[1]s Git credential helper (such as macOS Keychain or
 			Git Credential Manager) is active for the host, %[1]sgh%[1]s warns and asks for
 			confirmation before neutralizing it inside bound scopes only; unbound
-			repositories are left untouched. Pass %[1]s--override-git-credential-helper%[1]s
-			to acknowledge this non-interactively.
+			repositories are left untouched. Directory bindings always require consent
+			for current and future child repositories that inherit them, even when
+			no external helper is currently visible. Pass
+			%[1]s--override-git-credential-helper%[1]s to acknowledge this non-interactively.
+			Blocking Git configuration conflicts cannot be overridden.
+
+			Unsetting a binding leaves the global Git include unchanged while other
+			bindings remain. The final unset removes the managed include.
 
 			Use %[1]s--view%[1]s to show active bindings for the current directory, %[1]s--list%[1]s to
 			list all bindings, or %[1]s--unset%[1]s to remove a binding. With %[1]s--json%[1]s, both
@@ -166,7 +186,7 @@ func NewCmdUse(f *cmdutil.Factory, runF func(*UseOptions) error) *cobra.Command 
 	cmd.Flags().BoolVar(&opts.Unset, "unset", false, "Remove the identity binding for the current repository or --directory")
 	cmd.Flags().BoolVar(&opts.View, "view", false, "View active identity bindings for the current directory")
 	cmd.Flags().BoolVar(&opts.List, "list", false, "List all persistent identity bindings")
-	cmd.Flags().BoolVar(&opts.OverrideGitCredentialHelper, "override-git-credential-helper", false, "Acknowledge overriding existing external Git credential helpers for the host inside bound scopes (unbound repositories are not modified)")
+	cmd.Flags().BoolVar(&opts.OverrideGitCredentialHelper, "override-git-credential-helper", false, "Acknowledge Git credential helper overrides in bound scopes, including current and future inheriting repositories")
 	cmdutil.AddJSONFlags(cmd, &opts.Exporter, bindingJSONFields)
 
 	return cmd

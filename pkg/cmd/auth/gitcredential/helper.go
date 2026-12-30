@@ -139,20 +139,6 @@ func helperRun(opts *CredentialOptions) error {
 		!strings.EqualFold(wants["username"], tokenUser)
 
 	if hasBound {
-		// A persistent binding applies to this host: reject conflicting URL
-		// usernames (such as https://alice@host/... inside a bob-bound repo)
-		// and fail closed whenever the bound account has no usable credential.
-		urlUserConflictsWithBinding := wants["username"] != "" &&
-			!strings.EqualFold(wants["username"], tokenUser) &&
-			!strings.EqualFold(wants["username"], boundMatch.Account)
-		if urlUserConflictsWithBinding {
-			return failClosedError(opts.IO, fmt.Errorf(
-				"remote URL username conflicts with bound identity %q (%s account %s); update the remote URL or run `%s`",
-				boundMatch.Identity, boundMatch.Host, boundMatch.Account,
-				authresolve.FormatUnsetCommand(boundMatch.Source, boundMatch.ScopePath, boundMatch.Host),
-			))
-		}
-
 		// Resolve directly against boundMatch.Host so a subdomain binding
 		// (such as gist.github.com) never falls back to a parent host's credentials.
 		res, err = resolveDirectGitHost(ctx, opts.Resolver, boundMatch.Host)
@@ -268,8 +254,7 @@ func helperRun(opts *CredentialOptions) error {
 		return cmdutil.SilentError
 	}
 
-	allowTokenUserInBoundScope := hasBound && strings.EqualFold(wants["username"], tokenUser)
-	if !explicitOverride && !allowTokenUserInBoundScope && wants["username"] != "" && gotUser != tokenUser && !strings.EqualFold(wants["username"], gotUser) {
+	if !hasBound && !explicitOverride && wants["username"] != "" && gotUser != tokenUser && !strings.EqualFold(wants["username"], gotUser) {
 		return cmdutil.SilentError
 	}
 

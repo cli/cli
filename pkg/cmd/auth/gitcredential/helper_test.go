@@ -1135,7 +1135,7 @@ func Test_helperRun(t *testing.T) {
 			`),
 		},
 		{
-			name: "bound logged-out account with git username emits quit=true and actionable error",
+			name: "bound logged-out account refuses another requested username without falling back",
 			opts: CredentialOptions{
 				Operation: "get",
 			},
@@ -1162,7 +1162,7 @@ func Test_helperRun(t *testing.T) {
 			input: heredoc.Doc(`
 				protocol=https
 				host=github.com
-				username=bob
+				username=alice
 			`),
 			wantErr:    true,
 			wantStdout: "quit=true\n",
@@ -1236,7 +1236,7 @@ func Test_helperRun(t *testing.T) {
 			wantStderr: "identity \"corp\" binds this repository to corp.example account \"bob\", which is not logged in; run `gh auth login --hostname corp.example` or `gh auth use --unset --hostname corp.example`\n",
 		},
 		{
-			name: "conflicting URL username inside bound repo fails closed with quit=true",
+			name: "bound identity returns its own username and matching credential when Git requests another username",
 			opts: CredentialOptions{
 				Operation: "get",
 			},
@@ -1267,9 +1267,7 @@ func Test_helperRun(t *testing.T) {
 				host=github.com
 				username=ghp_SECRET_IN_URL
 			`),
-			wantErr:    true,
-			wantStdout: "quit=true\n",
-			wantStderr: "remote URL username conflicts with bound identity \"work\" (github.com account bob); update the remote URL or run `gh auth use --unset --hostname github.com`\n",
+			wantStdout: "protocol=https\nhost=github.com\nusername=bob\npassword=BOB_TOKEN\n",
 		},
 		{
 			name: "logged-out sole account on GHES host fails closed with quit=true",

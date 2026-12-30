@@ -716,7 +716,8 @@ func TestScopeProviderReadOnlyConfigDirWithLeftoverLock(t *testing.T) {
 	assert.Equal(t, authresolve.ScopeMatch{}, match)
 }
 
-func TestDiscoverChildRepoScopeDirsFindsNestedStandaloneRepos(t *testing.T) {
+func TestDiscoverChildRepoScopeDirs(t *testing.T) {
+	git.IsolateConfig(t)
 	gitPath, err := exec.LookPath("git")
 	if err != nil {
 		t.Skip("git not found in PATH")
@@ -724,19 +725,89 @@ func TestDiscoverChildRepoScopeDirsFindsNestedStandaloneRepos(t *testing.T) {
 
 	ctx := context.Background()
 	gc := &git.Client{GitPath: gitPath}
-	workDir := filepath.Join(t.TempDir(), "work")
-	outerRepo := filepath.Join(workDir, "outer")
-	nestedRepo := filepath.Join(outerRepo, "nested")
-	require.NoError(t, os.MkdirAll(nestedRepo, 0o755))
-	runGit(t, gitPath, outerRepo, "init", "-q")
-	runGit(t, gitPath, nestedRepo, "init", "-q")
+	t.Run("finds nested standalone repositories", func(t *testing.T) {
+		workDir := filepath.Join(t.TempDir(), "work")
+		outerRepo := filepath.Join(workDir, "outer")
+		nestedRepo := filepath.Join(outerRepo, "nested")
+		require.NoError(t, os.MkdirAll(nestedRepo, 0o755))
+		runGit(t, gitPath, outerRepo, "init", "-q")
+		runGit(t, gitPath, nestedRepo, "init", "-q")
 
-	discovery := DiscoverChildRepoScopeDirs(ctx, gc, workDir)
-	canonOuter, err := CanonicalizeFSPath(outerRepo)
-	require.NoError(t, err)
-	canonNested, err := CanonicalizeFSPath(nestedRepo)
-	require.NoError(t, err)
-	assert.Contains(t, discovery.ScopeDirs, canonOuter)
-	assert.Contains(t, discovery.ScopeDirs, canonNested)
-	assert.False(t, discovery.Partial)
+		discovery := DiscoverChildRepoScopeDirs(ctx, gc, workDir)
+		canonOuter, err := CanonicalizeFSPath(outerRepo)
+		require.NoError(t, err)
+		canonNested, err := CanonicalizeFSPath(nestedRepo)
+		require.NoError(t, err)
+		assert.Contains(t, discovery.ScopeDirs, canonOuter)
+		assert.Contains(t, discovery.ScopeDirs, canonNested)
+		assert.False(t, discovery.Partial)
+	})
+
+	tests := []struct {
+		name        string
+		setup       func(*testing.T, string)
+		wantPartial bool
+	}{
+		{name: "empty depth-limit leaf"},
+		{
+			name: "files-only depth-limit leaf",
+			setup: func(t *testing.T, leaf string) {
+				require.NoError(t, os.WriteFile(filepath.Join(leaf, "source.go"), []byte("package leaf\n"), 0o600))
+			},
+		},
+		{
+			name: "excluded-only depth-limit leaf",
+			setup: func(t *testing.T, leaf string) {
+				runGit(t, gitPath, leaf, "init", "-q")
+				for name := range skippedChildWalkDirs {
+					require.NoError(t, os.MkdirAll(filepath.Join(leaf, name), 0o755))
+				}
+			},
+		},
+		{
+			name: "symlink-only depth-limit leaf",
+			setup: func(t *testing.T, leaf string) {
+				if runtime.GOOS == "windows" {
+					t.Skip("symlink test requires Unix symlink permissions")
+				}
+				require.NoError(t, os.Symlink(t.TempDir(), filepath.Join(leaf, "outside")))
+			},
+		},
+		{
+			name: "eligible directory beyond depth limit",
+			setup: func(t *testing.T, leaf string) {
+				require.NoError(t, os.Mkdir(filepath.Join(leaf, "unsearched"), 0o755))
+			},
+			wantPartial: true,
+		},
+		{
+			name: "unreadable depth-limit leaf",
+			setup: func(t *testing.T, leaf string) {
+				if runtime.GOOS == "windows" {
+					t.Skip("Unix directory permissions are required")
+				}
+				require.NoError(t, os.Chmod(leaf, 0))
+				t.Cleanup(func() { _ = os.Chmod(leaf, 0o700) })
+				if _, err := os.ReadDir(leaf); err == nil {
+					t.Skip("directory remains readable with this user's permissions")
+				}
+			},
+			wantPartial: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			leaf := root
+			for range maxChildRepoWalkDepth {
+				leaf = filepath.Join(leaf, "level")
+			}
+			require.NoError(t, os.MkdirAll(leaf, 0o755))
+			if tt.setup != nil {
+				tt.setup(t, leaf)
+			}
+			discovery := DiscoverChildRepoScopeDirs(ctx, gc, root)
+			assert.Equal(t, tt.wantPartial, discovery.Partial)
+		})
+	}
 }
