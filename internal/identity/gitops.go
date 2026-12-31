@@ -129,8 +129,10 @@ func probeGitRepo(ctx context.Context, gitClient *git.Client, dir string) (rawRe
 	}
 
 	lines := splitPreservingEmpty(string(out))
-	if len(lines) < 3 {
-		return rawRepoRevParse{inRepo: false}, nil
+	if len(lines) < 3 || len(lines) > 4 || lines[0] == "" || lines[1] == "" ||
+		(lines[2] != "true" && lines[2] != "false") ||
+		(len(lines) == 4 && !filepath.IsAbs(lines[3])) {
+		return rawRepoRevParse{}, fmt.Errorf("unexpected `git rev-parse` output in %s", dir)
 	}
 
 	resolveRel := func(p string) (string, error) {
@@ -151,7 +153,7 @@ func probeGitRepo(ctx context.Context, gitClient *git.Client, dir string) (rawRe
 	if err != nil {
 		return rawRepoRevParse{}, err
 	}
-	isBare := strings.EqualFold(strings.TrimSpace(lines[2]), "true")
+	isBare := lines[2] == "true"
 	if !isBare && commonDir != "" && !isDotGitBase(commonDir) {
 		// Linked worktrees of a bare repository report --is-bare-repository=false
 		// even though their common repository config has core.bare=true.
@@ -160,8 +162,8 @@ func probeGitRepo(ctx context.Context, gitClient *git.Client, dir string) (rawRe
 		}
 	}
 	superproject := ""
-	if len(lines) >= 4 {
-		superproject = strings.TrimSpace(lines[3])
+	if len(lines) == 4 {
+		superproject = lines[3]
 	}
 	hasSuperproject := superproject != ""
 	isModuleSubmodule := isSubmoduleGitDir(commonDir) || isSubmoduleGitDir(gitDir)
@@ -172,7 +174,7 @@ func probeGitRepo(ctx context.Context, gitClient *git.Client, dir string) (rawRe
 	// bare-repository linked worktrees.
 	var mainRoot string
 	if !isBare && !isModuleSubmodule && isDotGitBase(commonDir) {
-		mainRoot = normalizeGitPath(isWindowsPlatform, filepath.Dir(commonDir))
+		mainRoot = normalizeGitPath(filepath.Dir(commonDir))
 	}
 
 	return rawRepoRevParse{
@@ -231,7 +233,7 @@ func ResolveRepoScope(ctx context.Context, gitClient *git.Client, dir string) (*
 	if probe.hasSuperproject || probe.isModuleSubmodule {
 		return nil, ErrSubmodule
 	}
-	if err := validateGitDirPath(isWindowsPlatform, probe.commonDir); err != nil {
+	if err := validateGitDirPath(probe.commonDir); err != nil {
 		return nil, err
 	}
 

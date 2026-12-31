@@ -5,11 +5,30 @@ package identity
 import (
 	"errors"
 	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 )
 
-const isWindowsPlatform = true
+const gitDirCondition = "gitdir/i:"
+
+func normalizeGitPath(path string) string {
+	cleaned := filepath.Clean(path)
+	volume := filepath.VolumeName(cleaned)
+	if len(volume) == 2 && volume[1] == ':' {
+		cleaned = strings.ToUpper(volume[:1]) + cleaned[1:]
+	}
+	return filepath.ToSlash(cleaned)
+}
+
+func compareGitPaths(a, b string) int {
+	return strings.Compare(strings.ToLower(a), strings.ToLower(b))
+}
+
+func validateScopePathPlatform(string) error {
+	return nil
+}
 
 const (
 	errSharingViolation syscall.Errno = 32
@@ -26,7 +45,7 @@ func CanonicalizeFSPath(p string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return normalizeWindowsPath(resolved), nil
+	return normalizeGitPath(resolved), nil
 }
 
 // renameAtomic renames tmpPath over targetPath with bounded retries for

@@ -471,11 +471,11 @@ func newIOStreams(cfg gh.Config, invokingAgent agents.AgentName) *iostreams.IOSt
 func executablePath(executableName string) string {
 	ghPath := os.Getenv("GH_PATH")
 	if ghPath != "" {
-		return ghPath
+		return normalizeExecutablePath(ghPath)
 	}
 
-	if strings.ContainsRune(executableName, os.PathSeparator) {
-		return executableName
+	if filepath.Base(executableName) != executableName || filepath.VolumeName(executableName) != "" {
+		return normalizeExecutablePath(executableName)
 	}
 
 	return executable(executableName)
@@ -506,10 +506,10 @@ func executable(fallback string) string {
 	base := filepath.Base(exe)
 	path := os.Getenv("PATH")
 	for _, dir := range filepath.SplitList(path) {
-		p, err := filepath.Abs(filepath.Join(dir, base))
-		if err != nil {
-			continue
+		if dir == "" {
+			dir = "."
 		}
+		p := normalizeExecutablePath(dir + string(filepath.Separator) + base)
 		f, err := os.Lstat(p)
 		if err != nil {
 			continue

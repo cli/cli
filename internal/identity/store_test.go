@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,42 +9,55 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/cli/cli/v2/git"
+	"github.com/cli/cli/v2/internal/run"
+	gitconfig "github.com/go-git/go-git/v5/plumbing/format/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestValidationAndGistHost(t *testing.T) {
 	t.Run("ValidateName", func(t *testing.T) {
-		for _, valid := range []string{"work", "personal-1", "a_b.c", "0work", "WorkAccount"} {
+		for _, valid := range []string{"work", "personal-1", "a_b.c", "0work", "WorkAccount", "alice@corp.com", "alice+work@corp.com", "a@@b++"} {
 			require.NoError(t, ValidateName(valid), "expected %q valid", valid)
 		}
-		for _, invalid := range []string{"", ".hidden", "-dash", "a/b", `a\b`, "a..b", "has space", "CON", "nul.txt", "COM1", "lpt9.cfg", "bad\nline"} {
+		for _, invalid := range []string{"", ".hidden", "-dash", "@alice", "+alice", "a/b", `a\b`, "a..b", "has space", "CON", "nul.txt", "COM1", "lpt9.cfg", "bad\nline", "álîçé", strings.Repeat("a", maxIdentityNameLen+1)} {
 			require.Error(t, ValidateName(invalid), "expected %q invalid", invalid)
 		}
 	})
 
 	t.Run("NormalizeHost", func(t *testing.T) {
-		got, err := NormalizeHost("GitHub.COM")
+		for input, expected := range map[string]string{
+			"GitHub.COM":          "github.com",
+			"garage.github.com":   "github.com",
+			"api.tenant.ghe.com":  "tenant.ghe.com",
+			"api.ghe.internal":    "api.ghe.internal",
+			"team_host.internal":  "team_host.internal",
+			"Gist.GitHub.Com":     "gist.github.com",
+			"gist.tenant.ghe.com": "gist.tenant.ghe.com",
+		} {
+			got, err := NormalizeHost(input)
+			require.NoError(t, err)
+			assert.Equal(t, expected, got)
+		}
+		trimmed, err := NormalizeHost(" garage.github.com ")
 		require.NoError(t, err)
-		assert.Equal(t, "github.com", got)
-
-		got, err = NormalizeHost("garage.github.com")
-		require.NoError(t, err)
-		assert.Equal(t, "garage.github.com", got)
-
-		for _, invalid := range []string{"", " ", "github.com/foo", "github.com:443", ".github.com", "a..b", "bad*host"} {
+		assert.Equal(t, "github.com", trimmed)
+		for _, invalid := range []string{"", " ", "github.com/foo", "github.com:443", ".github.com", "a..b", "bad*host", "bad#host", "bad%host", "host.", "host\nname"} {
 			_, err := NormalizeHost(invalid)
 			require.Error(t, err, "expected %q invalid", invalid)
 		}
 	})
 
 	t.Run("ValidateAccount", func(t *testing.T) {
-		require.NoError(t, ValidateAccount("alice-work"))
-		for _, invalid := range []string{"", " alice", "alice ", "bad user", "bad\nuser"} {
+		for _, valid := range []string{"alice-work", "_emu_user", "-leading", "trailing-", "two--hyphens", strings.Repeat("a", 100)} {
+			require.NoError(t, ValidateAccount(valid))
+		}
+		for _, invalid := range []string{"", " alice", "alice ", "bad user", "bad\nuser", "alice@example.com", "alice.name", "alice+work", "álîçé"} {
 			require.Error(t, ValidateAccount(invalid))
 		}
 	})
@@ -68,77 +82,76 @@ func TestValidationAndGistHost(t *testing.T) {
 	})
 }
 
-func TestPlatformFormattingUnixAndWindows(t *testing.T) {
+func TestPlatformFormatting(t *testing.T) {
 	t.Run("includeIf directive", func(t *testing.T) {
-		assert.Equal(t, "gitdir:/work/**/.git", formatIncludeIfDirective(false, "/work/**/.git"))
-		assert.Equal(t, "gitdir/i:C:/Work/**/.git", formatIncludeIfDirective(true, "C:/Work/**/.git"))
+		assert.Equal(t, gitDirCondition+"/work/**/.git", formatIncludeIfDirective("/work/**/.git"))
 	})
 
 	t.Run("helper command quoting", func(t *testing.T) {
-		assert.Equal(t, "!'/usr/local/bin/gh' auth git-credential", formatGitHelperCommand(false, "/usr/local/bin/gh"))
-		assert.Equal(t, `!'/opt/o'\''connor/gh' auth git-credential`, formatGitHelperCommand(false, "/opt/o'connor/gh"))
-		assert.Equal(t, "!'C:/Program Files/GitHub CLI/gh.exe' auth git-credential", formatGitHelperCommand(true, `C:\Program Files\GitHub CLI\gh.exe`))
-		assert.Equal(t, `!'C:/Users/O'\''Brien/gh.exe' auth git-credential`, formatGitHelperCommand(true, `C:\Users\O'Brien\gh.exe`))
+		assert.Equal(t, "!'/usr/local/bin/gh' auth git-credential", git.CredentialHelperCommand("/usr/local/bin/gh"))
+		assert.Equal(t, `!'/opt/o'\''connor/gh' auth git-credential`, git.CredentialHelperCommand("/opt/o'connor/gh"))
 	})
 
 	t.Run("path normalization and matching", func(t *testing.T) {
-		assert.Equal(t, "C:/Users/Alice/Work", normalizeWindowsPath(`c:\Users\Alice\Work\`))
-		assert.Equal(t, "C:/", normalizeWindowsPath(`c:\`))
-		assert.Equal(t, "//server/share/work", normalizeWindowsPath(`\\server\share\work\`))
-
-		assert.True(t, pathsEqual(true, `c:\Work\Repo`, `C:/work/repo/`))
-		assert.False(t, pathsEqual(false, `/Work/Repo`, `/work/repo`))
-
-		assert.True(t, pathIsWithin(false, "/work/team/app", "/work"))
-		assert.False(t, pathIsWithin(false, "/workspace/app", "/work"))
-		assert.True(t, pathIsWithin(true, `c:\WORK\App`, `C:/work`))
-		assert.False(t, pathIsWithin(true, `C:/workspace/app`, `C:/work`))
-		assert.True(t, pathIsWithin(false, "/any/path", "/"))
-		assert.True(t, pathIsWithin(true, "C:/any/path", "C:/"))
+		root := t.TempDir()
+		assert.True(t, pathsEqual(root, root+string(filepath.Separator)))
+		assert.True(t, pathIsWithin(filepath.Join(root, "team", "app"), root))
+		assert.False(t, pathIsWithin(root+"space", root))
 	})
 
 	t.Run("validateGitDirPath", func(t *testing.T) {
-		require.NoError(t, validateGitDirPath(false, "/Users/alice/work"))
-		require.Error(t, validateGitDirPath(false, `/Users/alice\work`))
-		require.Error(t, validateGitDirPath(false, "/Users/alice/w*rk"))
-		require.Error(t, validateGitDirPath(false, "/Users/alice/w?rk"))
-		require.Error(t, validateGitDirPath(false, "/Users/alice/[work]"))
-		require.Error(t, validateGitDirPath(false, "/Users/alice/bad\tdir"))
-		require.Error(t, validateGitDirPath(false, "/Users/alice/bad\x01dir"))
-		require.Error(t, validateGitDirPath(false, "/Users/alice/bad\x7fdir"))
+		require.NoError(t, validateGitDirPath("/Users/alice/work"))
+		require.Error(t, validateGitDirPath("/Users/alice/w*rk"))
+		require.Error(t, validateGitDirPath("/Users/alice/w?rk"))
+		require.Error(t, validateGitDirPath("/Users/alice/[work]"))
+		require.Error(t, validateGitDirPath("/Users/alice/bad\tdir"))
+		require.Error(t, validateGitDirPath("/Users/alice/bad\x01dir"))
+		require.Error(t, validateGitDirPath("/Users/alice/bad\x7fdir"))
 
-		require.NoError(t, validateGitDirPath(true, `C:\Users\Alice\work`))
-		require.Error(t, validateGitDirPath(true, `C:\Users\Alice\w*rk`))
-		require.Error(t, validateGitDirPath(true, "C:/Users/Alice/bad\tdir"))
 	})
 
-	t.Run("subsection escaping only escapes backslash and quote", func(t *testing.T) {
-		escaped := escapeGitConfigSubsection(`a\b"c`)
-		assert.Equal(t, `"a\\b\"c"`, escaped)
-		parsed, err := parseGitConfigSubsection(escaped)
+	t.Run("managed codec round trips with real Git", func(t *testing.T) {
+		git.IsolateConfig(t)
+		gitPath, err := exec.LookPath("git")
 		require.NoError(t, err)
-		assert.Equal(t, `a\b"c`, parsed)
-
-		// \t in a subsection must not be turned into a literal tab character.
-		parsedLiteral, err := parseGitConfigSubsection(`"a\tb"`)
+		subsection := `a\b"c`
+		values := []string{"", `back\slash`, `a"quote`, "tab\there", "new\nline", " #; ", "café", ""}
+		options := make(gitconfig.Options, 0, len(values))
+		for _, value := range values {
+			options = append(options, &gitconfig.Option{Key: "value", Value: value})
+		}
+		data, err := encodeManagedConfig(&gitconfig.Config{Sections: gitconfig.Sections{
+			configSubsection("example", subsection, options),
+		}})
 		require.NoError(t, err)
-		assert.Equal(t, "atb", parsedLiteral)
+		decoded, err := decodeManagedConfig(data)
+		require.NoError(t, err)
+		assert.Equal(t, values, decoded.Section("example").Subsection(subsection).OptionAll("value"))
+		configPath := filepath.Join(t.TempDir(), "managed.gitconfig")
+		require.NoError(t, os.WriteFile(configPath, data, 0o600))
+		cmd := exec.Command(gitPath, "config", "--file", configPath, "--null", "--get-all", "example."+subsection+".value")
+		out, err := cmd.Output()
+		require.NoError(t, err)
+		assert.Equal(t, values, strings.Split(string(bytes.TrimSuffix(out, []byte{0})), "\x00"))
+		for _, invalid := range []string{"bad\rvalue", "bad\x00value", "bad\bvalue", "bad\x7fvalue"} {
+			_, err := encodeManagedConfig(&gitconfig.Config{Sections: gitconfig.Sections{
+				configSubsection("example", "safe", gitconfig.Options{{Key: "value", Value: invalid}}),
+			}})
+			require.ErrorContains(t, err, "control characters")
+		}
 	})
 
 	t.Run("isGHHelperValue", func(t *testing.T) {
-		assert.True(t, isGHHelperValue(false, "!'/usr/local/bin/gh' auth git-credential"))
-		assert.True(t, isGHHelperValue(false, "!gh auth git-credential"))
-		assert.True(t, isGHHelperValue(true, `!'C:/Program Files/GitHub CLI/gh.exe' auth git-credential`))
-		assert.True(t, isGHHelperValue(true, `!"C:\Program Files\GitHub CLI\GH.EXE" auth git-credential`))
-		assert.True(t, isGHHelperValue(true, `!'C:/Users/O'\''Brien/gh.exe' auth git-credential`))
-		assert.False(t, isGHHelperValue(false, "!gh auth git-credential --help"))
-		assert.False(t, isGHHelperValue(false, "!gh auth git-credential && evil"))
-		assert.False(t, isGHHelperValue(false, "!gh auth git-credential;evil"))
-		assert.False(t, isGHHelperValue(false, "!gh auth git-credential # note"))
-		assert.False(t, isGHHelperValue(false, "!gh auth git-credential $(id)"))
-		assert.False(t, isGHHelperValue(false, "osxkeychain"))
-		assert.False(t, isGHHelperValue(true, "manager"))
-		assert.False(t, isGHHelperValue(false, "!git-credential-store"))
+		assert.True(t, git.IsCredentialHelper("!'/usr/local/bin/gh' auth git-credential"))
+		assert.True(t, git.IsCredentialHelper("!gh auth git-credential"))
+		assert.False(t, git.IsCredentialHelper("!gh auth git-credential --help"))
+		assert.False(t, git.IsCredentialHelper("!gh auth git-credential && evil"))
+		assert.False(t, git.IsCredentialHelper("!gh auth git-credential;evil"))
+		assert.False(t, git.IsCredentialHelper("!gh auth git-credential # note"))
+		assert.False(t, git.IsCredentialHelper("!gh auth git-credential $(id)"))
+		assert.False(t, git.IsCredentialHelper("osxkeychain"))
+		assert.False(t, git.IsCredentialHelper("manager"))
+		assert.False(t, git.IsCredentialHelper("!git-credential-store"))
 	})
 
 	t.Run("renderAuthConfig orders shallowest dir -> deepest dir -> repo and has no unscoped credentials", func(t *testing.T) {
@@ -147,22 +160,24 @@ func TestPlatformFormattingUnixAndWindows(t *testing.T) {
 			{Identity: "deep-id", Host: "github.com", Kind: ScopeDirectory, Path: "/work/team"},
 			{Identity: "root-id", Host: "github.com", Kind: ScopeDirectory, Path: "/work"},
 		}
-		rendered := string(renderAuthConfig(
-			false,
+		data, err := renderAuthConfig(
+
 			bindings,
 			func(host string) string { return "/cfg/credentials/" + host + ".gitconfig" },
 			func(name string) string { return "/cfg/identities/" + name + ".gitconfig" },
-		))
+		)
+		require.NoError(t, err)
+		rendered := string(data)
 		assert.NotContains(t, rendered, "[credential")
 		assert.NotContains(t, rendered, "--identity")
 
-		idxRoot := indexOf(t, rendered, `directory = "/work"`)
-		idxDeep := indexOf(t, rendered, `directory = "/work/team"`)
-		idxRepo := indexOf(t, rendered, `repository = "/work/team/app/.git"`)
+		idxRoot := indexOf(t, rendered, "directory = /work\n")
+		idxDeep := indexOf(t, rendered, "directory = /work/team\n")
+		idxRepo := indexOf(t, rendered, "repository = /work/team/app/.git\n")
 		assert.Less(t, idxRoot, idxDeep)
 		assert.Less(t, idxDeep, idxRepo)
 
-		parsed, err := parseAuthConfigBindings(false, []byte(rendered))
+		parsed, err := parseAuthConfigBindings([]byte(rendered))
 		require.NoError(t, err)
 		assert.Equal(t, []Binding{
 			{Identity: "root-id", Host: "github.com", Kind: ScopeDirectory, Path: "/work"},
@@ -172,17 +187,24 @@ func TestPlatformFormattingUnixAndWindows(t *testing.T) {
 	})
 
 	t.Run("renderCredentialConfig uses plain gh auth git-credential without --identity", func(t *testing.T) {
-		unixCred := string(renderCredentialConfig(false, "github.com", "/usr/local/bin/gh"))
+		data, err := renderCredentialConfig("github.com", "/usr/local/bin/gh")
+		require.NoError(t, err)
+		unixCred := string(data)
 		assert.Contains(t, unixCred, `[credential "https://github.com"]`)
 		assert.Contains(t, unixCred, `[credential "https://gist.github.com"]`)
-		assert.Contains(t, unixCred, "\thelper =\n")
-		assert.Contains(t, unixCred, `helper = "!'/usr/local/bin/gh' auth git-credential"`)
+		decoded, err := decodeManagedConfig(data)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"", "!'/usr/local/bin/gh' auth git-credential"}, decoded.Section("credential").Subsection("https://github.com").OptionAll("helper"))
 		assert.NotContains(t, unixCred, "--identity")
 
-		ghesCred := string(renderCredentialConfig(true, "ghe.internal", `C:\Program Files\GitHub CLI\gh.exe`))
+		ghesData, err := renderCredentialConfig("ghe.internal", "/usr/local/bin/gh")
+		require.NoError(t, err)
+		ghesCred := string(ghesData)
 		assert.Contains(t, ghesCred, `[credential "https://ghe.internal"]`)
 		assert.NotContains(t, ghesCred, "gist.ghe.internal")
-		assert.Contains(t, ghesCred, `helper = "!'C:/Program Files/GitHub CLI/gh.exe' auth git-credential"`)
+		decoded, err = decodeManagedConfig(ghesData)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"", git.CredentialHelperCommand("/usr/local/bin/gh")}, decoded.Section("credential").Subsection("https://ghe.internal").OptionAll("helper"))
 	})
 }
 
@@ -262,268 +284,6 @@ func TestCanonicalizeFSPathPhysicalAndCase(t *testing.T) {
 			assert.Equal(t, "WorkCase", filepath.Base(gotMixed))
 		}
 	}
-}
-
-func TestNormalizeGhPath(t *testing.T) {
-	t.Run("defaults empty and preserves dot-free, unresolvable, and Unix literal backslash/drive paths", func(t *testing.T) {
-		assert.Equal(t, "gh", normalizeGhPath(""))
-		assert.Equal(t, "/opt/homebrew/bin/gh", normalizeGhPath("/opt/homebrew/bin/gh"))
-		assert.Equal(t, `C:\Program Files\GitHub CLI\gh.exe`, normalizeGhPath(`C:\Program Files\GitHub CLI\gh.exe`))
-		assert.Equal(t, "/tmp/foo..bar/gh", normalizeGhPath("/tmp/foo..bar/gh"))
-
-		if runtime.GOOS != "windows" {
-			missingWithDots := filepath.Join(t.TempDir(), "no-such-dir") + "/../bin/gh"
-			assert.Equal(t, missingWithDots, normalizeGhPath(missingWithDots))
-
-			// On Unix, '\' is a valid filename character and "C:" is not a drive prefix.
-			assert.Equal(t, `/tmp/a\..\b/gh`, normalizeGhPath(`/tmp/a\..\b/gh`))
-			assert.Equal(t, `/tmp/C:../gh`, normalizeGhPath(`/tmp/C:../gh`))
-			assert.Equal(t, `C:../gh`, normalizeGhPath(`C:../gh`))
-			assert.Equal(t, `C:.\gh`, normalizeGhPath(`C:.\gh`))
-		}
-	})
-
-	t.Run("Windows normalization uses lexical abs and leaves malformed UNC/device paths untouched", func(t *testing.T) {
-		winVol := func(p string) string {
-			if len(p) >= 2 && p[1] == ':' && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) {
-				return p[:2]
-			}
-			// Valid UNC \\server\share (only when neither server nor share is "..").
-			if len(p) >= 2 && isWindowsPathSep(p[0]) && isWindowsPathSep(p[1]) {
-				rest := p[2:]
-				sepIdx := func(s string) int {
-					for i := 0; i < len(s); i++ {
-						if isWindowsPathSep(s[i]) {
-							return i
-						}
-					}
-					return -1
-				}
-				i1 := sepIdx(rest)
-				if i1 <= 0 {
-					return ""
-				}
-				host := rest[:i1]
-				if host == "." || host == "?" || host == ".." {
-					return ""
-				}
-				afterHost := rest[i1+1:]
-				i2 := sepIdx(afterHost)
-				share := afterHost
-				if i2 >= 0 {
-					share = afterHost[:i2]
-				}
-				if share == "" || share == ".." {
-					return ""
-				}
-				return p[:2+i1+1+len(share)]
-			}
-			return ""
-		}
-		winSplit := func(p string) (string, string) {
-			vol := winVol(p)
-			for i := len(p) - 1; i >= len(vol); i-- {
-				if isWindowsPathSep(p[i]) {
-					return p[:i+1], p[i+1:]
-				}
-			}
-			return vol, p[len(vol):]
-		}
-		winJoin := func(elems ...string) string {
-			out := ""
-			for _, e := range elems {
-				if out == "" {
-					out = e
-				} else if isWindowsPathSep(out[len(out)-1]) {
-					out += e
-				} else {
-					out += `\` + e
-				}
-			}
-			return out
-		}
-
-		// Malformed UNC and device paths must never reach abs or get mutated.
-		for _, malformed := range []string{
-			`\\..\gh.exe`,
-			`//../gh.exe`,
-			`\/..\gh.exe`,
-			`/\..\gh.exe`,
-			`\\.\..\gh.exe`,
-			`\??\..\gh.exe`,
-		} {
-			absCalled := false
-			got := normalizeWindowsGhPathWith(malformed, winVol, winSplit, func(string) (string, error) {
-				absCalled = true
-				return `C:\wrong`, nil
-			}, winJoin)
-			assert.Equal(t, malformed, got, "malformed path %q must remain unchanged", malformed)
-			assert.False(t, absCalled, "abs must not be called for malformed path %q", malformed)
-		}
-
-		// Dot-free Windows path skips abs completely.
-		absCalled := false
-		assert.Equal(t, `C:\Program Files\GitHub CLI\gh.exe`,
-			normalizeWindowsGhPathWith(`C:\Program Files\GitHub CLI\gh.exe`, winVol, winSplit, func(string) (string, error) {
-				absCalled = true
-				return "", nil
-			}, winJoin))
-		assert.False(t, absCalled)
-
-		// Valid Windows path with ".." resolves lexically via abs without dereferencing symlinks.
-		var gotAbsInput string
-		gotLexical := normalizeWindowsGhPathWith(`C:\work\link\..\gh.exe`, winVol, winSplit, func(d string) (string, error) {
-			gotAbsInput = d
-			return `C:\work`, nil
-		}, winJoin)
-		assert.Equal(t, `C:\work\link\..\`, gotAbsInput)
-		assert.Equal(t, `C:\work\gh.exe`, gotLexical)
-
-		// Valid UNC path with ".." resolves via abs.
-		gotUNC := normalizeWindowsGhPathWith(`\\server\share\a\..\bin\gh.exe`, winVol, winSplit, func(d string) (string, error) {
-			return `\\server\share\bin`, nil
-		}, winJoin)
-		assert.Equal(t, `\\server\share\bin\gh.exe`, gotUNC)
-
-		// Valid drive-relative path with ".." delegates to abs.
-		gotDriveRel := normalizeWindowsGhPathWith(`C:..\bin\gh.exe`, winVol, winSplit, func(d string) (string, error) {
-			assert.Equal(t, `C:..\bin\`, d)
-			return `C:\tools\bin`, nil
-		}, winJoin)
-		assert.Equal(t, `C:\tools\bin\gh.exe`, gotDriveRel)
-	})
-
-	t.Run("removes dot-dot segments from rendered credentials config so deleting origin repo keeps helper valid", func(t *testing.T) {
-		git.IsolateConfig(t)
-		tmp := t.TempDir()
-		var resolvedTmp string
-		var err error
-		if isWindowsPlatform {
-			resolvedTmp, err = filepath.Abs(tmp)
-		} else {
-			resolvedTmp, err = filepath.EvalSymlinks(tmp)
-		}
-		require.NoError(t, err)
-
-		repoA := filepath.Join(tmp, "repos", "repo-a")
-		binDir := filepath.Join(tmp, "gh-multi-account", "bin")
-		require.NoError(t, os.MkdirAll(repoA, 0o755))
-		require.NoError(t, os.MkdirAll(binDir, 0o755))
-		ghBin := filepath.Join(binDir, "gh")
-		require.NoError(t, os.WriteFile(ghBin, []byte("#!/bin/sh\n"), 0o755))
-
-		sep := string(filepath.Separator)
-		relDotDotGh := repoA + sep + ".." + sep + ".." + sep + "gh-multi-account" + sep + "bin" + sep + "gh"
-
-		cfgDir := filepath.Join(tmp, "gh-config")
-		globalGitCfg := filepath.Join(tmp, "global.gitconfig")
-		t.Setenv("GIT_CONFIG_GLOBAL", globalGitCfg)
-		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
-		store := NewStore(StoreOptions{
-			ConfigDir:       cfgDir,
-			GhPath:          relDotDotGh,
-			GitClient:       &git.Client{GhPath: relDotDotGh},
-			GlobalGitConfig: globalGitCfg,
-		})
-		store.globalIncludeUpdater = func(context.Context, string, bool) error { return nil }
-
-		wantGh := filepath.Join(resolvedTmp, "gh-multi-account", "bin", "gh")
-		assert.Equal(t, wantGh, store.ghPath)
-
-		_, err = store.CreateIdentityAndBind(context.Background(),
-			Identity{Name: "work", Host: "github.com", Account: "alice-work"},
-			Binding{Identity: "work", Host: "github.com", Kind: ScopeDirectory, Path: repoA},
-		)
-		require.NoError(t, err)
-
-		credBytes, err := os.ReadFile(store.CredentialPath("github.com"))
-		require.NoError(t, err)
-		credText := string(credBytes)
-		assert.NotContains(t, credText, "..")
-		assert.Contains(t, credText, filepath.ToSlash(wantGh))
-
-		// Deleting repo-a must leave the normalized helper path valid on disk.
-		require.NoError(t, os.RemoveAll(repoA))
-		_, err = os.Stat(store.ghPath)
-		require.NoError(t, err)
-	})
-
-	t.Run("preserves symlink semantics before dot-dot, after dot-dot, on dot-only paths, and on the gh binary itself", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("symlink test requires Unix symlink privileges")
-		}
-		tmp := t.TempDir()
-		resolvedTmp, err := filepath.EvalSymlinks(tmp)
-		require.NoError(t, err)
-
-		// 1. Symlink before "..": /work/link/../bin/gh where link -> /opt/tools/sub/dir
-		//    must resolve to /opt/tools/sub/bin/gh, NOT /work/bin/gh.
-		targetDir := filepath.Join(tmp, "opt", "tools", "sub", "dir")
-		realBinDir := filepath.Join(tmp, "opt", "tools", "sub", "bin")
-		decoyBinDir := filepath.Join(tmp, "work", "bin")
-		require.NoError(t, os.MkdirAll(targetDir, 0o755))
-		require.NoError(t, os.MkdirAll(realBinDir, 0o755))
-		require.NoError(t, os.MkdirAll(decoyBinDir, 0o755))
-		require.NoError(t, os.WriteFile(filepath.Join(realBinDir, "gh"), []byte("real"), 0o755))
-		require.NoError(t, os.WriteFile(filepath.Join(decoyBinDir, "gh"), []byte("decoy"), 0o755))
-
-		workLink := filepath.Join(tmp, "work", "link")
-		require.NoError(t, os.Symlink(targetDir, workLink))
-
-		viaSymlinkDotDot := workLink + "/../bin/gh"
-		gotViaSymlink := normalizeGhPath(viaSymlinkDotDot)
-		assert.Equal(t, filepath.Join(resolvedTmp, "opt", "tools", "sub", "bin", "gh"), gotViaSymlink)
-		assert.NotContains(t, gotViaSymlink, filepath.Join("work", "bin"))
-
-		// 2. Symlink on the gh binary itself with no ".." stays completely untouched.
-		homebrewBinDir := filepath.Join(tmp, "homebrew", "bin")
-		cellarBinDir := filepath.Join(tmp, "Cellar", "gh", "2.0", "bin")
-		require.NoError(t, os.MkdirAll(homebrewBinDir, 0o755))
-		require.NoError(t, os.MkdirAll(cellarBinDir, 0o755))
-		cellarGh := filepath.Join(cellarBinDir, "gh")
-		require.NoError(t, os.WriteFile(cellarGh, []byte("cellar"), 0o755))
-		homebrewGh := filepath.Join(homebrewBinDir, "gh")
-		require.NoError(t, os.Symlink(cellarGh, homebrewGh))
-
-		assert.Equal(t, homebrewGh, normalizeGhPath(homebrewGh))
-
-		// 3. Upgrade-stable directory symlink: homebrew/opt/gh -> Cellar/gh/2.0.
-		homebrewOptDir := filepath.Join(tmp, "homebrew", "opt")
-		require.NoError(t, os.MkdirAll(homebrewOptDir, 0o755))
-		optGhLink := filepath.Join(homebrewOptDir, "gh")
-		require.NoError(t, os.Symlink(filepath.Join(tmp, "Cellar", "gh", "2.0"), optGhLink))
-
-		// 3a. Directory symlink preserved on "."-only path (no EvalSymlinks).
-		dotOnlyOptGh := optGhLink + "/bin/./gh"
-		gotDotOnly := normalizeGhPath(dotOnlyOptGh)
-		assert.Equal(t, filepath.Join(optGhLink, "bin", "gh"), gotDotOnly)
-		assert.NotContains(t, gotDotOnly, "Cellar")
-		assert.NotContains(t, gotDotOnly, "/./")
-
-		// 3b. Directory symlink AFTER ".." preserved (EvalSymlinks runs only through last "..").
-		repoA := filepath.Join(tmp, "repos", "repo-a")
-		require.NoError(t, os.MkdirAll(repoA, 0o755))
-		viaDotDotToOptGh := repoA + "/../../homebrew/opt/gh/bin/gh"
-		gotOptGh := normalizeGhPath(viaDotDotToOptGh)
-		assert.Equal(t, filepath.Join(resolvedTmp, "homebrew", "opt", "gh", "bin", "gh"), gotOptGh)
-		assert.NotContains(t, gotOptGh, "Cellar")
-		assert.NotContains(t, gotOptGh, "..")
-
-		// 4. Symlink on the gh binary reached via ".." keeps .../homebrew/bin/gh (not Cellar).
-		viaDotDotToSymlinkBin := repoA + "/../../homebrew/bin/gh"
-		gotSymlinkBin := normalizeGhPath(viaDotDotToSymlinkBin)
-		assert.Equal(t, filepath.Join(resolvedTmp, "homebrew", "bin", "gh"), gotSymlinkBin)
-		assert.NotContains(t, gotSymlinkBin, "Cellar")
-		assert.NotContains(t, gotSymlinkBin, "..")
-
-		// 5. Relative path with ".." resolves physically through last ".." while keeping
-		//    directory and binary symlinks after it.
-		t.Chdir(repoA)
-		gotRelative := normalizeGhPath("../../homebrew/opt/gh/bin/./gh")
-		assert.Equal(t, filepath.Join(resolvedTmp, "homebrew", "opt", "gh", "bin", "gh"), gotRelative)
-		assert.NotContains(t, gotRelative, "Cellar")
-		assert.NotContains(t, gotRelative, "..")
-	})
 }
 
 func TestStoreIdentityAndBindingLifecycle(t *testing.T) {
@@ -719,6 +479,100 @@ func TestStoreGlobalIncludeOrderAndSymlinkPreservation(t *testing.T) {
 	for _, b := range bindings {
 		assert.NotEqual(t, filepath.Base(b.Path), "work4", "binding must roll back when global config lock is held")
 	}
+}
+
+func TestStoreGlobalIncludeGitEdits(t *testing.T) {
+	t.Run("Git quotes the owned include and exact removal preserves unrelated data", func(t *testing.T) {
+		store, tmp, global := newIsolatedTestStore(t)
+		gitPath, err := exec.LookPath("git")
+		require.NoError(t, err)
+		authPath := filepath.Join(tmp, "gh [meta]+(x)$", "auth.gitconfig")
+		require.NoError(t, os.MkdirAll(filepath.Dir(authPath), 0o700))
+		require.NoError(t, os.WriteFile(authPath, []byte("[alias]\n\towned = status\n"), 0o600))
+		authPath, err = CanonicalizeFSPath(authPath)
+		require.NoError(t, err)
+		other := authPath + ".backup"
+		require.NoError(t, os.WriteFile(filepath.FromSlash(other), []byte("[alias]\n\tother = status\n"), 0o600))
+		require.NoError(t, os.WriteFile(global, []byte("# Unrelated comment stays byte-for-byte\r\n[alias]\r\n\tkept = status\r\n"), 0o600))
+		runGit(t, gitPath, tmp, "config", "--file", global, "--add", "include.path", other)
+		runGit(t, gitPath, tmp, "config", "--file", global, "--add", "credential.helper", "external-helper")
+		before, err := os.ReadFile(global)
+		require.NoError(t, err)
+		_, err = store.updateGlobalInclude(t.Context(), authPath, true)
+		require.NoError(t, err)
+		added, err := os.ReadFile(global)
+		require.NoError(t, err)
+		assert.True(t, bytes.HasPrefix(added, before))
+		assert.Greater(t, bytes.LastIndex(added, []byte(authPath)), bytes.Index(added, []byte("external-helper")))
+		_, err = store.updateGlobalInclude(t.Context(), authPath, false)
+		require.NoError(t, err)
+		after, err := os.ReadFile(global)
+		require.NoError(t, err)
+		assert.Contains(t, string(after), "# Unrelated comment stays byte-for-byte")
+		assert.Contains(t, string(after), "external-helper")
+		assert.Equal(t, other, trimNewlines(runGit(t, gitPath, tmp, "config", "--file", global, "--get-all", "include.path")))
+	})
+
+	t.Run("failed Git addition leaves the real target unchanged and releases its lock", func(t *testing.T) {
+		store, _, global := newIsolatedTestStore(t)
+		original := []byte("# Keep this comment\n[alias]\n\tkept = status\n")
+		require.NoError(t, os.WriteFile(global, original, 0o600))
+		before, err := os.Stat(global)
+		require.NoError(t, err)
+		cs, restore := run.Stub()
+		defer restore(t)
+		cs.Register(`config --file .* --add include.path`, 1, "")
+		err = store.rewriteGlobalConfigFileLocked(t.Context(), global, nil, store.AuthConfigPath(), true)
+		require.ErrorContains(t, err, "adding owned global Git include")
+		after, err := os.ReadFile(global)
+		require.NoError(t, err)
+		assert.Equal(t, original, after)
+		info, err := os.Stat(global)
+		require.NoError(t, err)
+		assert.True(t, os.SameFile(before, info))
+		_, err = os.Stat(global + ".lock")
+		require.ErrorIs(t, err, os.ErrNotExist)
+	})
+
+	t.Run("a later global-file failure restores the earlier origin without losing its contents", func(t *testing.T) {
+		git.IsolateConfig(t)
+		tmp := t.TempDir()
+		t.Setenv("HOME", tmp)
+		t.Setenv("USERPROFILE", tmp)
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "xdg"))
+		old, existed := os.LookupEnv("GIT_CONFIG_GLOBAL")
+		require.NoError(t, os.Unsetenv("GIT_CONFIG_GLOBAL"))
+		t.Cleanup(func() {
+			if existed {
+				require.NoError(t, os.Setenv("GIT_CONFIG_GLOBAL", old))
+			} else {
+				require.NoError(t, os.Unsetenv("GIT_CONFIG_GLOBAL"))
+			}
+		})
+		gitPath, err := exec.LookPath("git")
+		require.NoError(t, err)
+		store := NewStore(StoreOptions{ConfigDir: filepath.Join(tmp, "gh"), GitClient: &git.Client{GitPath: gitPath}})
+		authPath, err := CanonicalizeFSPath(store.AuthConfigPath())
+		require.NoError(t, err)
+		xdg := filepath.Join(tmp, "xdg", "git", "config")
+		home := filepath.Join(tmp, ".gitconfig")
+		require.NoError(t, os.MkdirAll(filepath.Dir(xdg), 0o700))
+		require.NoError(t, os.WriteFile(xdg, []byte("# Preserve XDG comment\n[alias]\n\tunrelated = status\n"), 0o600))
+		runGit(t, gitPath, tmp, "config", "--file", xdg, "--add", "include.path", authPath)
+		homeBytes := []byte("# Preserve home comment\n[credential]\n\thelper = external-helper\n")
+		require.NoError(t, os.WriteFile(home, homeBytes, 0o600))
+		require.NoError(t, os.WriteFile(home+".lock", []byte("another Git writer"), 0o600))
+		_, err = store.updateGlobalInclude(t.Context(), authPath, true)
+		require.ErrorContains(t, err, ".lock already exists")
+		xdgBytes, err := os.ReadFile(xdg)
+		require.NoError(t, err)
+		assert.Contains(t, string(xdgBytes), "# Preserve XDG comment")
+		assert.Contains(t, string(xdgBytes), "unrelated = status")
+		assert.Contains(t, string(xdgBytes), authPath)
+		actualHome, err := os.ReadFile(home)
+		require.NoError(t, err)
+		assert.Equal(t, homeBytes, actualHome)
+	})
 }
 
 func TestStoreRollbackOnGlobalGitConfigFailure(t *testing.T) {

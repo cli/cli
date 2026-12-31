@@ -94,7 +94,7 @@ func InspectCredentialHelpers(ctx context.Context, store *Store, gitClient *git.
 		if err != nil {
 			return HelperReport{}, err
 		}
-		dirReport := classifyCredentialEntries(isWindowsPlatform, store, normHost, opts.Account, entries)
+		dirReport := classifyCredentialEntries(store, normHost, opts.Account, entries)
 		for _, b := range dirReport.Blocking {
 			if !seenBlocking[b] {
 				seenBlocking[b] = true
@@ -294,10 +294,10 @@ func isAuthIncludeEntry(store *Store, e gitConfigListEntry) bool {
 		return false
 	}
 	resolved := resolveIncludePath(filepath.Dir(e.origin), e.value)
-	return pathsEqual(isWindowsPlatform, resolved, authCanon)
+	return pathsEqual(resolved, authCanon)
 }
 
-func classifyCredentialEntries(isWindows bool, store *Store, targetHost, account string, entries []gitConfigListEntry) HelperReport {
+func classifyCredentialEntries(store *Store, targetHost, account string, entries []gitConfigListEntry) HelperReport {
 	hosts := []string{targetHost}
 	if gistHost, ok := GistCredentialHost(targetHost); ok {
 		hosts = append(hosts, gistHost)
@@ -307,7 +307,7 @@ func classifyCredentialEntries(isWindows bool, store *Store, targetHost, account
 	seenOverridable := map[HelperEntry]bool{}
 	var combined HelperReport
 	for _, h := range hosts {
-		r := classifyCredentialEntriesForHost(isWindows, store, h, account, entries)
+		r := classifyCredentialEntriesForHost(store, h, account, entries)
 		for _, b := range r.Blocking {
 			if !seenBlocking[b] {
 				seenBlocking[b] = true
@@ -333,7 +333,7 @@ func usernameConflicts(rawValue, account string) bool {
 	return account == "" || !strings.EqualFold(val, account)
 }
 
-func classifyCredentialEntriesForHost(isWindows bool, store *Store, host, account string, entries []gitConfigListEntry) HelperReport {
+func classifyCredentialEntriesForHost(store *Store, host, account string, entries []gitConfigListEntry) HelperReport {
 	var report HelperReport
 
 	sawManagedAuth := false
@@ -457,7 +457,7 @@ func classifyCredentialEntriesForHost(isWindows bool, store *Store, host, accoun
 			continue
 		}
 		for _, e := range pathHelpers[k] {
-			if isGHHelperValue(isWindows, e.value) {
+			if git.IsCredentialHelper(e.value) {
 				continue
 			}
 			report.Blocking = append(report.Blocking, HelperConflict{
@@ -504,7 +504,7 @@ func classifyCredentialEntriesForHost(isWindows bool, store *Store, host, accoun
 			}
 		} else {
 			for _, e := range postManagedGlobalHelpers {
-				if !isGHHelperValue(isWindows, e.value) {
+				if !git.IsCredentialHelper(e.value) {
 					report.Blocking = append(report.Blocking, HelperConflict{
 						Scope:  e.scope,
 						Origin: e.origin,
@@ -549,7 +549,7 @@ func classifyCredentialEntriesForHost(isWindows bool, store *Store, host, accoun
 			}
 		} else {
 			for _, e := range highHelperChain {
-				if !isGHHelperValue(isWindows, e.value) {
+				if !git.IsCredentialHelper(e.value) {
 					report.Blocking = append(report.Blocking, HelperConflict{
 						Scope:  e.scope,
 						Origin: e.origin,
@@ -575,7 +575,7 @@ func classifyCredentialEntriesForHost(isWindows bool, store *Store, host, accoun
 
 	// Remaining active non-gh helpers in system/global scope BEFORE auth.gitconfig are overridable.
 	for _, e := range preManagedGlobalHelpers {
-		if isGHHelperValue(isWindows, e.value) {
+		if git.IsCredentialHelper(e.value) {
 			continue
 		}
 		report.Overridable = append(report.Overridable, HelperEntry{
@@ -587,7 +587,7 @@ func classifyCredentialEntriesForHost(isWindows bool, store *Store, host, accoun
 	}
 	for _, k := range slices.Sorted(maps.Keys(preManagedPathHelpers)) {
 		for _, e := range preManagedPathHelpers[k] {
-			if isGHHelperValue(isWindows, e.value) {
+			if git.IsCredentialHelper(e.value) {
 				continue
 			}
 			report.Overridable = append(report.Overridable, HelperEntry{

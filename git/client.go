@@ -358,16 +358,14 @@ func (c *Client) WorktreePrune(ctx context.Context) error {
 // `git worktree list --porcelain -z`, safely preserving worktree paths that
 // contain newline characters.
 func parseWorktreesZ(output []byte) []Worktree {
-	if len(output) == 0 {
-		return nil
-	}
+	return parseWorktreeRecords(output, 0)
+}
+
+func parseWorktreeRecords(output []byte, separator byte) []Worktree {
 	var worktrees []Worktree
-	for record := range bytes.SplitSeq(output, []byte{0, 0}) {
+	for record := range bytes.SplitSeq(output, []byte{separator, separator}) {
 		var worktree Worktree
-		for rawLine := range bytes.SplitSeq(record, []byte{0}) {
-			if len(rawLine) == 0 {
-				continue
-			}
+		for rawLine := range bytes.SplitSeq(record, []byte{separator}) {
 			key, value, _ := strings.Cut(string(rawLine), " ")
 			switch key {
 			case "worktree":
@@ -391,28 +389,7 @@ func parseWorktreesZ(output []byte) []Worktree {
 // slice of Worktree. Each record begins with a "worktree <path>" line followed
 // by attribute lines.
 func parseWorktrees(output []byte) []Worktree {
-	var worktrees []Worktree
-	output = bytes.ReplaceAll(output, []byte("\r\n"), []byte("\n"))
-	for record := range strings.SplitSeq(string(output), "\n\n") {
-		var worktree Worktree
-		for line := range strings.SplitSeq(record, "\n") {
-			key, value, _ := strings.Cut(line, " ")
-			switch key {
-			case "worktree":
-				worktree.Path = value
-			case "branch":
-				worktree.Ref = value
-			case "prunable":
-				worktree.Prunable = true
-			case "bare":
-				worktree.Bare = true
-			}
-		}
-		if worktree.Path != "" {
-			worktrees = append(worktrees, worktree)
-		}
-	}
-	return worktrees
+	return parseWorktreeRecords(bytes.ReplaceAll(output, []byte("\r\n"), []byte("\n")), '\n')
 }
 
 func (c *Client) Config(ctx context.Context, name string) (string, error) {

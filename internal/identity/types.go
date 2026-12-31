@@ -3,10 +3,12 @@ package identity
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/cli/cli/v2/internal/ghinstance"
+	ghauth "github.com/cli/go-gh/v2/pkg/auth"
 )
 
 // ScopeKind identifies whether a persistent binding targets a directory tree or
@@ -73,6 +75,12 @@ var (
 
 const maxIdentityNameLen = 128
 
+var (
+	identityNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._@+-]*$`)
+	hostnamePattern     = regexp.MustCompile(`^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$`)
+	accountPattern      = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+)
+
 // windowsReservedNames cannot be used as file stems on Windows regardless of
 // extension (for example "CON.gitconfig").
 var windowsReservedNames = []string{
@@ -90,45 +98,35 @@ func ValidateName(name string) error {
 	if len(name) > maxIdentityNameLen {
 		return fmt.Errorf("identity name must be at most %d characters", maxIdentityNameLen)
 	}
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-		isAllowedPunct := c == '.' || c == '_' || c == '-'
-		if i == 0 && !isAlphaNum {
-			return fmt.Errorf("identity name %q must start with an ASCII letter or digit", name)
-		}
-		if !isAlphaNum && !isAllowedPunct {
-			return fmt.Errorf("identity name %q may contain only ASCII letters, digits, '.', '_', and '-'", name)
-		}
+	if !identityNamePattern.MatchString(name) {
+		return fmt.Errorf("identity name %q must start with an ASCII letter or digit and contain only ASCII letters, digits, '.', '_', '-', '@', and '+'", name)
 	}
 	if strings.Contains(name, "..") {
 		return fmt.Errorf("identity name %q cannot contain '..'", name)
 	}
 	stem, _, _ := strings.Cut(name, ".")
 	if slices.Contains(windowsReservedNames, strings.ToUpper(stem)) {
-		return fmt.Errorf("identity name %q is reserved on Windows", name)
+		return fmt.Errorf("identity name %q cannot be used because it is reserved on some platforms", name)
 	}
 	return nil
 }
 
-// NormalizeHost validates and lowercases a GitHub hostname.
+// NormalizeHost validates a binding hostname and applies gh's authentication
+// hostname normalization. Explicit gist hosts remain separate so independently
+// configured gist accounts cannot be conflated with their parent host.
 func NormalizeHost(host string) (string, error) {
 	trimmed := strings.TrimSpace(host)
 	if trimmed == "" {
 		return "", errors.New("hostname cannot be empty")
 	}
-	if strings.ContainsAny(trimmed, "/\\:*?[] \t\r\n\x00") {
+	if !hostnamePattern.MatchString(trimmed) {
 		return "", fmt.Errorf("invalid hostname %q", host)
 	}
-	if strings.HasPrefix(trimmed, ".") || strings.HasSuffix(trimmed, ".") || strings.Contains(trimmed, "..") {
-		return "", fmt.Errorf("invalid hostname %q", host)
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "gist.") {
+		return lower, nil
 	}
-	for i := 0; i < len(trimmed); i++ {
-		if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
-			return "", fmt.Errorf("invalid hostname %q", host)
-		}
-	}
-	return strings.ToLower(trimmed), nil
+	return ghauth.NormalizeHostname(lower), nil
 }
 
 // ValidateAccount checks that account is a non-empty GitHub login safe for
@@ -137,14 +135,8 @@ func ValidateAccount(account string) error {
 	if account == "" {
 		return errors.New("account login cannot be empty")
 	}
-	if strings.TrimSpace(account) != account {
-		return fmt.Errorf("account login %q cannot have leading or trailing whitespace", account)
-	}
-	for i := 0; i < len(account); i++ {
-		c := account[i]
-		if c <= 0x20 || c == 0x7f {
-			return fmt.Errorf("account login %q contains invalid characters", account)
-		}
+	if !accountPattern.MatchString(account) {
+		return fmt.Errorf("account login %q contains invalid characters", account)
 	}
 	return nil
 }

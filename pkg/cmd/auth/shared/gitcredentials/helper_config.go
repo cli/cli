@@ -3,12 +3,10 @@ package gitcredentials
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"strings"
 
 	"github.com/cli/cli/v2/git"
 	"github.com/cli/cli/v2/internal/ghinstance"
-	"github.com/google/shlex"
 )
 
 // A HelperConfig is used to configure and inspect the state of git credential helpers.
@@ -52,7 +50,7 @@ func (hc *HelperConfig) ConfigureOurs(hostname string) error {
 		configureCmd, err := hc.GitClient.Command(ctx,
 			"config", "--global", "--add",
 			credHelperKey,
-			fmt.Sprintf("!%s auth git-credential", shellQuote(hc.SelfExecutablePath)),
+			git.CredentialHelperCommand(hc.SelfExecutablePath),
 		)
 		if err != nil {
 			configErr = err
@@ -76,21 +74,7 @@ func (h Helper) IsConfigured() bool {
 
 // IsOurs returns true if the helper command is the GitHub CLI credential helper
 func (h Helper) IsOurs() bool {
-	// Git runs a helper value as a shell command if it starts with "!" or is an absolute path. Otherwise, it runs
-	// git-credential-<value>, which cannot be us.
-	cmdLine := h.Cmd
-	if strings.HasPrefix(cmdLine, "!") {
-		cmdLine = cmdLine[1:]
-	} else if !isGitAbsolutePath(cmdLine) {
-		return false
-	}
-
-	args, err := shlex.Split(cmdLine)
-	if err != nil || len(args) == 0 {
-		return false
-	}
-
-	return strings.TrimSuffix(filepath.Base(args[0]), ".exe") == "gh"
+	return git.IsCredentialHelper(h.Cmd)
 }
 
 // isGitAbsolutePath reports whether p is in a common absolute path form that git runs as a command line.
@@ -133,11 +117,4 @@ func (hc *HelperConfig) ConfiguredHelper(hostname string) (Helper, error) {
 func keyFor(hostname string) string {
 	host := strings.TrimSuffix(ghinstance.HostPrefix(hostname), "/")
 	return fmt.Sprintf("credential.%s.helper", host)
-}
-
-func shellQuote(s string) string {
-	if strings.ContainsAny(s, " $\\") {
-		return "'" + s + "'"
-	}
-	return s
 }

@@ -7,12 +7,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/cli/cli/v2/git"
 	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/cli/cli/v2/internal/config"
 	"github.com/cli/cli/v2/internal/gh"
+	"github.com/cli/cli/v2/internal/run"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -57,6 +59,58 @@ func TestScopeProviderZeroCostAndPrecedence(t *testing.T) {
 	if err != nil {
 		t.Skip("git not found in PATH")
 	}
+
+	t.Run("authentication host normalization across storage and lookup", func(t *testing.T) {
+		for raw, canonical := range map[string]string{
+			"www.github.com":      "github.com",
+			"api.tenant.ghe.com":  "tenant.ghe.com",
+			"api.ghe.internal":    "api.ghe.internal",
+			"gist.github.com":     "gist.github.com",
+			"gist.tenant.ghe.com": "gist.tenant.ghe.com",
+		} {
+			t.Run(raw, func(t *testing.T) {
+				store, tmp, _ := newIsolatedTestStore(t)
+				id, err := store.CreateIdentity(t.Context(), Identity{Name: "work", Host: raw, Account: "bob"})
+				require.NoError(t, err)
+				assert.Equal(t, canonical, id.Host)
+				scopePath := filepath.Join(tmp, "bound")
+				require.NoError(t, os.Mkdir(scopePath, 0o700))
+				if after, ok := strings.CutPrefix(raw, "gist."); ok {
+					parent := after
+					_, err := store.CreateIdentity(t.Context(), Identity{Name: "primary", Host: parent, Account: "alice"})
+					require.NoError(t, err)
+					require.NoError(t, store.SetBinding(t.Context(), Binding{
+						Identity: "primary", Host: parent, Kind: ScopeDirectory, Path: scopePath,
+					}))
+				}
+				savedCredentials := []byte("www.github.com:\n  user: saved-account\n")
+				hostsPath := filepath.Join(store.ConfigDir(), "hosts.yml")
+				require.NoError(t, os.WriteFile(hostsPath, savedCredentials, 0o600))
+				require.NoError(t, store.SetBinding(t.Context(), Binding{
+					Identity: "work", Host: raw, Kind: ScopeDirectory, Path: scopePath,
+				}))
+				provider := NewScopeProvider(store, &git.Client{GitPath: gitPath}, func() (string, error) {
+					return scopePath, nil
+				})
+				for _, host := range []string{raw, canonical} {
+					match, found, err := provider.ResolveScope(t.Context(), host)
+					require.NoError(t, err)
+					require.True(t, found)
+					assert.Equal(t, canonical, match.Host)
+					assert.Equal(t, "bob", match.Account)
+				}
+				if after, ok := strings.CutPrefix(raw, "gist."); ok {
+					match, found, err := provider.ResolveScope(t.Context(), after)
+					require.NoError(t, err)
+					require.True(t, found)
+					assert.Equal(t, "alice", match.Account)
+				}
+				actual, err := os.ReadFile(hostsPath)
+				require.NoError(t, err)
+				assert.Equal(t, savedCredentials, actual)
+			})
+		}
+	})
 
 	ctx := context.Background()
 	store, tmp, _ := newIsolatedTestStore(t)
@@ -287,6 +341,45 @@ func TestRepoScopeValidationAndSSHRemoteDetection(t *testing.T) {
 	if err != nil {
 		t.Skip("git not found in PATH")
 	}
+
+	t.Run("rev-parse records", func(t *testing.T) {
+		superproject := filepath.Join(t.TempDir(), "superproject")
+		for _, tt := range []struct {
+			name   string
+			output string
+			valid  bool
+			bare   bool
+			super  bool
+		}{
+			{name: "repository", output: ".git\n.git\nfalse\n", valid: true},
+			{name: "bare", output: ".git\n.git\ntrue\n", valid: true, bare: true},
+			{name: "submodule", output: ".git\n.git\nfalse\n" + superproject + "\n", valid: true, super: true},
+			{name: "CRLF", output: ".git\r\n.git\r\nfalse\r\n", valid: true},
+			{name: "too few fields", output: ".git\n.git\n"},
+			{name: "extra field", output: ".git\n.git\nfalse\n" + superproject + "\nextra\n"},
+			{name: "missing common directory", output: "\n.git\nfalse\n"},
+			{name: "missing Git directory", output: ".git\n\nfalse\n"},
+			{name: "invalid boolean", output: ".git\n.git\nFALSE\n"},
+			{name: "shifted path", output: "/repo/with\nnewline/.git\n/repo/.git\nfalse\n"},
+			{name: "relative superproject", output: ".git\n.git\nfalse\nrelative\n"},
+			{name: "empty fourth field", output: ".git\n.git\nfalse\n\n"},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				cs, restore := run.Stub()
+				defer restore(t)
+				cs.Register(`rev-parse --git-common-dir --git-dir --is-bare-repository --show-superproject-working-tree$`, 0, tt.output)
+				probe, err := probeGitRepo(t.Context(), &git.Client{GitPath: "git"}, t.TempDir())
+				if !tt.valid {
+					require.ErrorContains(t, err, "unexpected `git rev-parse` output")
+					return
+				}
+				require.NoError(t, err)
+				assert.True(t, probe.inRepo)
+				assert.Equal(t, tt.bare, probe.isBare)
+				assert.Equal(t, tt.super, probe.hasSuperproject)
+			})
+		}
+	})
 
 	ctx := context.Background()
 	git.IsolateConfig(t)

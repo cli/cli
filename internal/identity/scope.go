@@ -55,7 +55,7 @@ func (p *ScopeProvider) ResolveScope(ctx context.Context, host string) (authreso
 		return authresolve.ScopeMatch{}, false, nil //nolint:nilerr
 	}
 
-	snap, err := p.loadSnapshot(ctx)
+	snap, err := p.loadSnapshot()
 	if err != nil {
 		return authresolve.ScopeMatch{}, false, err
 	}
@@ -90,7 +90,7 @@ func (p *ScopeProvider) ResolveScope(ctx context.Context, host string) (authreso
 		// 1. Repository/worktree binding matches common Git directory.
 		for i := range hostBindings {
 			b := &hostBindings[i]
-			if b.Kind == ScopeRepository && pathsEqual(isWindowsPlatform, b.Path, probe.commonDir) {
+			if b.Kind == ScopeRepository && pathsEqual(b.Path, probe.commonDir) {
 				matched = b
 				source = authresolve.SourceBindingRepository
 				break
@@ -129,7 +129,7 @@ func (p *ScopeProvider) ResolveScope(ctx context.Context, host string) (authreso
 	}, true, nil
 }
 
-func (p *ScopeProvider) loadSnapshot(_ context.Context) (StoreSnapshot, error) {
+func (p *ScopeProvider) loadSnapshot() (StoreSnapshot, error) {
 	p.snapshotOnce.Do(func() {
 		p.snapshot, p.snapshotErr = p.store.LoadSnapshotReadOnly()
 	})
@@ -162,10 +162,10 @@ func matchDeepestDirectory(bindings []Binding, candidate string) *Binding {
 		if b.Kind != ScopeDirectory {
 			continue
 		}
-		if !pathIsWithin(isWindowsPlatform, candidate, b.Path) {
+		if !pathIsWithin(candidate, b.Path) {
 			continue
 		}
-		d := pathDepth(isWindowsPlatform, b.Path)
+		d := pathDepth(b.Path)
 		if best == nil || d > bestDepth {
 			best = b
 			bestDepth = d

@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/MakeNowJust/heredoc"
+	"github.com/cli/cli/v2/internal/run"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -2176,14 +2177,48 @@ func TestClientWorktreesListsRepositoryWorktrees(t *testing.T) {
 	}, worktrees)
 }
 
+func TestClientWorktreesFallback(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		exitCode int
+		fallback bool
+	}{
+		{name: "unsupported z falls back", exitCode: 129, fallback: true},
+		{name: "repository failure is returned", exitCode: 128},
+		{name: "other failure is returned", exitCode: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cs, restore := run.Stub()
+			defer restore(t)
+			cs.Register(`git worktree list --porcelain -z$`, tt.exitCode, "")
+			if tt.fallback {
+				cs.Register(`git worktree list --porcelain$`, 0, "worktree /repo/main\r\nbranch refs/heads/main\r\n")
+			}
+
+			client := Client{GitPath: "git"}
+			worktrees, err := client.Worktrees(t.Context())
+			if tt.fallback {
+				require.NoError(t, err)
+				assert.Equal(t, []Worktree{{Path: "/repo/main", Ref: "refs/heads/main"}}, worktrees)
+			} else {
+				var gitErr *GitError
+				require.ErrorAs(t, err, &gitErr)
+				assert.Equal(t, tt.exitCode, gitErr.ExitCode)
+			}
+		})
+	}
+}
+
 func TestParseWorktreesZ(t *testing.T) {
 	out := "worktree /repo/main\x00HEAD abc\x00branch refs/heads/main\x00\x00" +
 		"worktree /repo/wt\nline\x00HEAD def\x00branch refs/heads/feat\x00\x00" +
+		"worktree /repo/wt\r\nline\x00branch refs/heads/crlf\x00\x00" +
 		"worktree /repo/bare.git\x00bare\x00\x00"
 	got := parseWorktreesZ([]byte(out))
 	assert.Equal(t, []Worktree{
 		{Path: "/repo/main", Ref: "refs/heads/main"},
 		{Path: "/repo/wt\nline", Ref: "refs/heads/feat"},
+		{Path: "/repo/wt\r\nline", Ref: "refs/heads/crlf"},
 		{Path: "/repo/bare.git", Bare: true},
 	}, got)
 }

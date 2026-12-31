@@ -2,7 +2,10 @@ package gitcredentials_test
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/cli/cli/v2/git"
@@ -54,7 +57,28 @@ func TestSetsCorrectCommandInGitConfig(t *testing.T) {
 	require.NoError(t, err)
 	output, err := cmd.Output()
 	require.NoError(t, err)
-	require.Equal(t, "!/path/to/gh auth git-credential\n", string(output))
+	require.Equal(t, "!'/path/to/gh' auth git-credential\n", string(output))
+
+	t.Run("apostrophe path executes correctly through Git", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Unix shell fixture; native Windows formatting has separate coverage")
+		}
+		git.IsolateConfig(t)
+		root := t.TempDir()
+		executable := filepath.Join(root, "o'connor", "gh")
+		require.NoError(t, os.MkdirAll(filepath.Dir(executable), 0o700))
+		require.NoError(t, os.WriteFile(executable, []byte("#!/bin/sh\n[ \"$1\" = auth ] && [ \"$2\" = git-credential ] && [ \"$3\" = get ] || exit 97\nprintf 'username=fixture\\npassword=synthetic-fixture\\n'\n"), 0o700))
+		client := &git.Client{RepoDir: root}
+		helper := gitcredentials.HelperConfig{SelfExecutablePath: executable, GitClient: client}
+		require.NoError(t, helper.ConfigureOurs("example.invalid"))
+		client.Stdin = strings.NewReader("protocol=https\nhost=example.invalid\n\n")
+		command, err := client.Command(t.Context(), "credential", "fill")
+		require.NoError(t, err)
+		credential, err := command.Output()
+		require.NoError(t, err)
+		require.Contains(t, string(credential), "username=fixture\n")
+		require.Contains(t, string(credential), "password=synthetic-fixture\n")
+	})
 }
 
 func TestHelperIsOurs(t *testing.T) {
@@ -87,9 +111,13 @@ func TestHelperIsOurs(t *testing.T) {
 		},
 		{
 			name: "ours",
-			cmd:  "!/path/to/gh auth",
+			cmd:  "!/path/to/gh auth git-credential",
 			want: true,
 		},
+		{name: "incomplete command", cmd: "!gh auth", want: false},
+		{name: "custom shell command", cmd: "!gh auth git-credential; other", want: false},
+		{name: "extra arguments", cmd: "!gh auth git-credential --identity custom", want: false},
+		{name: "apostrophe in path", cmd: `!'/opt/o'\''connor/gh' auth git-credential`, want: true},
 		{
 			name:        "ours - Windows edition",
 			cmd:         `!'C:\Program Files\GitHub CLI\gh.exe' auth git-credential`,

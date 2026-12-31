@@ -68,185 +68,16 @@ func NewStore(opts StoreOptions) *Store {
 	if canon, err := CanonicalizeFSPath(cfgDir); err == nil {
 		cfgDir = filepath.FromSlash(canon)
 	}
+	ghPath := opts.GhPath
+	if ghPath == "" {
+		ghPath = "gh"
+	}
 	return &Store{
 		configDir:       cfgDir,
-		ghPath:          normalizeGhPath(opts.GhPath),
+		ghPath:          ghPath,
 		gitClient:       opts.GitClient,
 		globalGitConfig: opts.GlobalGitConfig,
 	}
-}
-
-// normalizeGhPath eliminates "." and ".." segments from ghPath's parent
-// directory without dereferencing symlinks on the final binary (or directory
-// symlinks after the last ".."). Paths without "." or ".." segments are
-// returned untouched so symlinks such as /opt/homebrew/bin/gh and test stubs
-// are preserved verbatim.
-func normalizeGhPath(ghPath string) string {
-	if ghPath == "" {
-		return "gh"
-	}
-	if isWindowsPlatform {
-		return normalizeWindowsGhPath(ghPath)
-	}
-	return normalizeUnixGhPath(ghPath)
-}
-
-func normalizeUnixGhPath(ghPath string) string {
-	hasDot, hasDotDot := scanUnixDotSegments(ghPath)
-	if !hasDot && !hasDotDot {
-		return ghPath
-	}
-	// Use filepath.Split instead of filepath.Dir so lexical filepath.Clean
-	// never collapses symlink/.. before EvalSymlinks runs.
-	dir, base := filepath.Split(ghPath)
-	if dir == "" || base == "" || base == "." || base == ".." {
-		return ghPath
-	}
-
-	dirHasDot, dirHasDotDot := scanUnixDotSegments(dir)
-	if !dirHasDot && !dirHasDotDot {
-		return ghPath
-	}
-
-	// If dir has only "." segments and no "..", clean lexically without
-	// EvalSymlinks so upgrade-stable directory symlinks (such as
-	// /opt/homebrew/opt/gh/bin/./gh) stay intact.
-	if !dirHasDotDot {
-		if !filepath.IsAbs(dir) {
-			wd, err := os.Getwd()
-			if err != nil {
-				return ghPath
-			}
-			dir = joinUnixWithoutClean(wd, dir)
-		}
-		return filepath.Join(filepath.Clean(dir), base)
-	}
-
-	// dir contains "..": split at the last ".." segment and run EvalSymlinks
-	// only on the prefix through that "..", preserving any directory symlinks
-	// after the last ".." as well as any symlink on base itself.
-	prefix, suffix := splitUnixAtLastDotDot(dir)
-	if !filepath.IsAbs(prefix) {
-		wd, err := os.Getwd()
-		if err != nil {
-			return ghPath
-		}
-		prefix = joinUnixWithoutClean(wd, prefix)
-	}
-	resolvedPrefix, err := filepath.EvalSymlinks(prefix)
-	if err != nil {
-		return ghPath
-	}
-	if !filepath.IsAbs(resolvedPrefix) {
-		absPrefix, absErr := filepath.Abs(resolvedPrefix)
-		if absErr != nil {
-			return ghPath
-		}
-		resolvedPrefix = absPrefix
-	}
-	parts := make([]string, 0, 2+len(suffix))
-	parts = append(parts, resolvedPrefix)
-	parts = append(parts, suffix...)
-	parts = append(parts, base)
-	return filepath.Join(parts...)
-}
-
-func joinUnixWithoutClean(wd, rel string) string {
-	if strings.HasSuffix(wd, "/") {
-		return wd + rel
-	}
-	return wd + "/" + rel
-}
-
-func scanUnixDotSegments(p string) (hasDot, hasDotDot bool) {
-	for seg := range strings.SplitSeq(p, "/") {
-		switch seg {
-		case ".":
-			hasDot = true
-		case "..":
-			hasDotDot = true
-		}
-	}
-	return hasDot, hasDotDot
-}
-
-func splitUnixAtLastDotDot(dir string) (prefix string, suffix []string) {
-	segs := strings.Split(dir, "/")
-	lastDotDot := -1
-	for i, seg := range segs {
-		if seg == ".." {
-			lastDotDot = i
-		}
-	}
-	if lastDotDot < 0 {
-		return dir, nil
-	}
-	prefix = strings.Join(segs[:lastDotDot+1], "/")
-	for _, seg := range segs[lastDotDot+1:] {
-		if seg != "" && seg != "." {
-			suffix = append(suffix, seg)
-		}
-	}
-	return prefix, suffix
-}
-
-// normalizeWindowsGhPath resolves "." and ".." segments lexically via
-// filepath.Abs (Win32 GetFullPathNameW), matching Windows path resolution
-// without dereferencing symlinks and leaving malformed UNC/device paths
-// untouched.
-func normalizeWindowsGhPath(ghPath string) string {
-	return normalizeWindowsGhPathWith(ghPath, filepath.VolumeName, filepath.Split, filepath.Abs, filepath.Join)
-}
-
-func normalizeWindowsGhPathWith(
-	ghPath string,
-	volumeName func(string) string,
-	split func(string) (string, string),
-	abs func(string) (string, error),
-	join func(...string) string,
-) string {
-	if !hasWindowsDotSegment(ghPath, volumeName(ghPath)) {
-		return ghPath
-	}
-	dir, base := split(ghPath)
-	if dir == "" || base == "" || base == "." || base == ".." {
-		return ghPath
-	}
-	if isMalformedWindowsUNCOrDevice(volumeName(dir), dir) {
-		return ghPath
-	}
-	absDir, err := abs(dir)
-	if err != nil {
-		return ghPath
-	}
-	return join(absDir, base)
-}
-
-func isWindowsPathSep(b byte) bool {
-	return b == '\\' || b == '/'
-}
-
-func isMalformedWindowsUNCOrDevice(vol, p string) bool {
-	if vol != "" {
-		return false
-	}
-	if len(p) >= 2 && isWindowsPathSep(p[0]) && isWindowsPathSep(p[1]) {
-		return true
-	}
-	if len(p) >= 3 && isWindowsPathSep(p[0]) && p[1] == '?' && p[2] == '?' && (len(p) == 3 || isWindowsPathSep(p[3])) {
-		return true
-	}
-	return false
-}
-
-func hasWindowsDotSegment(p, vol string) bool {
-	rest := strings.TrimPrefix(p, vol)
-	for seg := range strings.FieldsFuncSeq(rest, func(r rune) bool { return r == '/' || r == '\\' }) {
-		if seg == "." || seg == ".." {
-			return true
-		}
-	}
-	return false
 }
 
 // ConfigDir returns the root directory holding gh's managed Git config files.
@@ -273,7 +104,7 @@ func (s *Store) canonicalManagedPath(p string) string {
 	if canon, err := CanonicalizeFSPath(p); err == nil {
 		return canon
 	}
-	return normalizeGitPath(isWindowsPlatform, p)
+	return normalizeGitPath(p)
 }
 
 // lockPath anchors the advisory lock inside the canonical store directory so
@@ -320,13 +151,13 @@ func (s *Store) IsManagedOrigin(originFile string) bool {
 		return false
 	}
 	for _, p := range s.ManagedFilePaths() {
-		if pathsEqual(isWindowsPlatform, canonOrigin, p) {
+		if pathsEqual(canonOrigin, p) {
 			return true
 		}
 	}
 	for _, sub := range []string{identitiesSubdir, credentialsSubdir} {
 		if canonDir, err := CanonicalizeFSPath(filepath.Join(s.configDir, sub)); err == nil {
-			if pathIsWithin(isWindowsPlatform, canonOrigin, canonDir) {
+			if pathIsWithin(canonOrigin, canonDir) {
 				return true
 			}
 		}
@@ -385,7 +216,7 @@ func (s *Store) LoadSnapshotReadOnly() (StoreSnapshot, error) {
 			return StoreSnapshot{}, fmt.Errorf("reading %s: %w", authConfigFile, err)
 		}
 
-		bindings, err := parseAuthConfigBindings(isWindowsPlatform, before)
+		bindings, err := parseAuthConfigBindings(before)
 		if err != nil {
 			return StoreSnapshot{}, fmt.Errorf("parsing %s: %w", authConfigFile, err)
 		}
@@ -497,7 +328,7 @@ func (s *Store) ListBindings() ([]Binding, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading auth.gitconfig: %w", err)
 	}
-	return parseAuthConfigBindings(isWindowsPlatform, data)
+	return parseAuthConfigBindings(data)
 }
 
 // BindingsForIdentity returns all bindings currently referencing name.
@@ -531,7 +362,11 @@ func (s *Store) CreateIdentity(ctx context.Context, id Identity) (Identity, erro
 	if err := s.ensureIdentityDoesNotExist(normalized.Name); err != nil {
 		return Identity{}, err
 	}
-	if err := writeFileAtomic(s.IdentityPath(normalized.Name), renderIdentityConfig(normalized), 0o600); err != nil {
+	data, err := renderIdentityConfig(normalized)
+	if err != nil {
+		return Identity{}, err
+	}
+	if err := writeFileAtomic(s.IdentityPath(normalized.Name), data, 0o600); err != nil {
 		return Identity{}, fmt.Errorf("writing identity %q: %w", normalized.Name, err)
 	}
 	return normalized, nil
@@ -578,7 +413,11 @@ func (s *Store) CreateIdentityAndBind(ctx context.Context, id Identity, b Bindin
 	if err != nil {
 		return Identity{}, err
 	}
-	if err := writeFileAtomic(idPath, renderIdentityConfig(normalized), 0o600); err != nil {
+	data, err := renderIdentityConfig(normalized)
+	if err != nil {
+		return Identity{}, err
+	}
+	if err := writeFileAtomic(idPath, data, 0o600); err != nil {
 		return Identity{}, fmt.Errorf("writing identity %q: %w", normalized.Name, err)
 	}
 
@@ -617,7 +456,7 @@ func (s *Store) applyBindingLocked(ctx context.Context, id Identity, b Binding, 
 
 	next := make([]Binding, 0, len(bindings)+1)
 	for _, existing := range bindings {
-		if existing.Kind == b.Kind && existing.Host == host && pathsEqual(isWindowsPlatform, existing.Path, canonPath) {
+		if existing.Kind == b.Kind && existing.Host == host && pathsEqual(existing.Path, canonPath) {
 			continue
 		}
 		next = append(next, existing)
@@ -665,7 +504,7 @@ func (s *Store) UnsetBinding(ctx context.Context, kind ScopeKind, scopePath, hos
 	var kept, removed []Binding
 	for _, b := range bindings {
 		matchHost := normHost == "" || b.Host == normHost
-		if b.Kind == kind && matchHost && pathsEqual(isWindowsPlatform, b.Path, canonPath) {
+		if b.Kind == kind && matchHost && pathsEqual(b.Path, canonPath) {
 			removed = append(removed, b)
 			continue
 		}
@@ -780,7 +619,10 @@ func (s *Store) commitBindingsWithRollbackLocked(ctx context.Context, next []Bin
 		if _, err := os.Stat(credPath); os.IsNotExist(err) {
 			snaps = append(snaps, fileSnapshot{path: credPath, existed: false})
 		}
-		data := renderCredentialConfig(isWindowsPlatform, host, s.ghPath)
+		data, err := renderCredentialConfig(host, s.ghPath)
+		if err != nil {
+			return nil, nil, errors.Join(err, restoreSnapshots(snaps))
+		}
 		if err := writeFileAtomic(credPath, data, 0o600); err != nil {
 			return nil, nil, errors.Join(fmt.Errorf("writing credential config for %s: %w", host, err), restoreSnapshots(snaps))
 		}
@@ -792,12 +634,15 @@ func (s *Store) commitBindingsWithRollbackLocked(ctx context.Context, next []Bin
 			return nil, nil, errors.Join(fmt.Errorf("removing auth.gitconfig: %w", err), restoreSnapshots(snaps))
 		}
 	} else {
-		authData := renderAuthConfig(
-			isWindowsPlatform,
+		authData, err := renderAuthConfig(
+
 			next,
 			func(host string) string { return s.canonicalManagedPath(s.CredentialPath(host)) },
 			func(name string) string { return s.canonicalManagedPath(s.IdentityPath(name)) },
 		)
+		if err != nil {
+			return nil, nil, errors.Join(err, restoreSnapshots(snaps))
+		}
 		if err := writeFileAtomic(s.AuthConfigPath(), authData, 0o600); err != nil {
 			return nil, nil, errors.Join(fmt.Errorf("writing auth.gitconfig: %w", err), restoreSnapshots(snaps))
 		}
@@ -864,7 +709,7 @@ func (s *Store) updateGlobalInclude(ctx context.Context, authPath string, presen
 
 	includeAlreadyLast := state.matchCount == 1 &&
 		state.exactSingleMatch &&
-		pathsEqual(isWindowsPlatform, state.singleMatchOrigin, canonTarget) &&
+		pathsEqual(state.singleMatchOrigin, canonTarget) &&
 		state.lastMatchIdx > state.lastTrailingOverrideIdx
 	if present && includeAlreadyLast {
 		return nil, nil
@@ -880,10 +725,11 @@ func (s *Store) updateGlobalInclude(ctx context.Context, authPath string, presen
 	}
 	var undoOps []globalUndoOp
 	runUndo := func() error {
+		recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lockTimeout)
+		defer cancel()
 		var errs []error
 		for _, op := range slices.Backward(undoOps) {
-
-			if err := s.rewriteGlobalConfigFileLocked(ctx, op.filePath, op.removeValues, authPath, op.appendInclude); err != nil {
+			if err := s.rewriteGlobalConfigFileLocked(recoveryCtx, op.filePath, op.removeValues, authPath, op.appendInclude); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -893,7 +739,7 @@ func (s *Store) updateGlobalInclude(ctx context.Context, authPath string, presen
 	// 1. Remove stale authPath includes from any OTHER global config file
 	// (for example $XDG_CONFIG_HOME/git/config when writing to ~/.gitconfig).
 	for _, origin := range slices.Sorted(maps.Keys(state.matchedByOrigin)) {
-		if pathsEqual(isWindowsPlatform, origin, canonTarget) {
+		if pathsEqual(origin, canonTarget) {
 			continue
 		}
 		originPath := filepath.FromSlash(origin)
@@ -1026,24 +872,24 @@ func (s *Store) rewriteGlobalConfigFileLocked(ctx context.Context, filePath stri
 		}
 	}
 
-	data = pruneEmptyTrailingIncludeHeader(data)
 	if appendInclude {
+		include, err := s.gitIncludeSection(ctx, parentDir, authPath)
+		if err != nil {
+			return err
+		}
 		lineEnding := "\n"
 		if bytes.Contains(data, []byte("\r\n")) {
 			lineEnding = "\r\n"
 		}
-		trimmed := bytes.TrimRight(data, "\r\n")
 		var buf bytes.Buffer
-		if len(trimmed) > 0 {
-			buf.Write(trimmed)
-			buf.WriteString(lineEnding)
+		buf.Write(data)
+		if len(data) > 0 {
+			if !bytes.HasSuffix(data, []byte("\n")) {
+				buf.WriteString(lineEnding)
+			}
 			buf.WriteString(lineEnding)
 		}
-		buf.WriteString("[include]")
-		buf.WriteString(lineEnding)
-		buf.WriteString("\tpath = ")
-		buf.WriteString(escapeGitConfigValue(authPath))
-		buf.WriteString(lineEnding)
+		buf.Write(bytes.ReplaceAll(include, []byte("\n"), []byte(lineEnding)))
 		data = buf.Bytes()
 	}
 
@@ -1064,29 +910,28 @@ func (s *Store) rewriteGlobalConfigFileLocked(ctx context.Context, filePath stri
 	return nil
 }
 
-// pruneEmptyTrailingIncludeHeader removes an empty `[include]` header left
-// behind at EOF after `git config --unset-all` unsets its only `path` line.
-func pruneEmptyTrailingIncludeHeader(data []byte) []byte {
-	trimmed := bytes.TrimRight(data, " \t\r\n")
-	if len(trimmed) == 0 {
-		return nil
+// gitIncludeSection lets Git quote the owned key without reusing a user's
+// earlier [include] section. The caller publishes it last under the target's
+// Git-compatible lock, together with Git's removal of old owned entries.
+func (s *Store) gitIncludeSection(ctx context.Context, parentDir, authPath string) ([]byte, error) {
+	file, err := os.CreateTemp(parentDir, ".gh-include-*")
+	if err != nil {
+		return nil, err
 	}
-	lineEnding := "\n"
-	if bytes.Contains(data, []byte("\r\n")) {
-		lineEnding = "\r\n"
+	path := file.Name()
+	defer func() { _ = os.Remove(path) }()
+	if err := file.Close(); err != nil {
+		return nil, err
 	}
-	lines := strings.Split(strings.ReplaceAll(string(trimmed), "\r\n", "\n"), "\n")
-	if len(lines) > 0 && strings.EqualFold(strings.TrimSpace(lines[len(lines)-1]), "[include]") {
-		lines = lines[:len(lines)-1]
-		for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
-			lines = lines[:len(lines)-1]
-		}
-		if len(lines) == 0 {
-			return nil
-		}
-		return []byte(strings.Join(lines, lineEnding) + lineEnding)
+	cmd, err := s.gitClient.Command(ctx, "config", "--file", path, "--add", "include.path", authPath)
+	if err != nil {
+		return nil, err
 	}
-	return data
+	setGitEnglishLocale(cmd)
+	if _, err := cmd.Output(); err != nil {
+		return nil, fmt.Errorf("adding owned global Git include: %w", err)
+	}
+	return os.ReadFile(path)
 }
 
 type globalIncludeState struct {
@@ -1100,7 +945,7 @@ type globalIncludeState struct {
 
 func (g globalIncludeState) matchesForOrigin(canonOrigin string) []string {
 	for origin, vals := range g.matchedByOrigin {
-		if pathsEqual(isWindowsPlatform, origin, canonOrigin) {
+		if pathsEqual(origin, canonOrigin) {
 			return vals
 		}
 	}
@@ -1161,7 +1006,7 @@ func (s *Store) inspectGlobalIncludeState(ctx context.Context, authPath string) 
 		isAuthMatch := false
 		if lowerKey == "include.path" {
 			resolved := resolveIncludePath(filepath.Dir(originFile), val)
-			if pathsEqual(isWindowsPlatform, resolved, authPath) {
+			if pathsEqual(resolved, authPath) {
 				isAuthMatch = true
 				state.matchedByOrigin[canonOrigin] = append(state.matchedByOrigin[canonOrigin], val)
 				state.matchCount++
@@ -1202,6 +1047,8 @@ func (s *Store) resolveWritableGlobalConfigPath() (string, error) {
 	homeCfg := filepath.Join(home, ".gitconfig")
 	if _, err := os.Stat(homeCfg); err == nil {
 		return homeCfg, nil
+	} else if !os.IsNotExist(err) {
+		return "", err
 	}
 	xdgBase := os.Getenv("XDG_CONFIG_HOME")
 	if xdgBase == "" {
@@ -1210,6 +1057,8 @@ func (s *Store) resolveWritableGlobalConfigPath() (string, error) {
 	xdgCfg := filepath.Join(xdgBase, "git", "config")
 	if _, err := os.Stat(xdgCfg); err == nil {
 		return xdgCfg, nil
+	} else if !os.IsNotExist(err) {
+		return "", err
 	}
 	return homeCfg, nil
 }
@@ -1219,7 +1068,7 @@ func (s *Store) resolveWritableGlobalConfigPath() (string, error) {
 // "~/" against the user's home directory and resolving symlinks physically
 // before collapsing "..".
 func resolveIncludePath(baseDir, rawPath string) string {
-	p := strings.TrimSpace(rawPath)
+	p := rawPath
 	if p == "" {
 		return ""
 	}
@@ -1234,7 +1083,7 @@ func resolveIncludePath(baseDir, rawPath string) string {
 	if canon, err := CanonicalizeFSPath(p); err == nil {
 		return canon
 	}
-	return normalizeGitPath(isWindowsPlatform, p)
+	return normalizeGitPath(p)
 }
 
 func (s *Store) ensureIdentityDoesNotExist(name string) error {

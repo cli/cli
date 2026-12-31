@@ -116,7 +116,24 @@ func Test_executable_relative(t *testing.T) {
 }
 
 func TestExecutablePath(t *testing.T) {
-	override := strings.Join([]string{"C:", "cygwin64", "home", "gh.exe"}, string(os.PathSeparator))
-	t.Setenv("GH_PATH", override)
-	require.Equal(t, override, executablePath("gh"))
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, os.Mkdir(filepath.Join(tmp, "bin"), 0o700))
+	require.NoError(t, os.Mkdir(filepath.Join(tmp, "tools"), 0o700))
+	t.Chdir(tmp)
+	for _, tt := range []struct {
+		name     string
+		override string
+		argument string
+	}{
+		{name: "absolute override", override: filepath.Join(tmp, "bin", "gh"), argument: "gh"},
+		{name: "relative override", override: "bin/gh", argument: "gh"},
+		{name: "override with parent", override: "tools/../bin/gh", argument: "gh"},
+		{name: "relative invocation", argument: "./bin/gh"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("GH_PATH", tt.override)
+			require.Equal(t, filepath.Join(tmp, "bin", "gh"), executablePath(tt.argument))
+		})
+	}
 }

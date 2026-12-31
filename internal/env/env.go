@@ -7,6 +7,12 @@ import (
 	"strings"
 )
 
+// KeysEqual compares environment-variable names using the current platform's
+// case-sensitivity rules.
+func KeysEqual(a, b string) bool {
+	return envKeyEqual(runtime.GOOS == "windows", a, b)
+}
+
 // Merge returns a copy of base with entries replaced or appended from
 // overrides. Variable names are compared case-insensitively on Windows and
 // case-sensitively elsewhere.
