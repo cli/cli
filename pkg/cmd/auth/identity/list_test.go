@@ -199,6 +199,32 @@ func TestListRun(t *testing.T) {
 			wantStdout: "corp\tenterprise.internal\toctocat\t0\tlogged in\n",
 		},
 		{
+			name:    "GitHub alias filter selects the canonical host without conflating gist",
+			cliArgs: "--hostname API.GitHub.Com",
+			accounts: []testAccount{
+				{host: "github.com", user: "alice", active: true},
+				{host: "gist.github.com", user: "gist-user", active: true},
+			},
+			identities: []idstore.Identity{
+				{Name: "snippets", Host: "gist.github.com", Account: "gist-user"},
+				{Name: "work", Host: "github.com", Account: "alice"},
+			},
+			wantStdout: "work\tgithub.com\talice\t0\tlogged in\n",
+		},
+		{
+			name:    "explicit gist filter uses its separately configured account",
+			cliArgs: "--hostname Gist.GitHub.Com",
+			accounts: []testAccount{
+				{host: "github.com", user: "alice", active: true},
+				{host: "gist.github.com", user: "gist-user", active: true},
+			},
+			identities: []idstore.Identity{
+				{Name: "snippets", Host: "gist.github.com", Account: "gist-user"},
+				{Name: "work", Host: "github.com", Account: "alice"},
+			},
+			wantStdout: "snippets\tgist.github.com\tgist-user\t0\tlogged in\n",
+		},
+		{
 			name:    "json output includes all selected fields and bindings",
 			cliArgs: "--json name,host,account,loggedIn,configPath,bindings",
 			accounts: []testAccount{

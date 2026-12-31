@@ -613,7 +613,7 @@ func bindingsMatch(a, b []Binding) bool {
 		if a[i].Identity != b[i].Identity ||
 			a[i].Host != b[i].Host ||
 			a[i].Kind != b[i].Kind ||
-			!pathsEqual(isWindowsPlatform, a[i].Path, b[i].Path) {
+			!pathsEqual(a[i].Path, b[i].Path) {
 			return false
 		}
 	}

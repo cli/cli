@@ -549,9 +549,9 @@ func TestAccountFlagWiring(t *testing.T) {
 					require.NoError(t, rootCmd.Execute())
 					assert.Equal(t, authresolve.Selection{}, f.AccountResolver.Selection())
 
-					data, readErr := os.ReadFile(filepath.Join(os.Getenv("GH_CONFIG_DIR"), "identities", tc.idName+".gitconfig"))
+					created, readErr := f.IdentityStore.GetIdentity(tc.idName)
 					require.NoError(t, readErr)
-					assert.Contains(t, string(data), `account = "`+tc.wantAcc+`"`)
+					assert.Equal(t, tc.wantAcc, created.Account)
 				})
 			}
 
