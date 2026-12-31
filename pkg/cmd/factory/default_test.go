@@ -707,6 +707,7 @@ func TestFactoryNewWiresScopeProvider(t *testing.T) {
 		store := identity.NewStore(identity.StoreOptions{
 			ConfigDir:       os.Getenv("GH_CONFIG_DIR"),
 			GhPath:          "gh",
+			GitClient:       &git.Client{},
 			GlobalGitConfig: globalGitCfg,
 		})
 		_, err = store.CreateIdentityAndBind(t.Context(),

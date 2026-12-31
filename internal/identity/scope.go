@@ -42,7 +42,7 @@ func NewScopeProvider(store *Store, gitClient *git.Client, cwdFunc func() (strin
 // BoundHosts returns the sorted unique hostnames present in the cached
 // read-only snapshot of auth.gitconfig.
 func (p *ScopeProvider) BoundHosts(ctx context.Context) ([]string, error) {
-	snap, err := p.loadSnapshot(ctx)
+	snap, err := p.loadSnapshot()
 	if err != nil {
 		return nil, err
 	}
@@ -152,7 +152,7 @@ func HasMoreSpecificBinding(ctx context.Context, gitClient *git.Client, bindings
 	if src == authresolve.SourceBindingRepository {
 		return true
 	}
-	return pathDepth(isWindowsPlatform, matched.Path) > pathDepth(isWindowsPlatform, dirScopePath)
+	return pathDepth(matched.Path) > pathDepth(dirScopePath)
 }
 
 func hasHostBinding(bindings []Binding, normHost string) bool {
@@ -174,7 +174,7 @@ func matchBinding(bindings []Binding, normHost, cwdCanon string, probe rawRepoRe
 		}
 		for i := range bindings {
 			b := &bindings[i]
-			if strings.EqualFold(b.Host, normHost) && b.Kind == ScopeRepository && pathsEqual(isWindowsPlatform, b.Path, probe.commonDir) {
+			if strings.EqualFold(b.Host, normHost) && b.Kind == ScopeRepository && pathsEqual(b.Path, probe.commonDir) {
 				return b, authresolve.SourceBindingRepository
 			}
 		}
