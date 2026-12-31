@@ -502,10 +502,10 @@ func hasMatchingHostBinding(snap StoreSnapshot, host, cwdCanon string, probe raw
 		if !strings.EqualFold(b.Host, host) {
 			continue
 		}
-		if b.Kind == ScopeRepository && probed && probe.inRepo && pathsEqual(isWindowsPlatform, b.Path, probe.commonDir) {
+		if b.Kind == ScopeRepository && probed && probe.inRepo && pathsEqual(b.Path, probe.commonDir) {
 			return true
 		}
-		if b.Kind == ScopeDirectory && candidate != "" && pathIsWithin(isWindowsPlatform, candidate, b.Path) {
+		if b.Kind == ScopeDirectory && candidate != "" && pathIsWithin(candidate, b.Path) {
 			return true
 		}
 	}
@@ -538,7 +538,7 @@ func buildExplainScope(cwdCanon string, probe rawRepoRevParse, probed bool) Expl
 		Kind:       string(ScopeRepository),
 		Path:       probe.commonDir,
 		Worktree:   probe.mainWorktreeRoot,
-		IsWorktree: !pathsEqual(isWindowsPlatform, probe.gitDir, probe.commonDir),
+		IsWorktree: !pathsEqual(probe.gitDir, probe.commonDir),
 		InRepo:     true,
 	}
 }
@@ -613,7 +613,7 @@ func evalRepositoryBindingLevel(
 		if b.Kind != ScopeRepository || !strings.EqualFold(b.Host, host) {
 			continue
 		}
-		if !pathsEqual(isWindowsPlatform, b.Path, probe.commonDir) {
+		if !pathsEqual(b.Path, probe.commonDir) {
 			continue
 		}
 		level.Present = true
@@ -654,7 +654,7 @@ func evalDirectoryBindingLevel(
 		if b.Kind != ScopeDirectory || !strings.EqualFold(b.Host, host) {
 			continue
 		}
-		if pathIsWithin(isWindowsPlatform, candidate, b.Path) {
+		if pathIsWithin(candidate, b.Path) {
 			matched = append(matched, b)
 		}
 	}
@@ -663,8 +663,8 @@ func evalDirectoryBindingLevel(
 	}
 
 	sort.Slice(matched, func(i, j int) bool {
-		di := pathDepth(isWindowsPlatform, matched[i].Path)
-		dj := pathDepth(isWindowsPlatform, matched[j].Path)
+		di := pathDepth(matched[i].Path)
+		dj := pathDepth(matched[j].Path)
 		if di != dj {
 			return di > dj
 		}
@@ -932,8 +932,8 @@ func inspectLiveGitProvenance(ctx context.Context, opts ExplainOptions, in liveG
 							Scope:  e.scope,
 							Origin: e.origin,
 							Key:    safeKey,
-							Value:  sanitizedExplainHelperValue(isWindowsPlatform, e.value),
-							IsGH:   isGHHelperValue(isWindowsPlatform, e.value),
+							Value:  sanitizedExplainHelperValue(e.value),
+							IsGH:   git.IsCredentialHelper(e.value),
 						},
 					})
 				}
@@ -947,8 +947,8 @@ func inspectLiveGitProvenance(ctx context.Context, opts ExplainOptions, in liveG
 					Scope:  e.scope,
 					Origin: e.origin,
 					Key:    safeKey,
-					Value:  sanitizedExplainHelperValue(isWindowsPlatform, e.value),
-					IsGH:   isGHHelperValue(isWindowsPlatform, e.value),
+					Value:  sanitizedExplainHelperValue(e.value),
+					IsGH:   git.IsCredentialHelper(e.value),
 				})
 			}
 		}
@@ -965,11 +965,11 @@ func inspectLiveGitProvenance(ctx context.Context, opts ExplainOptions, in liveG
 
 	// Collect live blocking conflicts when a persistent binding applies.
 	if in.hasBinding {
-		report := classifyCredentialEntries(isWindowsPlatform, store, host, in.boundAccount, entries)
+		report := classifyCredentialEntries(store, host, in.boundAccount, entries)
 		for _, b := range report.Blocking {
 			val := b.Value
 			if strings.HasSuffix(b.Key, ".helper") {
-				val = sanitizedExplainHelperValue(isWindowsPlatform, b.Value)
+				val = sanitizedExplainHelperValue(b.Value)
 			}
 			prov.BlockingConflicts = append(prov.BlockingConflicts, ExplainGitConflict{
 				Scope:  b.Scope,
@@ -1036,8 +1036,8 @@ func boundHTTPSRemoteUsernameWarnings(
 	return warnings
 }
 
-func sanitizedExplainHelperValue(isWindows bool, raw string) string {
-	if isGHHelperValue(isWindows, raw) {
+func sanitizedExplainHelperValue(raw string) string {
+	if git.IsCredentialHelper(raw) {
 		return "gh auth git-credential"
 	}
 	return FormatHelperDisplay(raw)
