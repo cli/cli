@@ -958,3 +958,48 @@ func Test_getSecretsFromOptions(t *testing.T) {
 func fakeRandom() io.Reader {
 	return bytes.NewReader(bytes.Repeat([]byte{5}, 32))
 }
+
+func TestNewCmdSetExplicitEmptyBody(t *testing.T) {
+	ios, _, _, _ := iostreams.Test()
+	f := &cmdutil.Factory{IOStreams: ios}
+
+	var gotOpts *SetOptions
+	cmd := NewCmdSet(f, func(opts *SetOptions) error {
+		gotOpts = opts
+		return nil
+	})
+	cmd.SetArgs([]string{"cool_secret", "--body", ""})
+	cmd.SetIn(&bytes.Buffer{})
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&bytes.Buffer{})
+
+	_, err := cmd.ExecuteC()
+	require.NoError(t, err)
+	require.NotNil(t, gotOpts)
+	assert.True(t, gotOpts.BodyProvided)
+	assert.Equal(t, "", gotOpts.Body)
+}
+
+func Test_getBodyRejectsEmptyStdin(t *testing.T) {
+	for _, stdin := range []string{"", "\n", "\r\n"} {
+		t.Run(fmt.Sprintf("stdin %q", stdin), func(t *testing.T) {
+			ios, in, _, _ := iostreams.Test()
+			ios.SetStdinTTY(false)
+			_, err := in.WriteString(stdin)
+			require.NoError(t, err)
+
+			body, err := getBody(&SetOptions{IO: ios})
+			require.EqualError(t, err, "no value given on standard input")
+			assert.Nil(t, body)
+		})
+	}
+}
+
+func Test_getBodyExplicitEmptyBody(t *testing.T) {
+	ios, _, _, _ := iostreams.Test()
+	ios.SetStdinTTY(false)
+
+	body, err := getBody(&SetOptions{IO: ios, Body: "", BodyProvided: true})
+	require.NoError(t, err)
+	assert.Equal(t, []byte{}, body)
+}
