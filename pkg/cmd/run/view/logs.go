@@ -250,11 +250,20 @@ func getJobNameForLogFilename(name string) string {
 	//  * Adding collision deduplicating numbers for jobs with the same name
 	//
 	// We are hesitant to duplicate all the server logic due to the fragility but it may be unavoidable. Currently, we:
-	// * Strip `/` which occur when composite action job names are constructed of the form `<JOB_NAME`> / <ACTION_NAME>`
+	// * Strip characters that aren't allowed in Windows/POSIX filenames and control chars (0x00-0x1f)
 	// * Truncate long job names
 	//
-	sanitizedJobName := strings.ReplaceAll(name, "/", "")
-	sanitizedJobName = strings.ReplaceAll(sanitizedJobName, ":", "")
+	sanitizedJobName := strings.Map(func(r rune) rune {
+		if r < 0x20 {
+			return -1
+		}
+		switch r {
+		case '"', '<', '>', '|', ':', '*', '?', '\\', '/':
+			return -1
+		default:
+			return r
+		}
+	}, name)
 	sanitizedJobName = truncateAsUTF16(sanitizedJobName, JOB_NAME_MAX_LENGTH)
 	return sanitizedJobName
 }
