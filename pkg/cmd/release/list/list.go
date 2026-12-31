@@ -105,7 +105,11 @@ func listRun(opts *ListOptions) error {
 		return opts.Exporter.Write(opts.IO, releases)
 	}
 
-	table := tableprinter.New(opts.IO, tableprinter.WithHeader("Title", "Type", "Tag name", "Published"))
+	headers := []string{"Title", "Type", "Tag name", "Published"}
+	if releaseFeatures.ImmutableReleases {
+		headers = []string{"Title", "Type", "Immutable", "Tag name", "Published"}
+	}
+	table := tableprinter.New(opts.IO, tableprinter.WithHeader(headers...))
 	cs := opts.IO.ColorScheme()
 	for _, rel := range releases {
 		title := text.RemoveExcessiveWhitespace(rel.Name)
@@ -127,6 +131,14 @@ func listRun(opts *ListOptions) error {
 			badgeColor = cs.Yellow
 		}
 		table.AddField(badge, tableprinter.WithColor(badgeColor))
+
+		if releaseFeatures.ImmutableReleases {
+			immutable := ""
+			if rel.IsImmutable {
+				immutable = "Immutable"
+			}
+			table.AddField(immutable, tableprinter.WithColor(cs.Cyan))
+		}
 
 		table.AddField(rel.TagName, tableprinter.WithTruncate(nil))
 

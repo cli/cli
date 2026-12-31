@@ -138,6 +138,9 @@ func renderReleaseTTY(io *iostreams.IOStreams, release *shared.Release) error {
 	} else if release.IsPrerelease {
 		fmt.Fprintf(w, "%s • ", cs.Yellow("Pre-release"))
 	}
+	if release.IsImmutable {
+		fmt.Fprintf(w, "%s • ", cs.Cyan("Immutable"))
+	}
 	if release.IsDraft {
 		fmt.Fprintln(w, cs.Mutedf("%s created this %s", release.Author.Login, text.FuzzyAgo(time.Now(), release.CreatedAt)))
 	} else {

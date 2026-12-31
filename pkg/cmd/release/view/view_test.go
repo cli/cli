@@ -144,7 +144,7 @@ func Test_viewRun(t *testing.T) {
 			},
 			wantStdout: heredoc.Doc(`
 				v1.2.3
-				MonaLisa released this about 1 day ago
+				Immutable • MonaLisa released this about 1 day ago
 				
 				                                                                              
 				  • Fixed bugs                                                                
@@ -169,7 +169,7 @@ func Test_viewRun(t *testing.T) {
 			},
 			wantStdout: heredoc.Doc(`
 				v1.2.3
-				MonaLisa released this about 1 day ago
+				Immutable • MonaLisa released this about 1 day ago
 
 				                                                                              
 				  • Fixed bugs                                                                

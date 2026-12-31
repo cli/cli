@@ -276,11 +276,11 @@ func Test_listRun(t *testing.T) {
 			},
 			httpStubs: httpStubs(oneDayAgo),
 			wantStdout: heredoc.Doc(`
-				TITLE                  TYPE         TAG NAME      PUBLISHED
-				v1.1.0                 Draft        v1.1.0        about 1 day ago
-				The big 1.0            Latest       v1.0.0        about 1 day ago
-				1.0 release candidate  Pre-release  v1.0.0-pre.2  about 1 day ago
-				New features                        v0.9.2        about 1 day ago
+				TITLE                  TYPE         IMMUTABLE  TAG NAME      PUBLISHED
+				v1.1.0                 Draft                   v1.1.0        about 1 day ago
+				The big 1.0            Latest                  v1.0.0        about 1 day ago
+				1.0 release candidate  Pre-release  Immutable  v1.0.0-pre.2  about 1 day ago
+				New features                        Immutable  v0.9.2        about 1 day ago
 			`),
 			wantStderr: ``,
 		},
@@ -311,10 +311,10 @@ func Test_listRun(t *testing.T) {
 			},
 			httpStubs: httpStubs(frozenTime),
 			wantStdout: heredoc.Doc(`
-				v1.1.0	Draft	v1.1.0	2020-08-31T15:44:24+02:00
-				The big 1.0	Latest	v1.0.0	2020-08-31T15:44:24+02:00
-				1.0 release candidate	Pre-release	v1.0.0-pre.2	2020-08-31T15:44:24+02:00
-				New features		v0.9.2	2020-08-31T15:44:24+02:00
+				v1.1.0	Draft		v1.1.0	2020-08-31T15:44:24+02:00
+				The big 1.0	Latest		v1.0.0	2020-08-31T15:44:24+02:00
+				1.0 release candidate	Pre-release	Immutable	v1.0.0-pre.2	2020-08-31T15:44:24+02:00
+				New features		Immutable	v0.9.2	2020-08-31T15:44:24+02:00
 			`),
 			wantStderr: ``,
 		},
