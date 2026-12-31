@@ -428,6 +428,25 @@ func TestGetZipLogMap(t *testing.T) {
 			},
 		},
 		{
+			name: "job name with invalid filename characters matches sanitized archive entry",
+			job: shared.Job{
+				ID:   123,
+				Name: `job "a" <b> | c * d ? e \ f : g / h` + "\t",
+				Steps: []shared.Step{{
+					Name:   "step one",
+					Number: 1,
+				}},
+			},
+			zipReader: createZipReader(t, map[string]string{
+				"0_job a b  c  d  e  f  g  h.txt":          "job log",
+				"job a b  c  d  e  f  g  h/1_step one.txt": "step one log",
+			}),
+			wantJobLog: "job log",
+			wantStepLogs: []any{
+				"step one log",
+			},
+		},
+		{
 			name: "job name with really long name (over the ZIP limit)",
 			job: shared.Job{
 				ID:   123,
