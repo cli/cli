@@ -11,6 +11,7 @@ import (
 )
 
 const gitDirCondition = "gitdir:"
+const isWindowsPlatform = false
 
 func normalizeGitPath(path string) string {
 	return filepath.Clean(path)

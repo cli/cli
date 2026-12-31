@@ -128,7 +128,7 @@ func TestGitSSHRun(t *testing.T) {
 	_, err = cfg.Authentication().Login("github.com", "bob", "BOB_TOK", "ssh", false)
 	require.NoError(t, err)
 
-	customWrapper := filepath.ToSlash(filepath.Join(tmp, "secret", "custom-wrapper"))
+	customWrapper := filepath.ToSlash(filepath.Join(tmp, "secret", "custom wrapper's"))
 	quotedCustomWrapper := "'" + strings.ReplaceAll(customWrapper, "'", `'\''`) + "'"
 
 	tests := []struct {
@@ -172,6 +172,14 @@ func TestGitSSHRun(t *testing.T) {
 			wantExe:      "ssh",
 			wantExecArgs: []string{"git@github-work", "git-upload-pack 'acme/app.git'"},
 			wantExitCode: 42,
+		},
+		{
+			name:         "preserves quoted SSH executable paths and prefix arguments",
+			cwd:          boundRepo,
+			args:         []string{"git@github.com", "git-upload-pack 'acme/app.git'"},
+			env:          map[string]string{identity.EnvIdentitySSHCommand: quotedCustomWrapper + " -F 'ssh config'"},
+			wantExe:      customWrapper,
+			wantExecArgs: []string{"-F", "ssh config", "git@github-work", "git-upload-pack 'acme/app.git'"},
 		},
 		{
 			name:       "sanitizes unrecognized executable name in start error",

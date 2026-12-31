@@ -247,7 +247,7 @@ func (p *ScopeProvider) repoFetchRemoteURLs(ctx context.Context, cwdCanon string
 	return p.fetchURLs, p.fetchURLsErr
 }
 
-func (p *ScopeProvider) loadSnapshot(_ context.Context) (StoreSnapshot, error) {
+func (p *ScopeProvider) loadSnapshot() (StoreSnapshot, error) {
 	p.snapshotOnce.Do(func() {
 		p.snapshot, p.snapshotErr = p.store.LoadSnapshotReadOnly()
 	})

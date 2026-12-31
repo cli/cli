@@ -15,6 +15,8 @@ import (
 
 	"github.com/cli/cli/v2/git"
 	"github.com/cli/cli/v2/internal/config"
+	"github.com/cli/cli/v2/internal/run"
+	gitconfig "github.com/go-git/go-git/v5/plumbing/format/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -169,7 +171,9 @@ func TestPlatformFormatting(t *testing.T) {
 			func(name string) string { return "/cfg/identities/attribution/" + name + ".gitconfig" },
 			"",
 			func(string) (Identity, bool) { return Identity{}, false },
-		))
+		)
+		require.NoError(t, err)
+		rendered := string(data)
 		assert.NotContains(t, rendered, "[credential")
 		assert.NotContains(t, rendered, "[core]")
 		assert.NotContains(t, rendered, "ssh.gitconfig")
@@ -2076,12 +2080,18 @@ func TestSSHHostStorageScopedRenderingAndInspect(t *testing.T) {
 	})
 
 	t.Run("renderSSHConfig and renderAuthConfig scope credentials/ssh.gitconfig strictly inside includeIf", func(t *testing.T) {
-		unixSSH := string(renderSSHConfig(false, "/usr/local/bin/gh"))
-		assert.Contains(t, unixSSH, "[core]\n\tsshCommand = \"'/usr/local/bin/gh' auth git-ssh\"\n")
-		assert.Contains(t, unixSSH, "[ssh]\n\tvariant = \"ssh\"\n")
+		unixData, err := renderSSHConfig(false, "/usr/local/bin/gh")
+		require.NoError(t, err)
+		unixConfig, err := decodeManagedConfig(unixData)
+		require.NoError(t, err)
+		assert.Equal(t, "'/usr/local/bin/gh' auth git-ssh", unixConfig.Section("core").Option("sshCommand"))
+		assert.Equal(t, "ssh", unixConfig.Section("ssh").Option("variant"))
 
-		winSSH := string(renderSSHConfig(true, `C:\Program Files\GitHub CLI\gh.exe`))
-		assert.Contains(t, winSSH, `sshCommand = "'C:/Program Files/GitHub CLI/gh.exe' auth git-ssh"`)
+		winData, err := renderSSHConfig(true, `C:\Program Files\GitHub CLI\gh.exe`)
+		require.NoError(t, err)
+		winConfig, err := decodeManagedConfig(winData)
+		require.NoError(t, err)
+		assert.Equal(t, "'C:/Program Files/GitHub CLI/gh.exe' auth git-ssh", winConfig.Section("core").Option("sshCommand"))
 
 		bindings := []Binding{
 			{Identity: "https-only", Host: "github.com", Kind: ScopeRepository, Path: "/work/https/.git"},
@@ -2095,8 +2105,8 @@ func TestSSHHostStorageScopedRenderingAndInspect(t *testing.T) {
 			"ssh-owner":   {Name: "ssh-owner", Host: "github.com", Account: "bob", SSHHost: "github-work"},
 			"https-owner": {Name: "https-owner", Host: "github.com", Account: "carol"},
 		}
-		rendered := string(renderAuthConfig(
-			false,
+		data, err := renderAuthConfig(
+
 			bindings,
 			func(host string) string { return "/cfg/credentials/" + host + ".gitconfig" },
 			func(host string) string { return "/cfg/credentials/owners/" + host + ".gitconfig" },
@@ -2104,7 +2114,9 @@ func TestSSHHostStorageScopedRenderingAndInspect(t *testing.T) {
 			func(name string) string { return "/cfg/identities/attribution/" + name + ".gitconfig" },
 			"/cfg/credentials/ssh/config.gitconfig",
 			func(name string) (Identity, bool) { id, ok := ids[name]; return id, ok },
-		))
+		)
+		require.NoError(t, err)
+		rendered := string(data)
 
 		assert.NotContains(t, rendered, "[core]")
 		assert.NotContains(t, rendered, "sshCommand")
@@ -2125,10 +2137,10 @@ func TestSSHHostStorageScopedRenderingAndInspect(t *testing.T) {
 		// https-owner must NOT emit SSH hasconfig patterns.
 		assert.NotContains(t, rendered, "hasconfig:remote.*.url:*@"+asciiCaseInsensitiveGlob("github.com")+":"+asciiCaseInsensitiveGlob("plain")+"/**")
 		// https-only repo block must NOT include credentials/ssh/config.gitconfig.
-		httpsBlockStart := indexOf(t, rendered, `[includeIf "gitdir:/work/https/.git"]`)
-		sshBlockStart := indexOf(t, rendered, `[includeIf "gitdir:/work/ssh/.git"]`)
+		httpsBlockStart := indexOf(t, rendered, `[includeIf "`+formatIncludeIfDirective("/work/https/.git")+`"]`)
+		sshBlockStart := indexOf(t, rendered, `[includeIf "`+formatIncludeIfDirective("/work/ssh/.git")+`"]`)
 		assert.NotContains(t, rendered[httpsBlockStart:sshBlockStart], "credentials/ssh/config.gitconfig")
-		assert.Contains(t, rendered[sshBlockStart:], `path = "/cfg/credentials/ssh/config.gitconfig"`)
+		assert.Contains(t, rendered[sshBlockStart:], "path = /cfg/credentials/ssh/config.gitconfig\n")
 	})
 
 	t.Run("Store lifecycle writes, updates via UpdateIdentity, prunes, and resets credentials/ssh.gitconfig", func(t *testing.T) {

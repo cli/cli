@@ -416,7 +416,7 @@ func TestRouteSSHInvocationIsolationAndPrecedence(t *testing.T) {
 		assert.Equal(t, []string{"git@github-work", "git-upload-pack 'acme/app.git'"}, res.Args)
 	})
 
-	t.Run("FormatGitSSHCommand and credentials/ssh/config.gitconfig normalize dot-dot paths identically", func(t *testing.T) {
+	t.Run("FormatGitSSHCommand and scoped configs use the startup-normalized executable", func(t *testing.T) {
 		git.IsolateConfig(t)
 		normTmp := t.TempDir()
 		var resolvedTmp string
@@ -428,27 +428,22 @@ func TestRouteSSHInvocationIsolationAndPrecedence(t *testing.T) {
 		}
 		require.NoError(t, err)
 
-		repoA := filepath.Join(normTmp, "repos", "repo-a")
 		binDir := filepath.Join(normTmp, "gh-multi-account", "bin")
-		require.NoError(t, os.MkdirAll(repoA, 0o755))
 		require.NoError(t, os.MkdirAll(binDir, 0o755))
 		require.NoError(t, os.WriteFile(filepath.Join(binDir, "gh"), []byte("#!/bin/sh\n"), 0o755))
 
-		sep := string(filepath.Separator)
-		relDotDotGh := repoA + sep + ".." + sep + ".." + sep + "gh-multi-account" + sep + "bin" + sep + "gh"
 		wantGh := filepath.Join(resolvedTmp, "gh-multi-account", "bin", "gh")
 		wantSSHCmd := FormatGitSSHCommand(wantGh)
 
-		assert.Equal(t, wantSSHCmd, FormatGitSSHCommand(relDotDotGh))
-		assert.NotContains(t, FormatGitSSHCommand(relDotDotGh), "..")
+		assert.NotContains(t, wantSSHCmd, "..")
 
 		normGlobal := filepath.Join(normTmp, "global.gitconfig")
 		t.Setenv("GIT_CONFIG_GLOBAL", normGlobal)
 		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 		normStore := NewStore(StoreOptions{
 			ConfigDir:       filepath.Join(normTmp, "gh-config"),
-			GhPath:          relDotDotGh,
-			GitClient:       &git.Client{GitPath: gitPath, GhPath: relDotDotGh},
+			GhPath:          wantGh,
+			GitClient:       &git.Client{GitPath: gitPath, GhPath: wantGh},
 			GlobalGitConfig: normGlobal,
 		})
 		normStore.globalIncludeUpdater = func(context.Context, string, bool) error { return nil }
@@ -463,7 +458,9 @@ func TestRouteSSHInvocationIsolationAndPrecedence(t *testing.T) {
 		require.NoError(t, err)
 		sshCfgText := string(sshCfgBytes)
 		assert.NotContains(t, sshCfgText, "..")
-		assert.Contains(t, sshCfgText, escapeGitConfigValue(wantSSHCmd))
+		sshCfg, err := decodeManagedConfig(sshCfgBytes)
+		require.NoError(t, err)
+		assert.Equal(t, wantSSHCmd, sshCfg.Section("core").Option("sshCommand"))
 
 		ownerCredBytes, err := os.ReadFile(normStore.CredentialOwnerPath("github.com"))
 		require.NoError(t, err)

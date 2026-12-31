@@ -522,7 +522,11 @@ func (s *Store) UpdateIdentity(ctx context.Context, name string, mutate func(*Id
 	if err != nil {
 		return Identity{}, err
 	}
-	if err := writeFileAtomic(s.IdentityPath(normalized.Name), renderIdentityConfig(normalized), 0o600); err != nil {
+	data, err := renderIdentityConfig(normalized)
+	if err != nil {
+		return Identity{}, err
+	}
+	if err := writeFileAtomic(s.IdentityPath(normalized.Name), data, 0o600); err != nil {
 		return Identity{}, fmt.Errorf("writing identity %q: %w", normalized.Name, err)
 	}
 	if err := s.syncIdentityAttributionLocked(normalized); err != nil {
@@ -1754,7 +1758,10 @@ func (s *Store) commitBindingsWithRollbackLocked(ctx context.Context, next []Bin
 		if !existingSSHConfig {
 			snaps = append(snaps, fileSnapshot{path: sshPath, existed: false})
 		}
-		data := renderSSHConfig(isWindowsPlatform, s.ghPath)
+		data, err := renderSSHConfig(isWindowsPlatform, s.ghPath)
+		if err != nil {
+			return nil, nil, errors.Join(err, restoreSnapshots(snaps))
+		}
 		if err := writeFileAtomic(sshPath, data, 0o600); err != nil {
 			return nil, nil, errors.Join(fmt.Errorf("writing scoped SSH config: %w", err), restoreSnapshots(snaps))
 		}
@@ -1807,8 +1814,7 @@ func (s *Store) commitBindingsWithRollbackLocked(ctx context.Context, next []Bin
 		if needSSHConfig {
 			sshCanon = s.canonicalManagedPath(s.SSHConfigPath())
 		}
-		authData := renderAuthConfig(
-			isWindowsPlatform,
+		authData, err := renderAuthConfig(
 			next,
 			func(host string) string { return s.canonicalManagedPath(s.CredentialPath(host)) },
 			func(host string) string { return s.canonicalManagedPath(s.CredentialOwnerPath(host)) },
