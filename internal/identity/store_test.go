@@ -499,13 +499,13 @@ func TestStoreGlobalIncludeGitEdits(t *testing.T) {
 		runGit(t, gitPath, tmp, "config", "--file", global, "--add", "credential.helper", "external-helper")
 		before, err := os.ReadFile(global)
 		require.NoError(t, err)
-		_, err = store.updateGlobalInclude(t.Context(), authPath, true)
+		_, _, err = store.updateGlobalInclude(t.Context(), authPath, true)
 		require.NoError(t, err)
 		added, err := os.ReadFile(global)
 		require.NoError(t, err)
 		assert.True(t, bytes.HasPrefix(added, before))
 		assert.Greater(t, bytes.LastIndex(added, []byte(authPath)), bytes.Index(added, []byte("external-helper")))
-		_, err = store.updateGlobalInclude(t.Context(), authPath, false)
+		_, _, err = store.updateGlobalInclude(t.Context(), authPath, false)
 		require.NoError(t, err)
 		after, err := os.ReadFile(global)
 		require.NoError(t, err)
@@ -563,7 +563,7 @@ func TestStoreGlobalIncludeGitEdits(t *testing.T) {
 		homeBytes := []byte("# Preserve home comment\n[credential]\n\thelper = external-helper\n")
 		require.NoError(t, os.WriteFile(home, homeBytes, 0o600))
 		require.NoError(t, os.WriteFile(home+".lock", []byte("another Git writer"), 0o600))
-		_, err = store.updateGlobalInclude(t.Context(), authPath, true)
+		_, _, err = store.updateGlobalInclude(t.Context(), authPath, true)
 		require.ErrorContains(t, err, ".lock already exists")
 		xdgBytes, err := os.ReadFile(xdg)
 		require.NoError(t, err)
@@ -858,7 +858,9 @@ func TestGitAttributionValidationAndRendering(t *testing.T) {
 
 	t.Run("zero-blast-radius identity rendering and round-trip", func(t *testing.T) {
 		plain := Identity{Name: "plain", Host: "github.com", Account: "alice"}
-		plainRaw := string(renderIdentityConfig(plain))
+		plainData, err := renderIdentityConfig(plain)
+		require.NoError(t, err)
+		plainRaw := string(plainData)
 		assert.NotContains(t, plainRaw, "[user]")
 		assert.NotContains(t, plainRaw, "gitName")
 		assert.NotContains(t, plainRaw, "gitEmail")
@@ -867,7 +869,9 @@ func TestGitAttributionValidationAndRendering(t *testing.T) {
 		assert.Equal(t, plain, parsedPlain)
 
 		nameOnly := Identity{Name: "name-only", Host: "github.com", Account: "alice", GitName: `Ada "O'Connor" #1; \ Mislav Marohnić`}
-		nameOnlyRaw := string(renderIdentityConfig(nameOnly))
+		nameOnlyData, err := renderIdentityConfig(nameOnly)
+		require.NoError(t, err)
+		nameOnlyRaw := string(nameOnlyData)
 		assert.Contains(t, nameOnlyRaw, "[user]\n")
 		assert.Contains(t, nameOnlyRaw, "\tname = ")
 		assert.NotContains(t, nameOnlyRaw, "\temail = ")
@@ -878,16 +882,20 @@ func TestGitAttributionValidationAndRendering(t *testing.T) {
 		assert.Equal(t, nameOnly, parsedNameOnly)
 
 		emailOnly := Identity{Name: "email-only", Host: "github.com", Account: "alice", GitEmail: "ada@work.example"}
-		emailOnlyRaw := string(renderIdentityConfig(emailOnly))
-		assert.Contains(t, emailOnlyRaw, "[user]\n\temail = \"ada@work.example\"\n")
+		emailOnlyData, err := renderIdentityConfig(emailOnly)
+		require.NoError(t, err)
+		emailOnlyRaw := string(emailOnlyData)
+		assert.Contains(t, emailOnlyRaw, "[user]\n\temail = ada@work.example\n")
 		assert.NotContains(t, emailOnlyRaw, "\tgitName = ")
 		parsedEmailOnly, err := parseIdentityConfig([]byte(emailOnlyRaw))
 		require.NoError(t, err)
 		assert.Equal(t, emailOnly, parsedEmailOnly)
 
 		both := Identity{Name: "both", Host: "github.com", Account: "alice", GitName: "Ada Lovelace", GitEmail: "ada@work.example"}
-		bothRaw := string(renderIdentityConfig(both))
-		assert.Contains(t, bothRaw, "[user]\n\tname = \"Ada Lovelace\"\n\temail = \"ada@work.example\"\n")
+		bothData, err := renderIdentityConfig(both)
+		require.NoError(t, err)
+		bothRaw := string(bothData)
+		assert.Contains(t, bothRaw, "[user]\n\tname = Ada Lovelace\n\temail = ada@work.example\n")
 		parsedBoth, err := parseIdentityConfig([]byte(bothRaw))
 		require.NoError(t, err)
 		assert.Equal(t, both, parsedBoth)
@@ -1025,7 +1033,8 @@ func TestUpdateIdentityAndScopedGitAttribution(t *testing.T) {
 	// Refuses to edit a symlinked identity file without modifying symlink or target.
 	if runtime.GOOS != "windows" {
 		targetFile := filepath.Join(tmp, "external-identity.gitconfig")
-		origData := renderIdentityConfig(Identity{Name: "linked", Host: "github.com", Account: "alice"})
+		origData, err := renderIdentityConfig(Identity{Name: "linked", Host: "github.com", Account: "alice"})
+		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(targetFile, origData, 0o600))
 		require.NoError(t, os.Symlink(targetFile, store.IdentityPath("linked")))
 

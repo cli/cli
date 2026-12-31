@@ -204,6 +204,39 @@ func TestCreateRun(t *testing.T) {
 			},
 		},
 		{
+			name: "accepts expanded identity names and resolves a GitHub hostname alias",
+			opts: CreateOptions{
+				Name:     "work+ci@corp",
+				Hostname: "API.GitHub.Com",
+				Account:  "BoB",
+			},
+			accounts: []testAccount{
+				{host: "github.com", user: "bob", active: true},
+			},
+			wantIdentity: &idstore.Identity{
+				Name:    "work+ci@corp",
+				Host:    "github.com",
+				Account: "bob",
+			},
+		},
+		{
+			name: "keeps a separately configured gist account distinct",
+			opts: CreateOptions{
+				Name:     "snippets",
+				Hostname: "Gist.GitHub.Com",
+				Account:  "gist-user",
+			},
+			accounts: []testAccount{
+				{host: "github.com", user: "main-user", active: true},
+				{host: "gist.github.com", user: "gist-user", active: true},
+			},
+			wantIdentity: &idstore.Identity{
+				Name:    "snippets",
+				Host:    "gist.github.com",
+				Account: "gist-user",
+			},
+		},
+		{
 			name: "creates identity with explicit normalized hostname",
 			opts: CreateOptions{
 				Name:     "corp",

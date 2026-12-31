@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -462,7 +464,11 @@ func (s *Store) UpdateIdentity(ctx context.Context, name string, mutate func(*Id
 			return Identity{}, err
 		}
 	}
-	if err := writeFileAtomic(s.IdentityPath(normalized.Name), renderIdentityConfig(normalized), 0o600); err != nil {
+	data, err := renderIdentityConfig(normalized)
+	if err != nil {
+		return Identity{}, err
+	}
+	if err := writeFileAtomic(s.IdentityPath(normalized.Name), data, 0o600); err != nil {
 		return Identity{}, fmt.Errorf("writing identity %q: %w", normalized.Name, err)
 	}
 	return normalized, nil
@@ -515,7 +521,7 @@ func (s *Store) InspectReset(ctx context.Context) (ResetInspectResult, error) {
 	if _, err := os.Lstat(s.AuthConfigPath()); err == nil {
 		res.HasAuthConfig = true
 		if data, readErr := os.ReadFile(s.AuthConfigPath()); readErr == nil {
-			if bindings, parseErr := parseAuthConfigBindings(isWindowsPlatform, data); parseErr == nil {
+			if bindings, parseErr := parseAuthConfigBindings(data); parseErr == nil {
 				res.BindingsCount = len(bindings)
 				res.BindingsParseable = true
 			}
@@ -582,7 +588,7 @@ func (s *Store) Reset(ctx context.Context) (ResetResult, error) {
 	// 2. Remove auth.gitconfig (recording parseable binding count best-effort).
 	if _, statErr := os.Lstat(s.AuthConfigPath()); statErr == nil {
 		if data, readErr := os.ReadFile(s.AuthConfigPath()); readErr == nil {
-			if bindings, parseErr := parseAuthConfigBindings(isWindowsPlatform, data); parseErr == nil {
+			if bindings, parseErr := parseAuthConfigBindings(data); parseErr == nil {
 				result.BindingsRemoved = len(bindings)
 				result.BindingsParseable = true
 			}
@@ -822,7 +828,7 @@ func (s *Store) validateCrossHostAttributionLocked(bindings []Binding, candidate
 		return nil
 	}
 	for _, existing := range bindings {
-		if existing.Kind != kind || existing.Host == host || !pathsEqual(isWindowsPlatform, existing.Path, canonPath) {
+		if existing.Kind != kind || existing.Host == host || !pathsEqual(existing.Path, canonPath) {
 			continue
 		}
 		otherID, err := s.GetIdentity(existing.Identity)
@@ -845,7 +851,7 @@ func (s *Store) validateCrossHostAttributionForEditLocked(bindings []Binding, up
 			continue
 		}
 		for _, other := range bindings {
-			if other.Kind != b.Kind || other.Host == b.Host || !pathsEqual(isWindowsPlatform, other.Path, b.Path) {
+			if other.Kind != b.Kind || other.Host == b.Host || !pathsEqual(other.Path, b.Path) {
 				continue
 			}
 			otherID, err := s.GetIdentity(other.Identity)
@@ -910,7 +916,7 @@ func (s *Store) NestedAttributionWarnings(target Identity, targetBindings []Bind
 		return "directory"
 	}
 
-	ordered := sortBindings(isWindowsPlatform, snap.Bindings)
+	ordered := sortBindings(snap.Bindings)
 
 	// Resolve the exact winning managed identity for user.name and user.email
 	// at (kind, scopePath) using Git's renderer precedence order (shallowest
@@ -921,9 +927,9 @@ func (s *Store) NestedAttributionWarnings(target Identity, targetBindings []Bind
 			covers := false
 			switch b.Kind {
 			case ScopeDirectory:
-				covers = pathIsWithin(isWindowsPlatform, scopePath, b.Path)
+				covers = pathIsWithin(scopePath, b.Path)
 			case ScopeRepository:
-				covers = kind == ScopeRepository && pathsEqual(isWindowsPlatform, scopePath, b.Path)
+				covers = kind == ScopeRepository && pathsEqual(scopePath, b.Path)
 			}
 			if !covers {
 				continue
@@ -951,7 +957,7 @@ func (s *Store) NestedAttributionWarnings(target Identity, targetBindings []Bind
 			owner.Identity == target.Name &&
 			owner.Kind == tb.Kind &&
 			owner.Host == tb.Host &&
-			pathsEqual(isWindowsPlatform, owner.Path, tbPath)
+			pathsEqual(owner.Path, tbPath)
 	}
 
 	for _, tb := range targetBindings {
@@ -964,7 +970,7 @@ func (s *Store) NestedAttributionWarnings(target Identity, targetBindings []Bind
 		// another managed binding (cross-host same scope or ancestor directory).
 		tbNameOwner, tbNameID, tbEmailOwner, tbEmailID := winningManagedAttribution(tbPath, tb.Kind)
 		if target.GitName == "" && tbNameOwner != nil && tbNameOwner.Identity != target.Name {
-			if tbNameOwner.Kind == tb.Kind && pathsEqual(isWindowsPlatform, tbNameOwner.Path, tbPath) {
+			if tbNameOwner.Kind == tb.Kind && pathsEqual(tbNameOwner.Path, tbPath) {
 				addWarn(fmt.Sprintf(
 					"Nested Git attribution: this %s (%s) will inherit user.name %q from %s binding to identity %q; set `--git-name` on %q to override it.",
 					scopeLabel(tb.Kind), tbPath, tbNameID.GitName, tbNameOwner.Host, tbNameID.Name, target.Name,
@@ -977,7 +983,7 @@ func (s *Store) NestedAttributionWarnings(target Identity, targetBindings []Bind
 			}
 		}
 		if target.GitEmail == "" && tbEmailOwner != nil && tbEmailOwner.Identity != target.Name {
-			if tbEmailOwner.Kind == tb.Kind && pathsEqual(isWindowsPlatform, tbEmailOwner.Path, tbPath) {
+			if tbEmailOwner.Kind == tb.Kind && pathsEqual(tbEmailOwner.Path, tbPath) {
 				addWarn(fmt.Sprintf(
 					"Nested Git attribution: this %s (%s) will inherit user.email %q from %s binding to identity %q; set `--git-email` on %q to override it.",
 					scopeLabel(tb.Kind), tbPath, tbEmailID.GitEmail, tbEmailOwner.Host, tbEmailID.Name, target.Name,
@@ -998,7 +1004,7 @@ func (s *Store) NestedAttributionWarnings(target Identity, targetBindings []Bind
 		// target's GitName or GitEmail actually wins in Git precedence order.
 		for i := range ordered {
 			other := ordered[i]
-			if other.Identity == target.Name && other.Kind == tb.Kind && other.Host == tb.Host && pathsEqual(isWindowsPlatform, other.Path, tbPath) {
+			if other.Identity == target.Name && other.Kind == tb.Kind && other.Host == tb.Host && pathsEqual(other.Path, tbPath) {
 				continue
 			}
 			otherID, ok := snap.Identities[other.Identity]
@@ -1006,8 +1012,8 @@ func (s *Store) NestedAttributionWarnings(target Identity, targetBindings []Bind
 				continue
 			}
 
-			sameScopeOtherHost := other.Kind == tb.Kind && other.Host != tb.Host && pathsEqual(isWindowsPlatform, other.Path, tbPath)
-			strictDescendant := tb.Kind == ScopeDirectory && pathIsWithin(isWindowsPlatform, other.Path, tbPath) && !pathsEqual(isWindowsPlatform, other.Path, tbPath)
+			sameScopeOtherHost := other.Kind == tb.Kind && other.Host != tb.Host && pathsEqual(other.Path, tbPath)
+			strictDescendant := tb.Kind == ScopeDirectory && pathIsWithin(other.Path, tbPath) && !pathsEqual(other.Path, tbPath)
 			if !sameScopeOtherHost && !strictDescendant {
 				continue
 			}
@@ -1615,7 +1621,7 @@ func (s *Store) inspectGlobalIncludeState(ctx context.Context, authPath string) 
 		if c, cErr := CanonicalizeFSPath(absPath); cErr == nil {
 			canonKey = c
 		}
-		if isWindowsPlatform {
+		if runtime.GOOS == "windows" {
 			canonKey = strings.ToLower(canonKey)
 		}
 		if seenCanon[canonKey] {
@@ -1680,7 +1686,7 @@ func (s *Store) inspectGlobalIncludeState(ctx context.Context, authPath string) 
 			isAuthMatch := false
 			if lowerKey == "include.path" {
 				resolved := resolveIncludePath(filepath.Dir(originFile), val)
-				if pathsEqual(isWindowsPlatform, resolved, authPath) {
+				if pathsEqual(resolved, authPath) {
 					isAuthMatch = true
 					state.matchedByOrigin[canonOrigin] = append(state.matchedByOrigin[canonOrigin], val)
 					state.matchCount++
@@ -1712,7 +1718,7 @@ func (s *Store) inspectGlobalIncludeState(ctx context.Context, authPath string) 
 // HOME, then HOMEDRIVE+HOMEPATH (when the directory exists and is not under
 // %SystemRoot%\system32), then USERPROFILE.
 func gitUserHomeDir() (string, error) {
-	return gitUserHomeDirFor(isWindowsPlatform, os.LookupEnv, func(p string) bool {
+	return gitUserHomeDirFor(runtime.GOOS == "windows", os.LookupEnv, func(p string) bool {
 		info, err := os.Stat(p)
 		return err == nil && info.IsDir()
 	}, os.UserHomeDir)
@@ -1739,14 +1745,14 @@ func gitUserHomeDirFor(isWindows bool, lookupEnv func(string) (string, bool), is
 }
 
 func isWindowsSystem32Path(p string, lookupEnv func(string) (string, bool)) bool {
-	norm := normalizeGitPath(true, p)
+	norm := path.Clean(strings.ReplaceAll(p, `\`, "/"))
 	if norm == "" {
 		return false
 	}
 	for _, k := range []string{"SystemRoot", "WINDIR"} {
 		if sr, ok := lookupEnv(k); ok && sr != "" {
-			sys32 := strings.TrimRight(normalizeGitPath(true, sr), "/") + "/system32"
-			if pathIsWithin(true, norm, sys32) {
+			sys32 := strings.TrimRight(path.Clean(strings.ReplaceAll(sr, `\`, "/")), "/") + "/system32"
+			if strings.EqualFold(norm, sys32) || strings.HasPrefix(strings.ToLower(norm), strings.ToLower(sys32)+"/") {
 				return true
 			}
 		}
@@ -1768,7 +1774,7 @@ func (s *Store) globalConfigCandidatePaths() ([]string, error) {
 		return []string{s.globalGitConfig}, nil
 	}
 	if envGlobal, ok := os.LookupEnv("GIT_CONFIG_GLOBAL"); ok {
-		if envGlobal == "" || envGlobal == os.DevNull || (isWindowsPlatform && strings.EqualFold(envGlobal, "NUL")) {
+		if envGlobal == "" || envGlobal == os.DevNull || (runtime.GOOS == "windows" && strings.EqualFold(envGlobal, "NUL")) {
 			return nil, nil
 		}
 		return []string{envGlobal}, nil

@@ -50,7 +50,7 @@ func isolateGitFileConfigCmd(cmd *git.Command, emptyDir string) {
 		"HOME="+emptyDir,
 		"XDG_CONFIG_HOME="+emptyDir,
 	)
-	if isWindowsPlatform {
+	if runtime.GOOS == "windows" {
 		out = append(out, "USERPROFILE="+emptyDir)
 	}
 	cmd.Env = out
@@ -64,18 +64,13 @@ func isIsolatedGitEnvKey(key string) bool {
 		"HOME", "XDG_CONFIG_HOME":
 		return true
 	case "USERPROFILE", "HOMEDRIVE", "HOMEPATH":
-		return isWindowsPlatform
+		return runtime.GOOS == "windows"
 	}
 	return strings.HasPrefix(upper, "GIT_CONFIG_KEY_") || strings.HasPrefix(upper, "GIT_CONFIG_VALUE_")
 }
 
-// formatIncludeIfDirective builds the Git includeIf condition string using
-// "gitdir:" on Unix and "gitdir/i:" on Windows.
-func formatIncludeIfDirective(isWindows bool, pattern string) string {
-	if isWindows {
-		return "gitdir/i:" + pattern
-	}
-	return "gitdir:" + pattern
+func formatIncludeIfDirective(pattern string) string {
+	return gitDirCondition + pattern
 }
 
 func validateGitDirPath(p string) error {

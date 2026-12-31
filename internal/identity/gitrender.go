@@ -69,34 +69,39 @@ func decodeManagedConfig(data []byte) (*gitconfig.Config, error) {
 // Optional [user] attribution lines are emitted only when GitName or GitEmail
 // is non-empty so unbound or non-attributed identities leave Git user.name and
 // user.email untouched.
-func renderIdentityConfig(id Identity) []byte {
-	var b strings.Builder
-	b.WriteString("# Managed by `gh auth identity`. Manual changes may be overwritten.\n")
-	fmt.Fprintf(&b, "[gh-identity %s]\n", escapeGitConfigSubsection(id.Host))
-	fmt.Fprintf(&b, "\tname = %s\n", escapeGitConfigValue(id.Name))
-	fmt.Fprintf(&b, "\taccount = %s\n", escapeGitConfigValue(id.Account))
+func renderIdentityConfig(id Identity) ([]byte, error) {
+	cfg := gitconfig.New()
+	options := gitconfig.Options{
+		{Key: "name", Value: id.Name},
+		{Key: "account", Value: id.Account},
+	}
+	var attribution gitconfig.Options
 	if id.GitName != "" {
-		fmt.Fprintf(&b, "\tgitName = %s\n", escapeGitConfigValue(id.GitName))
+		options = append(options, &gitconfig.Option{Key: "gitName", Value: id.GitName})
+		attribution = append(attribution, &gitconfig.Option{Key: "name", Value: id.GitName})
 	}
 	if id.GitEmail != "" {
-		fmt.Fprintf(&b, "\tgitEmail = %s\n", escapeGitConfigValue(id.GitEmail))
+		options = append(options, &gitconfig.Option{Key: "gitEmail", Value: id.GitEmail})
+		attribution = append(attribution, &gitconfig.Option{Key: "email", Value: id.GitEmail})
 	}
-	fmt.Fprintf(&b, "[credential %s]\n", escapeGitConfigSubsection("https://"+id.Host))
-	fmt.Fprintf(&b, "\tusername = %s\n", escapeGitConfigValue(id.Account))
-	if gistHost, ok := GistCredentialHost(id.Host); ok {
-		fmt.Fprintf(&b, "[credential %s]\n", escapeGitConfigSubsection("https://"+gistHost))
-		fmt.Fprintf(&b, "\tusername = %s\n", escapeGitConfigValue(id.Account))
+	cfg.Sections = append(cfg.Sections, configSubsection("gh-identity", id.Host, options))
+	for _, host := range identityCredentialHosts(id.Host) {
+		cfg.Sections = append(cfg.Sections, configSubsection("credential", "https://"+host, gitconfig.Options{
+			{Key: "username", Value: id.Account},
+		}))
 	}
-	if id.GitName != "" || id.GitEmail != "" {
-		b.WriteString("[user]\n")
-		if id.GitName != "" {
-			fmt.Fprintf(&b, "\tname = %s\n", escapeGitConfigValue(id.GitName))
-		}
-		if id.GitEmail != "" {
-			fmt.Fprintf(&b, "\temail = %s\n", escapeGitConfigValue(id.GitEmail))
-		}
+	if len(attribution) > 0 {
+		cfg.Sections = append(cfg.Sections, &gitconfig.Section{Name: "user", Options: attribution})
 	}
-	return []byte(b.String())
+	return encodeManagedConfig(cfg)
+}
+
+func identityCredentialHosts(host string) []string {
+	hosts := []string{host}
+	if gistHost, ok := GistCredentialHost(host); ok {
+		hosts = append(hosts, gistHost)
+	}
+	return hosts
 }
 
 // renderCredentialConfig renders credentials/<host>.gitconfig for host using
@@ -182,36 +187,9 @@ func parseIdentityConfig(data []byte) (Identity, error) {
 		for _, subsection := range section.Subsections {
 			return normalizeAndValidateIdentity(Identity{
 				Name: subsection.Option("name"), Host: subsection.Name, Account: subsection.Option("account"),
+				GitName: subsection.Option("gitName"), GitEmail: subsection.Option("gitEmail"),
 			})
 		}
-		name := lastValue(s.values, "name")
-		account := lastValue(s.values, "account")
-		if err := ValidateName(name); err != nil {
-			return Identity{}, err
-		}
-		if err := ValidateAccount(account); err != nil {
-			return Identity{}, err
-		}
-		var gitName, gitEmail string
-		if raw := lastValue(s.values, "gitname"); raw != "" {
-			gitName, err = NormalizeGitName(raw)
-			if err != nil {
-				return Identity{}, err
-			}
-		}
-		if raw := lastValue(s.values, "gitemail"); raw != "" {
-			gitEmail, err = NormalizeGitEmail(raw)
-			if err != nil {
-				return Identity{}, err
-			}
-		}
-		return Identity{
-			Name:     name,
-			Host:     host,
-			Account:  account,
-			GitName:  gitName,
-			GitEmail: gitEmail,
-		}, nil
 	}
 	return Identity{}, fmt.Errorf("missing [gh-identity] section")
 }

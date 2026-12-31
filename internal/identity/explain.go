@@ -1068,7 +1068,7 @@ func inspectLiveGitProvenance(ctx context.Context, opts ExplainOptions, in liveG
 
 			var inheritedOrigin string
 			if boundSetsField {
-				otherManaged := effective != nil && effective.IsGH && (boundIDPath == "" || !pathsEqual(isWindowsPlatform, effective.Origin, boundIDPath))
+				otherManaged := effective != nil && effective.IsGH && (boundIDPath == "" || !pathsEqual(effective.Origin, boundIDPath))
 				if otherManaged {
 					// Identical cross-host attribution on the same scope resolves cleanly
 					// without conflicting; keep the actual origin and emit no warning.

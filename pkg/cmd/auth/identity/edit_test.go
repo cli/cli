@@ -188,6 +188,30 @@ func TestEditRun(t *testing.T) {
 			},
 		},
 		{
+			name: "round trips quoted Git attribution through the managed config codec",
+			existing: &idstore.Identity{
+				Name:    "work",
+				Host:    "github.com",
+				Account: "bob",
+			},
+			bindWorkDir: true,
+			opts: EditOptions{
+				Name:            "work",
+				GitName:         `Ada "Countess" \ Lovelace #1 ; team`,
+				GitNameChanged:  true,
+				GitEmail:        `"ada\ci"@corp.example`,
+				GitEmailChanged: true,
+			},
+			wantIdentity: &idstore.Identity{
+				Name:     "work",
+				Host:     "github.com",
+				Account:  "bob",
+				GitName:  `Ada "Countess" \ Lovelace #1 ; team`,
+				GitEmail: `"ada\ci"@corp.example`,
+			},
+			wantUserSec: true,
+		},
+		{
 			name: "updates only git email while preserving existing git name and reports bound scope count",
 			existing: &idstore.Identity{
 				Name:     "work",
