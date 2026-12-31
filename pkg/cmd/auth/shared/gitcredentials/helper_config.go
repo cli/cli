@@ -77,20 +77,6 @@ func (h Helper) IsOurs() bool {
 	return git.IsCredentialHelper(h.Cmd)
 }
 
-// isGitAbsolutePath reports whether p is in a common absolute path form that git runs as a command line.
-//
-// When gh configures the helper itself, the value always starts with "!" followed by the path to the gh executable,
-// so it never gets here. This is for users who configured gh as their helper by hand, possibly in a form we would not
-// write ourselves. Git still runs gh for them, so we should treat it as ours rather than ask them to replace a working
-// setup.
-func isGitAbsolutePath(p string) bool {
-	// On Windows, filepath.IsAbs rejects paths without a drive or UNC volume, but git accepts them. Git for Windows
-	// runs helpers through its MSYS shell, so a leading "/", as in "/c/Users/...", is the only such form that works
-	// there. We deliberately skip the rarer forms git also accepts, such as "C:gh.exe" or a leading "\", which the
-	// shell would mangle anyway.
-	return filepath.IsAbs(p) || strings.HasPrefix(p, "/")
-}
-
 // ConfiguredHelper returns the configured git credential helper for a given hostname.
 func (hc *HelperConfig) ConfiguredHelper(hostname string) (Helper, error) {
 	ctx := context.TODO()

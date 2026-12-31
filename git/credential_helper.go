@@ -16,8 +16,14 @@ func CredentialHelperCommand(executable string) string {
 // IsCredentialHelper reports whether value invokes only `gh auth git-credential`,
 // without extra arguments, shell expansion, comments or command chaining.
 func IsCredentialHelper(value string) bool {
-	command, ok := strings.CutPrefix(strings.TrimSpace(value), "!")
-	if !ok || hasHelperShellMeta(command) {
+	command := strings.TrimSpace(value)
+	if strings.HasPrefix(command, "!") {
+		command = command[1:]
+	} else if !filepath.IsAbs(command) && !strings.HasPrefix(command, "/") {
+		// Git for Windows also runs MSYS paths such as /c/Users/... directly.
+		return false
+	}
+	if hasHelperShellMeta(command) {
 		return false
 	}
 	args, err := shlex.Split(normalizeHelperCommand(command))
