@@ -133,6 +133,7 @@ func TestListRun(t *testing.T) {
 		opts       ListOptions
 		stubs      func(*httpmock.Registry)
 		tty        bool
+		pager      string
 		wantErr    bool
 		wantErrMsg string
 		wantStderr string
@@ -311,6 +312,26 @@ ID  KEY  SIZE      CREATED            ACCESSED
 			wantErr:    false,
 			wantStdout: "[]",
 		},
+		{
+			name:  "pager startup error goes to stderr",
+			tty:   true,
+			pager: "__gh_test_nonexistent_pager__",
+			opts: ListOptions{
+				Exporter: &verboseExporter{},
+			},
+			stubs: func(reg *httpmock.Registry) {
+				reg.Register(
+					httpmock.REST("GET", "repos/OWNER/REPO/actions/caches"),
+					httpmock.JSONResponse(shared.CachePayload{
+						ActionsCaches: []shared.Cache{},
+						TotalCount:    0,
+					}),
+				)
+			},
+			wantErr:    false,
+			wantStdout: "[]",
+			wantStderr: "Failed to start pager: exec: \"__gh_test_nonexistent_pager__\": executable file not found in $PATH\n",
+		},
 	}
 
 	for _, tt := range tests {
@@ -326,6 +347,9 @@ ID  KEY  SIZE      CREATED            ACCESSED
 			ios.SetStdoutTTY(tt.tty)
 			ios.SetStdinTTY(tt.tty)
 			ios.SetStderrTTY(tt.tty)
+			if tt.pager != "" {
+				ios.SetPager(tt.pager)
+			}
 			tt.opts.IO = ios
 			tt.opts.Now = now
 			tt.opts.BaseRepo = func() (ghrepo.Interface, error) {
