@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -83,7 +84,7 @@ func InspectCredentialHelpers(ctx context.Context, store *Store, gitClient *git.
 		if err != nil {
 			return HelperReport{}, err
 		}
-		return classifyCredentialEntries(isWindowsPlatform, store, normHost, opts.Account, entries), nil
+		return classifyCredentialEntries(store, normHost, opts.Account, entries), nil
 	}
 
 	seenDirs := map[string]bool{}
@@ -171,7 +172,7 @@ func listEffectiveGitConfigGlobalOnly(ctx context.Context, gitClient *git.Client
 			case "GIT_CONFIG", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_CEILING_DIRECTORIES":
 				continue
 			case "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM":
-				if v != "" && !filepath.IsAbs(v) && cwd != "" && !(isWindowsPlatform && strings.EqualFold(v, "NUL")) {
+				if v != "" && !filepath.IsAbs(v) && cwd != "" && !(runtime.GOOS == "windows" && strings.EqualFold(v, "NUL")) {
 					entry = k + "=" + filepath.Join(cwd, v)
 				}
 			}

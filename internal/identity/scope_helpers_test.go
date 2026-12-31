@@ -15,6 +15,7 @@ import (
 	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/cli/cli/v2/internal/config"
 	"github.com/cli/cli/v2/internal/gh"
+	"github.com/cli/cli/v2/internal/run"
 	pkgauth "github.com/cli/cli/v2/pkg/auth"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"

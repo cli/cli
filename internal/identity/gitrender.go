@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/cli/cli/v2/git"
 	gitconfig "github.com/go-git/go-git/v5/plumbing/format/config"
@@ -96,32 +97,32 @@ func renderIdentityConfig(id Identity) ([]byte, error) {
 	return encodeManagedConfig(cfg)
 }
 
+// renderIdentityAttributionConfig renders identities/attribution/<name>.gitconfig
+// containing ONLY [user] attribution lines so owner hasconfig:remote.*.url:
+// includes never leak a host-wide credential username across unrelated remotes
+// in multi-remote/fork repositories.
+func renderIdentityAttributionConfig(id Identity) ([]byte, error) {
+	if id.GitName == "" && id.GitEmail == "" {
+		return nil, nil
+	}
+	var options gitconfig.Options
+	if id.GitName != "" {
+		options = append(options, &gitconfig.Option{Key: "name", Value: id.GitName})
+	}
+	if id.GitEmail != "" {
+		options = append(options, &gitconfig.Option{Key: "email", Value: id.GitEmail})
+	}
+	cfg := gitconfig.New()
+	cfg.Sections = append(cfg.Sections, &gitconfig.Section{Name: "user", Options: options})
+	return encodeManagedConfig(cfg)
+}
+
 func identityCredentialHosts(host string) []string {
 	hosts := []string{host}
 	if gistHost, ok := GistCredentialHost(host); ok {
 		hosts = append(hosts, gistHost)
 	}
 	return hosts
-}
-
-// renderIdentityAttributionConfig renders identities/attribution/<name>.gitconfig
-// containing ONLY [user] attribution lines so owner hasconfig:remote.*.url:
-// includes never leak a host-wide credential username across unrelated remotes
-// in multi-remote/fork repositories.
-func renderIdentityAttributionConfig(id Identity) []byte {
-	if id.GitName == "" && id.GitEmail == "" {
-		return nil
-	}
-	var b strings.Builder
-	b.WriteString("# Managed by `gh auth identity`. Manual changes may be overwritten.\n")
-	b.WriteString("[user]\n")
-	if id.GitName != "" {
-		fmt.Fprintf(&b, "\tname = %s\n", escapeGitConfigValue(id.GitName))
-	}
-	if id.GitEmail != "" {
-		fmt.Fprintf(&b, "\temail = %s\n", escapeGitConfigValue(id.GitEmail))
-	}
-	return []byte(b.String())
 }
 
 // renderCredentialConfig renders credentials/<host>.gitconfig for host using
@@ -143,16 +144,15 @@ func renderCredentialConfig(host, ghPath string) ([]byte, error) {
 // hasconfig:remote.*.url: includeIf blocks so repository and directory bindings
 // are completely unaffected and multi-remote forks route per URL path without
 // host-wide credential.<host>.username leakage.
-func renderOwnerCredentialConfig(isWindows bool, host, ghPath string) []byte {
-	helperCmd := formatGitHelperCommand(isWindows, ghPath)
-	var b strings.Builder
-	b.WriteString("# Managed by `gh auth use --owner`. Do not edit.\n")
-	fmt.Fprintf(&b, "[credential %s]\n", escapeGitConfigSubsection("https://"+host))
-	b.WriteString("\thelper =\n")
-	fmt.Fprintf(&b, "\thelper = %s\n", escapeGitConfigValue(helperCmd))
-	b.WriteString("\tusername =\n")
-	b.WriteString("\tuseHttpPath = true\n")
-	return []byte(b.String())
+func renderOwnerCredentialConfig(host, ghPath string) ([]byte, error) {
+	cfg := gitconfig.New()
+	cfg.Sections = append(cfg.Sections, configSubsection("credential", "https://"+host, gitconfig.Options{
+		{Key: "helper", Value: ""},
+		{Key: "helper", Value: git.CredentialHelperCommand(ghPath)},
+		{Key: "username", Value: ""},
+		{Key: "useHttpPath", Value: "true"},
+	}))
+	return encodeManagedConfig(cfg)
 }
 
 // asciiCaseInsensitiveGlob turns ASCII letters in s into Git wildmatch
@@ -213,7 +213,7 @@ func scopeKindRank(k ScopeKind) int {
 // then directory bindings from shallowest to deepest, followed by repository
 // bindings. Within the same tier, bindings are sorted deterministically by
 // path/owner, host, and identity name.
-func sortBindings(isWindows bool, bindings []Binding) []Binding {
+func sortBindings(bindings []Binding) []Binding {
 	out := slices.Clone(bindings)
 	sort.Slice(out, func(i, j int) bool {
 		a, b := out[i], out[j]
@@ -255,29 +255,19 @@ func sortBindings(isWindows bool, bindings []Binding) []Binding {
 // credentials/owners/<host>.gitconfig and the attribution-only
 // identities/attribution/<name>.gitconfig.
 func renderAuthConfig(
-	isWindows bool,
 	bindings []Binding,
 	credPathFunc func(host string) string,
 	ownerCredPathFunc func(host string) string,
 	identityPathFunc func(name string) string,
 	ownerAttrPathFunc func(name string) string,
-) []byte {
-	sorted := sortBindings(isWindows, bindings)
-	var b strings.Builder
-	b.WriteString("# Managed by `gh auth use`. Do not edit.\n")
-	for idx, bind := range sorted {
-		fmt.Fprintf(&b, "[gh-auth-binding %q]\n", strconv.Itoa(idx))
-		fmt.Fprintf(&b, "\tidentity = %s\n", escapeGitConfigValue(bind.Identity))
-		fmt.Fprintf(&b, "\thost = %s\n", escapeGitConfigValue(bind.Host))
-		switch bind.Kind {
-		case ScopeOwner:
-			fmt.Fprintf(&b, "\towner = %s\n", escapeGitConfigValue(bind.Path))
-		case ScopeDirectory:
-			fmt.Fprintf(&b, "\tdirectory = %s\n", escapeGitConfigValue(bind.Path))
-		default:
-			fmt.Fprintf(&b, "\trepository = %s\n", escapeGitConfigValue(bind.Path))
-		}
-
+) ([]byte, error) {
+	cfg := gitconfig.New()
+	for idx, bind := range sortBindings(bindings) {
+		cfg.Sections = append(cfg.Sections, configSubsection("gh-auth-binding", strconv.Itoa(idx), gitconfig.Options{
+			{Key: "identity", Value: bind.Identity},
+			{Key: "host", Value: bind.Host},
+			{Key: string(bind.Kind), Value: bind.Path},
+		}))
 		var (
 			credPath   string
 			secondPath string
@@ -285,22 +275,25 @@ func renderAuthConfig(
 		)
 		switch bind.Kind {
 		case ScopeOwner:
-			credPath = normalizeGitPath(isWindows, ownerCredPathFunc(bind.Host))
-			secondPath = normalizeGitPath(isWindows, ownerAttrPathFunc(bind.Identity))
+			credPath = normalizeGitPath(ownerCredPathFunc(bind.Host))
+			secondPath = normalizeGitPath(ownerAttrPathFunc(bind.Identity))
 			directives = ownerIncludePatterns(bind.Host, bind.Path)
 		case ScopeDirectory:
-			credPath = normalizeGitPath(isWindows, credPathFunc(bind.Host))
-			secondPath = normalizeGitPath(isWindows, identityPathFunc(bind.Identity))
-			directives = directoryIncludePatterns(isWindows, bind.Path)
+			credPath = normalizeGitPath(credPathFunc(bind.Host))
+			secondPath = normalizeGitPath(identityPathFunc(bind.Identity))
+			directives = directoryIncludePatterns(bind.Path)
 		default:
-			credPath = normalizeGitPath(isWindows, credPathFunc(bind.Host))
-			secondPath = normalizeGitPath(isWindows, identityPathFunc(bind.Identity))
-			directives = repositoryIncludePatterns(isWindows, bind.Path)
+			credPath = normalizeGitPath(credPathFunc(bind.Host))
+			secondPath = normalizeGitPath(identityPathFunc(bind.Identity))
+			directives = repositoryIncludePatterns(bind.Path)
 		}
-		for _, dir := range directives {
-			fmt.Fprintf(&b, "[includeIf %s]\n", escapeGitConfigSubsection(dir))
-			fmt.Fprintf(&b, "\tpath = %s\n", escapeGitConfigValue(credPath))
-			fmt.Fprintf(&b, "\tpath = %s\n", escapeGitConfigValue(secondPath))
+		for _, directive := range directives {
+			// Retain each occurrence and its two paths, even when another
+			// binding uses the same include condition.
+			cfg.Sections = append(cfg.Sections, configSubsection("includeIf", directive, gitconfig.Options{
+				{Key: "path", Value: credPath},
+				{Key: "path", Value: secondPath},
+			}))
 		}
 	}
 	return encodeManagedConfig(cfg)
@@ -338,55 +331,50 @@ func parseAuthConfigBindings(data []byte) ([]Binding, error) {
 		if !section.IsName("gh-auth-binding") {
 			continue
 		}
-		idName := lastValue(s.values, "identity")
-		host, err := NormalizeHost(lastValue(s.values, "host"))
-		if err != nil {
-			return nil, fmt.Errorf("binding %q: %w", s.subsection, err)
-		}
-		if err := ValidateName(idName); err != nil {
-			return nil, fmt.Errorf("binding %q: %w", s.subsection, err)
-		}
-		dir := lastValue(s.values, "directory")
-		repo := lastValue(s.values, "repository")
-		owner := lastValue(s.values, "owner")
-		setCount := 0
-		if dir != "" {
-			setCount++
-		}
-		if repo != "" {
-			setCount++
-		}
-		if owner != "" {
-			setCount++
-		}
-		if setCount > 1 {
-			return nil, fmt.Errorf("binding %q sets multiple scope targets", s.subsection)
-		}
-		switch {
-		case owner != "":
-			normOwner, err := NormalizeOwner(owner)
+		for _, subsection := range section.Subsections {
+			idName := subsection.Option("identity")
+			host, err := NormalizeHost(subsection.Option("host"))
 			if err != nil {
-				return nil, fmt.Errorf("binding %q: %w", s.subsection, err)
+				return nil, fmt.Errorf("binding %q: %w", subsection.Name, err)
+			}
+			if err := ValidateName(idName); err != nil {
+				return nil, fmt.Errorf("binding %q: %w", subsection.Name, err)
+			}
+			dir, repo, owner := subsection.Option("directory"), subsection.Option("repository"), subsection.Option("owner")
+			setCount := 0
+			for _, target := range []string{dir, repo, owner} {
+				if target != "" {
+					setCount++
+				}
+			}
+			if setCount > 1 {
+				return nil, fmt.Errorf("binding %q sets multiple scope targets", subsection.Name)
+			}
+			var kind ScopeKind
+			var path string
+			switch {
+			case owner != "":
+				kind = ScopeOwner
+				path, err = NormalizeOwner(owner)
+				if err != nil {
+					return nil, fmt.Errorf("binding %q: %w", subsection.Name, err)
+				}
+			case dir != "":
+				kind, path = ScopeDirectory, dir
+			case repo != "":
+				kind, path = ScopeRepository, repo
+			default:
+				return nil, fmt.Errorf("binding %q missing owner, directory, or repository", subsection.Name)
+			}
+			if kind != ScopeOwner {
+				if err := validateGitDirPath(path); err != nil {
+					return nil, fmt.Errorf("binding %q: %w", subsection.Name, err)
+				}
+				path = normalizeGitPath(path)
 			}
 			bindings = append(bindings, Binding{
-				Identity: idName,
-				Host:     host,
-				Kind:     ScopeOwner,
-				Path:     normOwner,
+				Identity: idName, Host: host, Kind: kind, Path: path,
 			})
-		case dir != "":
-			bindings = append(bindings, Binding{
-				Identity: idName, Host: host, Kind: kind, Path: normalizeGitPath(path),
-			})
-		case repo != "":
-			bindings = append(bindings, Binding{
-				Identity: idName,
-				Host:     host,
-				Kind:     ScopeRepository,
-				Path:     normalizeGitPath(isWindows, repo),
-			})
-		default:
-			return nil, fmt.Errorf("binding %q missing owner, directory, or repository", s.subsection)
 		}
 	}
 	return sortBindings(bindings), nil

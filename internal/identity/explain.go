@@ -897,8 +897,8 @@ func detectMultiOwnerAttributionWarning(
 	if !probe.isBare && !probe.isModuleSubmodule {
 		candidate := probe.mainWorktreeRoot
 		for _, b := range snap.Bindings {
-			matched := (b.Kind == ScopeRepository && pathsEqual(isWindowsPlatform, b.Path, probe.commonDir)) ||
-				(b.Kind == ScopeDirectory && candidate != "" && pathIsWithin(isWindowsPlatform, candidate, b.Path))
+			matched := (b.Kind == ScopeRepository && pathsEqual(b.Path, probe.commonDir)) ||
+				(b.Kind == ScopeDirectory && candidate != "" && pathIsWithin(candidate, b.Path))
 			if !matched {
 				continue
 			}
@@ -947,7 +947,7 @@ func detectMultiOwnerAttributionWarning(
 		effEmail string
 	}
 	var contributing []attributedMatch
-	for _, b := range sortBindings(isWindowsPlatform, attributedOwners) {
+	for _, b := range sortBindings(attributedOwners) {
 		id := snap.Identities[b.Identity]
 		if !ownerBindingMatchesFetchURLs(b, id, urls) {
 			continue
@@ -1411,10 +1411,10 @@ func inspectLiveGitProvenance(ctx context.Context, opts ExplainOptions, in liveG
 			boundAttrPath = store.canonicalManagedPath(store.IdentityAttributionPath(boundID.Name))
 		}
 		isBoundIdentityOrigin := func(origin string) bool {
-			if boundIDPath != "" && pathsEqual(isWindowsPlatform, origin, boundIDPath) {
+			if boundIDPath != "" && pathsEqual(origin, boundIDPath) {
 				return true
 			}
-			if boundAttrPath != "" && pathsEqual(isWindowsPlatform, origin, boundAttrPath) {
+			if boundAttrPath != "" && pathsEqual(origin, boundAttrPath) {
 				return true
 			}
 			return false

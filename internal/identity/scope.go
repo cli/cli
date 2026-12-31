@@ -72,7 +72,7 @@ func (p *ScopeProvider) HasOwnerBindings(host string) bool {
 	if err != nil {
 		return false
 	}
-	snap, err := p.loadSnapshot(context.Background())
+	snap, err := p.loadSnapshot()
 	if err != nil || len(snap.Bindings) == 0 {
 		return false
 	}
@@ -235,7 +235,7 @@ func (p *ScopeProvider) repoHTTPSRemoteOwners(ctx context.Context, cwdCanon, nor
 	return owners, err
 }
 
-func (p *ScopeProvider) loadSnapshot(_ context.Context) (StoreSnapshot, error) {
+func (p *ScopeProvider) loadSnapshot() (StoreSnapshot, error) {
 	p.snapshotOnce.Do(func() {
 		p.snapshot, p.snapshotErr = p.store.LoadSnapshotReadOnly()
 	})

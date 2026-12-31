@@ -168,7 +168,9 @@ func TestPlatformFormatting(t *testing.T) {
 			func(host string) string { return "/cfg/credentials/owners/" + host + ".gitconfig" },
 			func(name string) string { return "/cfg/identities/" + name + ".gitconfig" },
 			func(name string) string { return "/cfg/identities/attribution/" + name + ".gitconfig" },
-		))
+		)
+		require.NoError(t, err)
+		rendered := string(data)
 		assert.NotContains(t, rendered, "[credential")
 		assert.NotContains(t, rendered, "--identity")
 		hostGlob := asciiCaseInsensitiveGlob("github.com")
@@ -176,16 +178,16 @@ func TestPlatformFormatting(t *testing.T) {
 		assert.Contains(t, rendered, `[includeIf "hasconfig:remote.*.url:https://*@`+hostGlob+`/[aA][cC][mM][eE]/**"]`)
 		assert.Contains(t, rendered, `[includeIf "hasconfig:remote.*.url:https://`+hostGlob+`:443/[aA][cC][mM][eE]/**"]`)
 		assert.Contains(t, rendered, `[includeIf "hasconfig:remote.*.url:https://*@`+hostGlob+`:443/[aA][cC][mM][eE]/**"]`)
-		assert.Contains(t, rendered, `path = "/cfg/credentials/owners/github.com.gitconfig"`)
-		assert.Contains(t, rendered, `path = "/cfg/identities/attribution/owner-id.gitconfig"`)
-		assert.NotContains(t, rendered, `path = "/cfg/identities/owner-id.gitconfig"`)
+		assert.Contains(t, rendered, "path = /cfg/credentials/owners/github.com.gitconfig\n")
+		assert.Contains(t, rendered, "path = /cfg/identities/attribution/owner-id.gitconfig\n")
+		assert.NotContains(t, rendered, "path = /cfg/identities/owner-id.gitconfig\n")
 		assert.NotContains(t, rendered, "ssh://")
 		assert.NotContains(t, rendered, "git@")
 
-		idxOwner := indexOf(t, rendered, `owner = "acme"`)
-		idxRoot := indexOf(t, rendered, `directory = "/work"`)
-		idxDeep := indexOf(t, rendered, `directory = "/work/team"`)
-		idxRepo := indexOf(t, rendered, `repository = "/work/team/app/.git"`)
+		idxOwner := indexOf(t, rendered, "owner = acme\n")
+		idxRoot := indexOf(t, rendered, "directory = /work\n")
+		idxDeep := indexOf(t, rendered, "directory = /work/team\n")
+		idxRepo := indexOf(t, rendered, "repository = /work/team/app/.git\n")
 		assert.Less(t, idxOwner, idxRoot)
 		assert.Less(t, idxRoot, idxDeep)
 		assert.Less(t, idxDeep, idxRepo)
@@ -201,17 +203,24 @@ func TestPlatformFormatting(t *testing.T) {
 	})
 
 	t.Run("renderCredentialConfig uses plain gh auth git-credential without useHttpPath", func(t *testing.T) {
-		unixCred := string(renderCredentialConfig(false, "github.com", "/usr/local/bin/gh"))
+		data, err := renderCredentialConfig("github.com", "/usr/local/bin/gh")
+		require.NoError(t, err)
+		unixCred := string(data)
 		assert.Contains(t, unixCred, `[credential "https://github.com"]`)
 		assert.Contains(t, unixCred, `[credential "https://gist.github.com"]`)
-		assert.Contains(t, unixCred, "\thelper =\n")
-		assert.Contains(t, unixCred, `helper = "!'/usr/local/bin/gh' auth git-credential"`)
+		decoded, err := decodeManagedConfig(data)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"", "!'/usr/local/bin/gh' auth git-credential"}, decoded.Section("credential").Subsection("https://github.com").OptionAll("helper"))
 		assert.NotContains(t, unixCred, "useHttpPath")
-
-		ownerCred := string(renderOwnerCredentialConfig(false, "github.com", "/usr/local/bin/gh"))
+		ownerData, err := renderOwnerCredentialConfig("github.com", "/usr/local/bin/gh")
+		require.NoError(t, err)
+		ownerCred := string(ownerData)
 		assert.Contains(t, ownerCred, `[credential "https://github.com"]`)
-		assert.Contains(t, ownerCred, "\tusername =\n")
-		assert.Contains(t, ownerCred, "\tuseHttpPath = true\n")
+		ownerDecoded, err := decodeManagedConfig(ownerData)
+		require.NoError(t, err)
+		ownerSection := ownerDecoded.Section("credential").Subsection("https://github.com")
+		assert.Equal(t, []string{""}, ownerSection.OptionAll("username"))
+		assert.Equal(t, "true", ownerSection.Option("useHttpPath"))
 		assert.NotContains(t, ownerCred, "gist.github.com")
 		assert.NotContains(t, unixCred, "--identity")
 
@@ -1988,7 +1997,9 @@ func TestOwnerValidationAndStoreLifecycle(t *testing.T) {
 		require.Error(t, err, "CreateIdentity must refuse symlinked attribution directory")
 
 		// Even if identities/bob.gitconfig already exists, DeleteIdentity and Reset must never delete outside victims.
-		require.NoError(t, os.WriteFile(store.IdentityPath("bob"), renderIdentityConfig(Identity{Name: "bob", Host: "github.com", Account: "bob"}), 0o600))
+		data, err := renderIdentityConfig(Identity{Name: "bob", Host: "github.com", Account: "bob"})
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(store.IdentityPath("bob"), data, 0o600))
 		_, _, err = store.DeleteIdentity(t.Context(), "bob")
 		require.NoError(t, err)
 

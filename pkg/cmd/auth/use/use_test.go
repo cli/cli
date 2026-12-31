@@ -1901,6 +1901,38 @@ func TestUseRun(t *testing.T) {
 			},
 		},
 		{
+			name: "owner binding accepts the normalized GitHub alias and preserves quoted attribution",
+			accounts: []testAcct{
+				{host: "github.com", user: "bob", active: true},
+				{host: "gist.github.com", user: "gist-user", active: true},
+			},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				_, err := env.store.CreateIdentity(t.Context(), idstore.Identity{
+					Name:    "work+ci@corp",
+					Host:    "github.com",
+					Account: "bob",
+					GitName: `Bob "CI" \ Team`,
+				})
+				require.NoError(t, err)
+				return []string{"work+ci@corp", "--owner", "AcMe", "--hostname", "API.GitHub.Com"}, env.workDir
+			},
+			wantStderr: []string{"Bound owner (acme) to identity work+ci@corp (github.com account bob)"},
+			assertAfter: func(t *testing.T, env *useTestEnv, _, _ string) {
+				bindings, err := env.store.ListBindings()
+				require.NoError(t, err)
+				assert.Equal(t, []idstore.Binding{{
+					Identity: "work+ci@corp",
+					Host:     "github.com",
+					Kind:     idstore.ScopeOwner,
+					Path:     "acme",
+				}}, bindings)
+				cmd := exec.Command(env.gitPath, "config", "--file", env.store.IdentityAttributionPath("work+ci@corp"), "--get", "user.name")
+				out, err := cmd.Output()
+				require.NoError(t, err)
+				assert.Equal(t, "Bob \"CI\" \\ Team\n", string(out))
+			},
+		},
+		{
 			name: "owner bind checks non-gh credential helper consent non-interactively",
 			accounts: []testAcct{
 				{host: "github.com", user: "bob", active: true},

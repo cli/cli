@@ -436,7 +436,11 @@ func (s *Store) CreateIdentity(ctx context.Context, id Identity) (Identity, erro
 	if err := s.checkIdentityPathsNotSymlink(normalized.Name); err != nil {
 		return Identity{}, err
 	}
-	if err := writeFileAtomic(s.IdentityPath(normalized.Name), renderIdentityConfig(normalized), 0o600); err != nil {
+	data, err := renderIdentityConfig(normalized)
+	if err != nil {
+		return Identity{}, err
+	}
+	if err := writeFileAtomic(s.IdentityPath(normalized.Name), data, 0o600); err != nil {
 		return Identity{}, fmt.Errorf("writing identity %q: %w", normalized.Name, err)
 	}
 	if err := s.syncIdentityAttributionLocked(normalized); err != nil {
@@ -494,7 +498,11 @@ func (s *Store) UpdateIdentity(ctx context.Context, name string, mutate func(*Id
 	if err != nil {
 		return Identity{}, err
 	}
-	if err := writeFileAtomic(s.IdentityPath(normalized.Name), renderIdentityConfig(normalized), 0o600); err != nil {
+	data, err := renderIdentityConfig(normalized)
+	if err != nil {
+		return Identity{}, err
+	}
+	if err := writeFileAtomic(s.IdentityPath(normalized.Name), data, 0o600); err != nil {
 		return Identity{}, fmt.Errorf("writing identity %q: %w", normalized.Name, err)
 	}
 	if err := s.syncIdentityAttributionLocked(normalized); err != nil {
@@ -522,7 +530,10 @@ func (s *Store) syncIdentityAttributionLocked(id Identity) error {
 		return err
 	}
 	attrPath := s.IdentityAttributionPath(id.Name)
-	data := renderIdentityAttributionConfig(id)
+	data, err := renderIdentityAttributionConfig(id)
+	if err != nil {
+		return err
+	}
 	if len(data) == 0 {
 		if info, err := os.Lstat(attrPath); err == nil {
 			if info.Mode()&os.ModeSymlink != 0 {
@@ -939,7 +950,11 @@ func (s *Store) CreateIdentityAndBind(ctx context.Context, id Identity, b Bindin
 	if err != nil {
 		return Identity{}, err
 	}
-	if err := writeFileAtomic(idPath, renderIdentityConfig(normalized), 0o600); err != nil {
+	data, err := renderIdentityConfig(normalized)
+	if err != nil {
+		return Identity{}, err
+	}
+	if err := writeFileAtomic(idPath, data, 0o600); err != nil {
 		return Identity{}, fmt.Errorf("writing identity %q: %w", normalized.Name, err)
 	}
 	if err := s.syncIdentityAttributionLocked(normalized); err != nil {
@@ -1015,7 +1030,7 @@ func bindingPathsEqual(kind ScopeKind, a, b string) bool {
 	if kind == ScopeOwner {
 		return strings.EqualFold(a, b)
 	}
-	return pathsEqual(isWindowsPlatform, a, b)
+	return pathsEqual(a, b)
 }
 
 func (s *Store) validateCrossHostAttributionLocked(bindings []Binding, candidate Identity, kind ScopeKind, host, canonPath string) error {
@@ -1164,7 +1179,7 @@ func (s *Store) NestedAttributionWarnings(target Identity, targetBindings []Bind
 					})
 				}
 			case ScopeDirectory:
-				covers = kind != ScopeOwner && pathIsWithin(isWindowsPlatform, scopePath, b.Path)
+				covers = kind != ScopeOwner && pathIsWithin(scopePath, b.Path)
 			case ScopeRepository:
 				covers = kind == ScopeRepository && pathsEqual(scopePath, b.Path)
 			}
@@ -1219,7 +1234,7 @@ func (s *Store) NestedAttributionWarnings(target Identity, targetBindings []Bind
 						"Nested Git attribution: this %s (%s) will inherit user.name %q from owner binding %s on %s (identity %q); set `--git-name` on %q to override it.",
 						scopeLabel(tb.Kind), tbPath, tbNameID.GitName, tbNameOwner.Path, tbNameOwner.Host, tbNameID.Name, target.Name,
 					))
-				case tbNameOwner.Kind == tb.Kind && pathsEqual(isWindowsPlatform, tbNameOwner.Path, tbPath):
+				case tbNameOwner.Kind == tb.Kind && pathsEqual(tbNameOwner.Path, tbPath):
 					addWarn(fmt.Sprintf(
 						"Nested Git attribution: this %s (%s) will inherit user.name %q from %s binding to identity %q; set `--git-name` on %q to override it.",
 						scopeLabel(tb.Kind), tbPath, tbNameID.GitName, tbNameOwner.Host, tbNameID.Name, target.Name,
@@ -1238,7 +1253,7 @@ func (s *Store) NestedAttributionWarnings(target Identity, targetBindings []Bind
 						"Nested Git attribution: this %s (%s) will inherit user.email %q from owner binding %s on %s (identity %q); set `--git-email` on %q to override it.",
 						scopeLabel(tb.Kind), tbPath, tbEmailID.GitEmail, tbEmailOwner.Path, tbEmailOwner.Host, tbEmailID.Name, target.Name,
 					))
-				case tbEmailOwner.Kind == tb.Kind && pathsEqual(isWindowsPlatform, tbEmailOwner.Path, tbPath):
+				case tbEmailOwner.Kind == tb.Kind && pathsEqual(tbEmailOwner.Path, tbPath):
 					addWarn(fmt.Sprintf(
 						"Nested Git attribution: this %s (%s) will inherit user.email %q from %s binding to identity %q; set `--git-email` on %q to override it.",
 						scopeLabel(tb.Kind), tbPath, tbEmailID.GitEmail, tbEmailOwner.Host, tbEmailID.Name, target.Name,
@@ -1269,8 +1284,8 @@ func (s *Store) NestedAttributionWarnings(target Identity, targetBindings []Bind
 				continue
 			}
 
-			sameScopeOtherHost := tb.Kind != ScopeOwner && other.Kind == tb.Kind && other.Host != tb.Host && pathsEqual(isWindowsPlatform, other.Path, tbPath)
-			strictDescendant := tb.Kind == ScopeDirectory && other.Kind != ScopeOwner && pathIsWithin(isWindowsPlatform, other.Path, tbPath) && !pathsEqual(isWindowsPlatform, other.Path, tbPath)
+			sameScopeOtherHost := tb.Kind != ScopeOwner && other.Kind == tb.Kind && other.Host != tb.Host && pathsEqual(other.Path, tbPath)
+			strictDescendant := tb.Kind == ScopeDirectory && other.Kind != ScopeOwner && pathIsWithin(other.Path, tbPath) && !pathsEqual(other.Path, tbPath)
 			ownerCoversRepo := tb.Kind == ScopeOwner && other.Kind == ScopeRepository && slices.ContainsFunc(repoOwnersFor(other.Path, tb.Host), func(o string) bool {
 				return strings.EqualFold(o, tbPath)
 			})
@@ -1604,7 +1619,10 @@ func (s *Store) commitBindingsWithRollbackLocked(ctx context.Context, next []Bin
 		if _, err := os.Stat(ownerCredPath); os.IsNotExist(err) {
 			snaps = append(snaps, fileSnapshot{path: ownerCredPath, existed: false})
 		}
-		data := renderOwnerCredentialConfig(isWindowsPlatform, host, s.ghPath)
+		data, err := renderOwnerCredentialConfig(host, s.ghPath)
+		if err != nil {
+			return nil, nil, errors.Join(err, restoreSnapshots(snaps))
+		}
 		if err := writeFileAtomic(ownerCredPath, data, 0o600); err != nil {
 			return nil, nil, errors.Join(fmt.Errorf("writing owner credential config for %s: %w", host, err), restoreSnapshots(snaps))
 		}
