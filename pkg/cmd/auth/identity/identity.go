@@ -12,14 +12,15 @@ func NewCmdIdentity(f *cmdutil.Factory) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "identity <command>",
 		Short: "Manage reusable GitHub account identities",
-		Long: heredoc.Doc(`
+		Long: heredoc.Docf(`
 			Manage reusable GitHub account identities.
 
 			An identity gives a short name to a saved GitHub host and account. It does
 			not store tokens and does not apply automatically when created.
 
-			Each identity's host and account are immutable after creation.
-		`),
+			Each identity's host and account are immutable after creation. To bind an
+			identity to a repository or directory tree, run %[1]sgh auth use <name>%[1]s.
+		`, "`"),
 	}
 
 	cmd.AddCommand(NewCmdCreate(f, nil))

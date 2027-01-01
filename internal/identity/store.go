@@ -390,6 +390,27 @@ func (s *Store) SetBinding(ctx context.Context, b Binding) error {
 	return s.applyBindingLocked(ctx, id, b, nil)
 }
 
+// SetBindingIfIdentityUnchanged binds b only if, under the store lock, the
+// persisted identity still matches expected (Name, Host, Account). If another
+// process modified or replaced the identity in the meantime, it leaves bindings
+// unchanged and returns an error wrapping ErrIdentityChanged.
+func (s *Store) SetBindingIfIdentityUnchanged(ctx context.Context, b Binding, expected Identity) error {
+	unlock, err := acquireLock(ctx, s.lockPath())
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	id, err := s.GetIdentity(b.Identity)
+	if err != nil {
+		return err
+	}
+	if id != expected {
+		return errIdentityChanged(b.Identity, expected, id)
+	}
+	return s.applyBindingLocked(ctx, id, b, nil)
+}
+
 // CreateIdentityAndBind atomically creates an immutable identity and binds it
 // to scope b under a single advisory lock, rolling back both the new identity
 // file and binding files if updating global Git config fails.
@@ -468,7 +489,7 @@ func (s *Store) applyBindingLocked(ctx context.Context, id Identity, b Binding, 
 		Path:     canonPath,
 	})
 
-	return s.commitBindingsLocked(ctx, next, priorSnaps)
+	return s.commitBindingsLocked(ctx, next, priorSnaps, true)
 }
 
 // UnsetBinding removes bindings matching (kind, scopePath) and optional host.
@@ -513,7 +534,7 @@ func (s *Store) UnsetBinding(ctx context.Context, kind ScopeKind, scopePath, hos
 	if len(removed) == 0 {
 		return nil, ErrBindingNotFound
 	}
-	if err := s.commitBindingsLocked(ctx, kept, nil); err != nil {
+	if err := s.commitBindingsLocked(ctx, kept, nil, len(kept) == 0); err != nil {
 		return nil, err
 	}
 	return removed, nil
@@ -586,7 +607,7 @@ func (s *Store) deleteIdentity(ctx context.Context, name string, checkExpected b
 	var restoreGlobal func() error
 
 	if len(removed) > 0 {
-		snaps, globalRestore, err := s.commitBindingsWithRollbackLocked(ctx, kept, nil)
+		snaps, globalRestore, err := s.commitBindingsWithRollbackLocked(ctx, kept, nil, true)
 		if err != nil {
 			return Identity{}, nil, err
 		}
@@ -620,15 +641,15 @@ func bindingsMatch(a, b []Binding) bool {
 	return true
 }
 
-// commitBindingsLocked writes credentials/<host>.gitconfig and auth.gitconfig,
-// updates the global Git include, and prunes orphaned credential files only
-// after auth.gitconfig and global config are published.
-func (s *Store) commitBindingsLocked(ctx context.Context, next []Binding, priorSnaps []fileSnapshot) error {
-	_, _, err := s.commitBindingsWithRollbackLocked(ctx, next, priorSnaps)
+// commitBindingsLocked writes per-host credential configs and auth.gitconfig,
+// optionally updates the global Git include, and prunes orphaned credential
+// files only after the retained configuration is published.
+func (s *Store) commitBindingsLocked(ctx context.Context, next []Binding, priorSnaps []fileSnapshot, updateInclude bool) error {
+	_, _, err := s.commitBindingsWithRollbackLocked(ctx, next, priorSnaps, updateInclude)
 	return err
 }
 
-func (s *Store) commitBindingsWithRollbackLocked(ctx context.Context, next []Binding, priorSnaps []fileSnapshot) ([]fileSnapshot, func() error, error) {
+func (s *Store) commitBindingsWithRollbackLocked(ctx context.Context, next []Binding, priorSnaps []fileSnapshot, updateInclude bool) ([]fileSnapshot, func() error, error) {
 	snaps := append([]fileSnapshot(nil), priorSnaps...)
 	authSnap, err := captureSnapshot(s.AuthConfigPath())
 	if err != nil {
@@ -693,14 +714,17 @@ func (s *Store) commitBindingsWithRollbackLocked(ctx context.Context, next []Bin
 		}
 	}
 
-	// 3. Update global Git config include (capturing a rollback hook if mutated).
-	authCanon, err := CanonicalizeFSPath(s.AuthConfigPath())
-	if err != nil {
-		return nil, nil, errors.Join(err, restoreSnapshots(snaps))
-	}
-	restoreGlobal, err := s.updateGlobalInclude(ctx, authCanon, len(next) > 0)
-	if err != nil {
-		return nil, nil, errors.Join(fmt.Errorf("updating global Git configuration: %w", err), restoreSnapshots(snaps))
+	// 3. Nonfinal unset leaves the user's global include state untouched.
+	var restoreGlobal func() error
+	if updateInclude {
+		authCanon, err := CanonicalizeFSPath(s.AuthConfigPath())
+		if err != nil {
+			return nil, nil, errors.Join(err, restoreSnapshots(snaps))
+		}
+		restoreGlobal, err = s.updateGlobalInclude(ctx, authCanon, len(next) > 0)
+		if err != nil {
+			return nil, nil, errors.Join(fmt.Errorf("updating global Git configuration: %w", err), restoreSnapshots(snaps))
+		}
 	}
 
 	// 4. Prune orphaned credential files ONLY AFTER auth.gitconfig and global config are live.

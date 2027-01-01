@@ -6,8 +6,8 @@ import (
 )
 
 const (
-	statusLoggedIn  = "logged in"
-	statusLoggedOut = "logged out"
+	statusLoggedIn  = idstore.StatusLoggedIn
+	statusLoggedOut = idstore.StatusLoggedOut
 )
 
 var identityJSONFields = []string{
