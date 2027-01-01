@@ -5,7 +5,7 @@
 
 set -euo pipefail
 
-IMAGE=${GH_APIHOST_IMAGE:-golang:1.26}
+IMAGE=${GH_APIHOST_IMAGE:-golang:1.27}
 MODULE_CACHE_VOLUME=gh-api-host-gateway-gomodcache
 BUILD_CACHE_VOLUME=gh-api-host-gateway-gobuildcache
 
