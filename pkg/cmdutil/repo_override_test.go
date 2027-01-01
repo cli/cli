@@ -1,9 +1,16 @@
 package cmdutil
 
 import (
+	"context"
+	"net/http"
+	"strings"
 	"testing"
 
+	"github.com/cli/cli/v2/internal/authresolve"
+	"github.com/cli/cli/v2/internal/config"
+	"github.com/cli/cli/v2/internal/gh"
 	"github.com/spf13/cobra"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -65,6 +72,144 @@ func Test_EnableRepoOverride_authCheckIntegration(t *testing.T) {
 
 			require.True(t, ranLeaf, "leaf command should have executed")
 			require.Equal(t, tt.wantAuthChecked, gotAuthChecked)
+		})
+	}
+}
+
+type stubDefaultOwnerScopeProvider struct {
+	ownerMatches map[string]authresolve.ScopeMatch
+}
+
+func (s *stubDefaultOwnerScopeProvider) HasOwnerBindings(host string) bool {
+	for k := range s.ownerMatches {
+		if strings.HasPrefix(k, strings.ToLower(host)+":") {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *stubDefaultOwnerScopeProvider) ResolveScope(_ context.Context, _ string) (authresolve.ScopeMatch, bool, error) {
+	return authresolve.ScopeMatch{}, false, nil
+}
+
+func (s *stubDefaultOwnerScopeProvider) ResolvePathScope(_ context.Context, _ string) (authresolve.ScopeMatch, bool, error) {
+	return authresolve.ScopeMatch{}, false, nil
+}
+
+func (s *stubDefaultOwnerScopeProvider) ResolveScopeForOwner(_ context.Context, host, owner string) (authresolve.ScopeMatch, bool, error) {
+	m, ok := s.ownerMatches[strings.ToLower(host)+":"+strings.ToLower(owner)]
+	return m, ok, nil
+}
+
+func Test_EnableRepoOverride_setsDefaultOwnerForIDOnlyMutation(t *testing.T) {
+	cfg, _ := config.NewIsolatedTestConfig(t, "")
+	_, err := cfg.Authentication().Login("github.com", "alice", "ALICE_TOK", "https", false)
+	require.NoError(t, err)
+	_, err = cfg.Authentication().Login("github.com", "bob", "BOB_TOK", "https", false)
+	require.NoError(t, err)
+	require.NoError(t, cfg.Authentication().SwitchUser("github.com", "alice"))
+
+	sp := &stubDefaultOwnerScopeProvider{
+		ownerMatches: map[string]authresolve.ScopeMatch{
+			"github.com:acme": {
+				Identity:  "acme-bob",
+				Host:      "github.com",
+				Account:   "bob",
+				Source:    authresolve.SourceBindingOwner,
+				ScopePath: "acme",
+			},
+		},
+	}
+
+	tests := []struct {
+		name      string
+		ghRepoEnv string
+		args      []string
+		reqURL    string
+		reqBody   string
+		wantToken string
+	}{
+		{
+			name:      "repo-override command with -R sets default owner",
+			args:      []string{"issue", "create", "-R", "acme/app"},
+			reqURL:    "https://api.github.com/graphql",
+			reqBody:   `{"query":"mutation { createIssue(input:{repositoryId:\"R_1\"}) { issue { id } } }"}`,
+			wantToken: "BOB_TOK",
+		},
+		{
+			name:      "repo-override command with GH_REPO sets default owner",
+			ghRepoEnv: "acme/app",
+			args:      []string{"issue", "create"},
+			reqURL:    "https://api.github.com/graphql",
+			reqBody:   `{"query":"mutation { createIssue(input:{repositoryId:\"R_1\"}) { issue { id } } }"}`,
+			wantToken: "BOB_TOK",
+		},
+		{
+			name:      "repo-override -R takes precedence over GH_REPO",
+			ghRepoEnv: "acme/app",
+			args:      []string{"issue", "create", "-R", "other/app"},
+			reqURL:    "https://api.github.com/graphql",
+			reqBody:   `{"query":"mutation { createIssue(input:{repositoryId:\"R_1\"}) { issue { id } } }"}`,
+			wantToken: "ALICE_TOK",
+		},
+		{
+			name:      "non-repo-override command ignores GH_REPO for ownerless request",
+			ghRepoEnv: "acme/app",
+			args:      []string{"gist", "create"},
+			reqURL:    "https://api.github.com/user",
+			wantToken: "ALICE_TOK",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("GH_REPO", tt.ghRepoEnv)
+
+			resolver := authresolve.New(func() (gh.Config, error) { return cfg, nil })
+			resolver.SetScopeProvider(sp)
+
+			var gotToken string
+			runOwnerlessReq := func(cmd *cobra.Command, _ []string) error {
+				method := http.MethodGet
+				var body *strings.Reader
+				if tt.reqBody != "" {
+					method = http.MethodPost
+					body = strings.NewReader(tt.reqBody)
+				}
+				var req *http.Request
+				var reqErr error
+				if body != nil {
+					req, reqErr = http.NewRequest(method, tt.reqURL, body)
+				} else {
+					req, reqErr = http.NewRequest(method, tt.reqURL, nil)
+				}
+				if reqErr != nil {
+					return reqErr
+				}
+				cred, _, resErr := resolver.ActiveTokenWithRefreshForRequest(cmd.Context(), "github.com", req)
+				if resErr != nil {
+					return resErr
+				}
+				gotToken = cred.Token
+				return nil
+			}
+
+			root := &cobra.Command{Use: "gh"}
+			f := &Factory{AccountResolver: resolver}
+
+			issueCmd := &cobra.Command{Use: "issue"}
+			EnableRepoOverride(issueCmd, f)
+			issueCmd.AddCommand(&cobra.Command{Use: "create", RunE: runOwnerlessReq})
+			root.AddCommand(issueCmd)
+
+			gistCmd := &cobra.Command{Use: "gist"}
+			gistCmd.AddCommand(&cobra.Command{Use: "create", RunE: runOwnerlessReq})
+			root.AddCommand(gistCmd)
+
+			root.SetArgs(tt.args)
+			require.NoError(t, root.Execute())
+			assert.Equal(t, tt.wantToken, gotToken)
 		})
 	}
 }

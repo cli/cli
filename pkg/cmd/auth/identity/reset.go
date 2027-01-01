@@ -88,7 +88,7 @@ func resetRun(opts *ResetOptions) error {
 	cs := opts.IO.ColorScheme()
 	fmt.Fprintf(opts.IO.ErrOut, "%s Resetting `gh` multi-account configuration will remove:\n", cs.WarningIcon())
 	fmt.Fprintf(opts.IO.ErrOut, "  - All saved identity profiles in identities/ (%s)\n", formatInspectIdentities(inspect))
-	fmt.Fprintf(opts.IO.ErrOut, "  - All repository and directory bindings in auth.gitconfig (%s)\n", formatInspectBindings(inspect))
+	fmt.Fprintf(opts.IO.ErrOut, "  - All repository, directory, and owner bindings in auth.gitconfig (%s)\n", formatInspectBindings(inspect))
 	fmt.Fprintf(opts.IO.ErrOut, "  - Managed scoped Git credential helper configs in credentials/ (%s)\n", formatInspectCredentials(inspect))
 	fmt.Fprintf(opts.IO.ErrOut, "  - The managed [include] entry in global Git config (%s)\n", formatInspectGlobalInclude(inspect))
 	fmt.Fprintln(opts.IO.ErrOut, "  Repository files, commits, worktrees, and saved accounts/tokens in hosts.yml will not be modified or deleted.")
@@ -117,6 +117,10 @@ func resetRun(opts *ResetOptions) error {
 		fmt.Fprintf(opts.IO.ErrOut, "  Removed %s: %s\n",
 			text.Pluralize(len(res.RemovedIdentities), "identity profile"), strings.Join(res.RemovedIdentities, ", "))
 	}
+	if len(res.RemovedAttributionFiles) > 0 {
+		fmt.Fprintf(opts.IO.ErrOut, "  Removed %s\n",
+			text.Pluralize(len(res.RemovedAttributionFiles), "attribution config"))
+	}
 	if res.AuthConfigRemoved {
 		if res.BindingsParseable {
 			fmt.Fprintf(opts.IO.ErrOut, "  Removed auth.gitconfig (%s)\n",
@@ -139,6 +143,9 @@ func resetRun(opts *ResetOptions) error {
 
 func formatInspectIdentities(inspect idstore.ResetInspectResult) string {
 	if len(inspect.IdentityFiles) == 0 {
+		if len(inspect.AttributionFiles) > 0 {
+			return text.Pluralize(len(inspect.AttributionFiles), "attribution config")
+		}
 		return "none found"
 	}
 	summary := fmt.Sprintf("%s: %s",
@@ -146,6 +153,10 @@ func formatInspectIdentities(inspect idstore.ResetInspectResult) string {
 		strings.Join(inspect.IdentityFiles, ", "))
 	if len(inspect.MalformedIdentities) > 0 {
 		summary += fmt.Sprintf("; %d malformed", len(inspect.MalformedIdentities))
+	}
+	if len(inspect.AttributionFiles) > 0 {
+		summary += fmt.Sprintf("; %s",
+			text.Pluralize(len(inspect.AttributionFiles), "attribution config"))
 	}
 	return summary
 }
