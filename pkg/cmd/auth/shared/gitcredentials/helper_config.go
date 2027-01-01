@@ -3,12 +3,10 @@ package gitcredentials
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"strings"
 
 	"github.com/cli/cli/v2/git"
 	"github.com/cli/cli/v2/internal/ghinstance"
-	"github.com/google/shlex"
 )
 
 // A HelperConfig is used to configure and inspect the state of git credential helpers.
@@ -52,7 +50,7 @@ func (hc *HelperConfig) ConfigureOurs(hostname string) error {
 		configureCmd, err := hc.GitClient.Command(ctx,
 			"config", "--global", "--add",
 			credHelperKey,
-			fmt.Sprintf("!%s auth git-credential", shellQuote(hc.SelfExecutablePath)),
+			git.CredentialHelperCommand(hc.SelfExecutablePath),
 		)
 		if err != nil {
 			configErr = err
@@ -76,35 +74,7 @@ func (h Helper) IsConfigured() bool {
 
 // IsOurs returns true if the helper command is the GitHub CLI credential helper
 func (h Helper) IsOurs() bool {
-	// Git runs a helper value as a shell command if it starts with "!" or is an absolute path. Otherwise, it runs
-	// git-credential-<value>, which cannot be us.
-	cmdLine := h.Cmd
-	if strings.HasPrefix(cmdLine, "!") {
-		cmdLine = cmdLine[1:]
-	} else if !isGitAbsolutePath(cmdLine) {
-		return false
-	}
-
-	args, err := shlex.Split(cmdLine)
-	if err != nil || len(args) == 0 {
-		return false
-	}
-
-	return strings.TrimSuffix(filepath.Base(args[0]), ".exe") == "gh"
-}
-
-// isGitAbsolutePath reports whether p is in a common absolute path form that git runs as a command line.
-//
-// When gh configures the helper itself, the value always starts with "!" followed by the path to the gh executable,
-// so it never gets here. This is for users who configured gh as their helper by hand, possibly in a form we would not
-// write ourselves. Git still runs gh for them, so we should treat it as ours rather than ask them to replace a working
-// setup.
-func isGitAbsolutePath(p string) bool {
-	// On Windows, filepath.IsAbs rejects paths without a drive or UNC volume, but git accepts them. Git for Windows
-	// runs helpers through its MSYS shell, so a leading "/", as in "/c/Users/...", is the only such form that works
-	// there. We deliberately skip the rarer forms git also accepts, such as "C:gh.exe" or a leading "\", which the
-	// shell would mangle anyway.
-	return filepath.IsAbs(p) || strings.HasPrefix(p, "/")
+	return git.IsCredentialHelper(h.Cmd)
 }
 
 // ConfiguredHelper returns the configured git credential helper for a given hostname.
@@ -133,11 +103,4 @@ func (hc *HelperConfig) ConfiguredHelper(hostname string) (Helper, error) {
 func keyFor(hostname string) string {
 	host := strings.TrimSuffix(ghinstance.HostPrefix(hostname), "/")
 	return fmt.Sprintf("credential.%s.helper", host)
-}
-
-func shellQuote(s string) string {
-	if strings.ContainsAny(s, " $\\") {
-		return "'" + s + "'"
-	}
-	return s
 }

@@ -83,6 +83,8 @@ type Worktree struct {
 	// Prunable indicates that the worktree's administrative files reference
 	// a working directory that no longer exists.
 	Prunable bool
+	// Bare indicates that this entry represents a bare repository.
+	Bare bool
 }
 
 // WorktreeForBranch returns the worktree that has branch checked out, or nil

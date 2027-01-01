@@ -1,9 +1,9 @@
 package gitcredentials
 
 import (
-	"fmt"
 	"strings"
 
+	"github.com/cli/cli/v2/git"
 	"github.com/cli/cli/v2/internal/ghinstance"
 )
 
@@ -33,7 +33,7 @@ func (hc *FakeHelperConfig) ConfigureOurs(hostname string) error {
 
 	for _, credHelperKey := range credHelperKeys {
 		hc.Helpers[credHelperKey] = Helper{
-			Cmd: fmt.Sprintf("!%s auth git-credential", shellQuote(hc.SelfExecutablePath)),
+			Cmd: git.CredentialHelperCommand(hc.SelfExecutablePath),
 		}
 	}
 

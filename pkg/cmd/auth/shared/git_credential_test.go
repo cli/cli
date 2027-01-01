@@ -87,7 +87,7 @@ func TestSetup_refreshableExternalHelper_acceptGh(t *testing.T) {
 	// Accepting the prompt configures gh as the helper, so no reject is issued; only the config writes run.
 	cs.Register(`git config --global --replace-all credential\.`, 0, "")
 	cs.Register(`git config --global --add credential\.`, 0, "", func(args []string) {
-		if val := args[len(args)-1]; val != "!/path/to/gh auth git-credential" {
+		if val := args[len(args)-1]; val != "!'/path/to/gh' auth git-credential" {
 			t.Errorf("global credential helper configured to %q", val)
 		}
 	})
@@ -129,7 +129,7 @@ func TestGitCredentialsSetup_setOurs_GH(t *testing.T) {
 		if key := args[len(args)-2]; key != "credential.https://github.com.helper" {
 			t.Errorf("git config key was %q", key)
 		}
-		if val := args[len(args)-1]; val != "!/path/to/gh auth git-credential" {
+		if val := args[len(args)-1]; val != "!'/path/to/gh' auth git-credential" {
 			t.Errorf("global credential helper configured to %q", val)
 		}
 	})
@@ -145,7 +145,7 @@ func TestGitCredentialsSetup_setOurs_GH(t *testing.T) {
 		if key := args[len(args)-2]; key != "credential.https://gist.github.com.helper" {
 			t.Errorf("git config key was %q", key)
 		}
-		if val := args[len(args)-1]; val != "!/path/to/gh auth git-credential" {
+		if val := args[len(args)-1]; val != "!'/path/to/gh' auth git-credential" {
 			t.Errorf("global credential helper configured to %q", val)
 		}
 	})
@@ -179,7 +179,7 @@ func TestSetup_setOurs_nonGH(t *testing.T) {
 		if key := args[len(args)-2]; key != "credential.https://example.com.helper" {
 			t.Errorf("git config key was %q", key)
 		}
-		if val := args[len(args)-1]; val != "!/path/to/gh auth git-credential" {
+		if val := args[len(args)-1]; val != "!'/path/to/gh' auth git-credential" {
 			t.Errorf("global credential helper configured to %q", val)
 		}
 	})
@@ -287,7 +287,7 @@ func TestPrompt_expiring_alreadyOurs(t *testing.T) {
 				return slices.Index(options, "Set up gh as your Git credential helper (recommended)"), nil
 			},
 		},
-		HelperConfig: &stubHelperConfig{helper: gitcredentials.Helper{Cmd: "!/path/to/gh auth git-credential"}},
+		HelperConfig: &stubHelperConfig{helper: gitcredentials.Helper{Cmd: "!'/path/to/gh' auth git-credential"}},
 	}
 
 	err := f.Prompt("github.com", true)
@@ -311,7 +311,7 @@ func TestSetup_expiring_externalHelper_configuresOurs(t *testing.T) {
 	// Configuring gh writes the helper config; no reject and no prompt are expected for an expiring login.
 	cs.Register(`git config --global --replace-all credential\.`, 0, "")
 	cs.Register(`git config --global --add credential\.`, 0, "", func(args []string) {
-		if val := args[len(args)-1]; val != "!/path/to/gh auth git-credential" {
+		if val := args[len(args)-1]; val != "!'/path/to/gh' auth git-credential" {
 			t.Errorf("global credential helper configured to %q", val)
 		}
 	})
@@ -342,7 +342,7 @@ func TestDetectConfiguredHelper(t *testing.T) {
 		helperErr error
 		want      string
 	}{
-		{name: "ours", helper: gitcredentials.Helper{Cmd: "!/path/to/gh auth git-credential"}, want: "ours"},
+		{name: "ours", helper: gitcredentials.Helper{Cmd: "!'/path/to/gh' auth git-credential"}, want: "ours"},
 		{name: "other", helper: gitcredentials.Helper{Cmd: "osxkeychain"}, want: "other"},
 		{name: "none", helper: gitcredentials.Helper{}, want: "none"},
 		{name: "error", helperErr: errors.New("git config failed"), want: "error"},

@@ -1,0 +1,154 @@
+package identity
+
+import (
+	"errors"
+	"fmt"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/cli/cli/v2/internal/ghinstance"
+	ghauth "github.com/cli/go-gh/v2/pkg/auth"
+)
+
+// ScopeKind identifies whether a persistent binding targets a directory tree or
+// a repository family (main checkout and all linked worktrees).
+type ScopeKind string
+
+const (
+	// ScopeDirectory binds an identity to all non-bare, non-submodule
+	// repositories under a directory tree (and cwd outside a repository).
+	ScopeDirectory ScopeKind = "directory"
+	// ScopeRepository binds an identity to a single repository's common Git
+	// directory and all of its linked worktrees.
+	ScopeRepository ScopeKind = "repository"
+)
+
+// Identity represents a reusable Core HTTPS identity backed by
+// identities/<name>.gitconfig under the `gh` configuration directory.
+type Identity struct {
+	// Name is the identity identifier, matched case-insensitively on disk.
+	Name string `json:"name"`
+	// Host is the normalized lowercase GitHub hostname (for example "github.com").
+	Host string `json:"host"`
+	// Account is the GitHub login stored under the identity.
+	Account string `json:"account"`
+}
+
+// Binding associates a saved Identity with a canonical scope path for a
+// specific GitHub host.
+type Binding struct {
+	// Identity is the saved Identity.Name referenced by this binding.
+	Identity string `json:"identity"`
+	// Host is the normalized lowercase GitHub hostname this binding applies to.
+	Host string `json:"host"`
+	// Kind selects whether Path is a directory tree or a repository common Git dir.
+	Kind ScopeKind `json:"kind"`
+	// Path is the canonical forward-slash filesystem path of the bound directory
+	// (ScopeDirectory) or common Git directory (ScopeRepository).
+	Path string `json:"path"`
+}
+
+var (
+	// ErrIdentityExists is returned when creating an identity whose name
+	// already exists (compared case-insensitively to prevent collisions on
+	// case-insensitive filesystems).
+	ErrIdentityExists = errors.New("identity already exists")
+	// ErrIdentityNotFound is returned when a named identity does not exist.
+	ErrIdentityNotFound = errors.New("identity not found")
+	// ErrBindingNotFound is returned when unbinding a scope that has no binding.
+	ErrBindingNotFound = errors.New("binding not found")
+	// ErrNotGitRepository is returned when a repository scope is required
+	// outside a Git repository.
+	ErrNotGitRepository = errors.New("not a Git repository")
+	// ErrBareRepository is returned when attempting to bind a bare repository.
+	ErrBareRepository = errors.New("bare repositories are not supported")
+	// ErrSubmodule is returned when attempting to bind a Git submodule.
+	ErrSubmodule = errors.New("Git submodules are not supported")
+	// ErrDirectoryInsideRepo is returned when attempting to create a directory
+	// binding inside an existing Git working tree.
+	ErrDirectoryInsideRepo = errors.New("directory is inside an existing Git repository")
+	// ErrUnsupportedGitVersion is returned when the installed Git version is
+	// older than the minimum required for scope-aware config inspection.
+	ErrUnsupportedGitVersion = errors.New("Git 2.26 or newer is required")
+)
+
+const maxIdentityNameLen = 128
+
+var (
+	identityNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._@+-]*$`)
+	hostnamePattern     = regexp.MustCompile(`^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$`)
+	accountPattern      = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+)
+
+// windowsReservedNames cannot be used as file stems on Windows regardless of
+// extension (for example "CON.gitconfig").
+var windowsReservedNames = []string{
+	"CON", "PRN", "AUX", "NUL",
+	"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+	"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+}
+
+// ValidateName verifies that name is safe for both Git config subsection names
+// and cross-platform filenames under identities/<name>.gitconfig.
+func ValidateName(name string) error {
+	if name == "" {
+		return errors.New("identity name cannot be empty")
+	}
+	if len(name) > maxIdentityNameLen {
+		return fmt.Errorf("identity name must be at most %d characters", maxIdentityNameLen)
+	}
+	if !identityNamePattern.MatchString(name) {
+		return fmt.Errorf("identity name %q must start with an ASCII letter or digit and contain only ASCII letters, digits, '.', '_', '-', '@', and '+'", name)
+	}
+	if strings.Contains(name, "..") {
+		return fmt.Errorf("identity name %q cannot contain '..'", name)
+	}
+	stem, _, _ := strings.Cut(name, ".")
+	if slices.Contains(windowsReservedNames, strings.ToUpper(stem)) {
+		return fmt.Errorf("identity name %q cannot be used because it is reserved on some platforms", name)
+	}
+	return nil
+}
+
+// NormalizeHost validates a binding hostname and applies gh's authentication
+// hostname normalization. Explicit gist hosts remain separate so independently
+// configured gist accounts cannot be conflated with their parent host.
+func NormalizeHost(host string) (string, error) {
+	trimmed := strings.TrimSpace(host)
+	if trimmed == "" {
+		return "", errors.New("hostname cannot be empty")
+	}
+	if !hostnamePattern.MatchString(trimmed) {
+		return "", fmt.Errorf("invalid hostname %q", host)
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "gist.") {
+		return lower, nil
+	}
+	return ghauth.NormalizeHostname(lower), nil
+}
+
+// ValidateAccount checks that account is a non-empty GitHub login safe for
+// Git config values.
+func ValidateAccount(account string) error {
+	if account == "" {
+		return errors.New("account login cannot be empty")
+	}
+	if !accountPattern.MatchString(account) {
+		return fmt.Errorf("account login %q contains invalid characters", account)
+	}
+	return nil
+}
+
+// GistCredentialHost returns the separate gist hostname for host (such as
+// "gist.github.com" for "github.com" or "gist.tenant.ghe.com" for
+// "tenant.ghe.com") when ghinstance.GistHost(host) uses a distinct "gist."
+// subdomain. Hosts whose gists live under "<host>/gist/" return ("", false).
+func GistCredentialHost(host string) (string, bool) {
+	gistHost := strings.TrimSuffix(ghinstance.GistHost(host), "/")
+	if !strings.HasPrefix(strings.ToLower(gistHost), "gist.") {
+		return "", false
+	}
+	return strings.ToLower(gistHost), true
+}

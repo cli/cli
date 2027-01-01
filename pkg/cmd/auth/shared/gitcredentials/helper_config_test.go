@@ -2,7 +2,10 @@ package gitcredentials_test
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/cli/cli/v2/git"
@@ -54,7 +57,44 @@ func TestSetsCorrectCommandInGitConfig(t *testing.T) {
 	require.NoError(t, err)
 	output, err := cmd.Output()
 	require.NoError(t, err)
-	require.Equal(t, "!/path/to/gh auth git-credential\n", string(output))
+	require.Equal(t, "!'/path/to/gh' auth git-credential\n", string(output))
+
+	for _, tt := range []struct {
+		name        string
+		directory   string
+		withoutBang bool
+	}{
+		{name: "apostrophe path executes correctly through Git", directory: "o'connor"},
+		{name: "absolute helper without bang executes through Git", directory: "absolute", withoutBang: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("Unix shell fixture; native Windows formatting has separate coverage")
+			}
+			git.IsolateConfig(t)
+			root := t.TempDir()
+			executable := filepath.Join(root, tt.directory, "gh")
+			require.NoError(t, os.MkdirAll(filepath.Dir(executable), 0o700))
+			require.NoError(t, os.WriteFile(executable, []byte("#!/bin/sh\n[ \"$1\" = auth ] && [ \"$2\" = git-credential ] && [ \"$3\" = get ] || exit 97\nprintf 'username=fixture\\npassword=synthetic-fixture\\n'\n"), 0o700))
+			client := &git.Client{RepoDir: root}
+			helper := gitcredentials.HelperConfig{SelfExecutablePath: executable, GitClient: client}
+			require.NoError(t, helper.ConfigureOurs("example.invalid"))
+			if tt.withoutBang {
+				value := executable + " auth git-credential"
+				command, err := client.Command(t.Context(), "config", "--global", "--replace-all", "credential.https://example.invalid.helper", value)
+				require.NoError(t, err)
+				require.NoError(t, command.Run())
+				require.True(t, (gitcredentials.Helper{Cmd: value}).IsOurs())
+			}
+			client.Stdin = strings.NewReader("protocol=https\nhost=example.invalid\n\n")
+			command, err := client.Command(t.Context(), "credential", "fill")
+			require.NoError(t, err)
+			credential, err := command.Output()
+			require.NoError(t, err)
+			require.Contains(t, string(credential), "username=fixture\n")
+			require.Contains(t, string(credential), "password=synthetic-fixture\n")
+		})
+	}
 }
 
 func TestHelperIsOurs(t *testing.T) {
@@ -87,9 +127,13 @@ func TestHelperIsOurs(t *testing.T) {
 		},
 		{
 			name: "ours",
-			cmd:  "!/path/to/gh auth",
+			cmd:  "!/path/to/gh auth git-credential",
 			want: true,
 		},
+		{name: "incomplete command", cmd: "!gh auth", want: false},
+		{name: "custom shell command", cmd: "!gh auth git-credential; other", want: false},
+		{name: "extra arguments", cmd: "!gh auth git-credential --identity custom", want: false},
+		{name: "apostrophe in path", cmd: `!'/opt/o'\''connor/gh' auth git-credential`, want: true},
 		{
 			name:        "ours - Windows edition",
 			cmd:         `!'C:\Program Files\GitHub CLI\gh.exe' auth git-credential`,
@@ -101,6 +145,10 @@ func TestHelperIsOurs(t *testing.T) {
 			cmd:  "/path/to/gh auth git-credential",
 			want: true,
 		},
+		{name: "absolute helper with incomplete command", cmd: "/path/to/gh auth", want: false},
+		{name: "absolute helper with shell chaining", cmd: "/path/to/gh auth git-credential; other", want: false},
+		{name: "absolute helper with extra arguments", cmd: "/path/to/gh auth git-credential --identity custom", want: false},
+		{name: "absolute helper with command substitution", cmd: "/path/to/gh auth git-credential $(other)", want: false},
 		{
 			name: "not ours without bang, relative path",
 			cmd:  "path/to/gh auth git-credential",
@@ -117,6 +165,12 @@ func TestHelperIsOurs(t *testing.T) {
 			cmd:            "C:/path/to/gh.exe auth git-credential",
 			want:           false,
 			nonWindowsOnly: true,
+		},
+		{
+			name:        "ours without bang, MSYS path on Windows",
+			cmd:         "/c/path/to/gh.exe auth git-credential",
+			want:        true,
+			windowsOnly: true,
 		},
 		{
 			// Git treats this as absolute on Windows, but we deliberately ignore it until we know it's really needed.
