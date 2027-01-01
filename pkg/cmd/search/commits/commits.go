@@ -71,7 +71,7 @@ func NewCmdCommits(f *cmdutil.Factory, runF func(*CommitsOptions) error) *cobra.
 			$ gh search commits --author-date="<2022-02-01"
 		`),
 		RunE: func(c *cobra.Command, args []string) error {
-			if len(args) == 0 && c.Flags().NFlag() == 0 {
+			if len(args) == 0 && cmdutil.EffectiveFlagCount(c) == 0 {
 				return cmdutil.FlagErrorf("specify search keywords or flags")
 			}
 			if opts.Query.Limit < 1 || opts.Query.Limit > shared.SearchMaxResults {
