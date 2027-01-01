@@ -131,8 +131,9 @@ func (rel *Release) ExportData(fields []string) map[string]any {
 var ErrReleaseNotFound = errors.New("release not found")
 
 type fetchResult struct {
-	release *Release
-	error   error
+	release   *Release
+	error     error
+	published bool
 }
 
 func FetchRefSHA(ctx context.Context, httpClient *http.Client, repo ghrepo.Interface, tagName string) (string, error) {
@@ -192,7 +193,7 @@ func FetchRelease(ctx context.Context, httpClient *http.Client, repo ghrepo.Inte
 	// published release lookup
 	go func() {
 		release, err := fetchReleasePath(cc, httpClient, repo.RepoHost(), publishedPath)
-		results <- fetchResult{release: release, error: err}
+		results <- fetchResult{release: release, error: err, published: true}
 	}()
 
 	// draft release lookup
@@ -217,8 +218,8 @@ func FetchRelease(ctx context.Context, httpClient *http.Client, repo ghrepo.Inte
 		return second.release, nil
 	}
 
-	// Both lookups failed; prefer reporting the release as not found.
-	if errors.Is(second.error, ErrReleaseNotFound) {
+	// Both lookups failed; prefer the published lookup's error.
+	if second.published {
 		return nil, second.error
 	}
 	return nil, first.error
