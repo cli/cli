@@ -23,7 +23,7 @@ require (
 	github.com/cli/oauth v1.3.0
 	github.com/cli/safeexec v1.0.1
 	github.com/cpuguy83/go-md2man/v2 v2.0.7
-	github.com/creack/pty v1.1.24
+	github.com/creack/pty v1.1.25
 	github.com/digitorus/timestamp v0.0.0-20250524132541-c45532741eea
 	github.com/distribution/reference v0.6.0
 	github.com/gabriel-vasile/mimetype v1.4.17
