@@ -1223,7 +1223,37 @@ func TestUseRun(t *testing.T) {
 			},
 			wantStderr: []string{"Created identity bob", "Bound directory"},
 		},
-
+		{
+			name:     "routable identity permits inheriting directory SSH remotes",
+			accounts: []testAcct{{host: "github.com", user: "bob", active: true}},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				t.Setenv("GIT_SSH_COMMAND", "")
+				t.Setenv("GIT_SSH", "")
+				t.Setenv("GIT_SSH_VARIANT", "")
+				_, err := env.store.CreateIdentity(t.Context(), idstore.Identity{
+					Name: "routed", Host: "github.com", Account: "bob", SSHHost: "github-work",
+				})
+				require.NoError(t, err)
+				addUseChildRepo(t, env, "routed-child", "git@github.com:octo/app.git")
+				return []string{"routed", "--directory", env.workDir, "--override-git-credential-helper"}, filepath.Dir(env.workDir)
+			},
+			wantStderr: []string{"Bound directory", "identity routed"},
+		},
+		{
+			name:     "routable directory identity still refuses an unsupported gist SSH host",
+			accounts: []testAcct{{host: "github.com", user: "bob", active: true}},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				_, err := env.store.CreateIdentity(t.Context(), idstore.Identity{
+					Name: "routed", Host: "github.com", Account: "bob", SSHHost: "github-work",
+				})
+				require.NoError(t, err)
+				addUseChildRepo(t, env, "gist-child", "git@gist.github.com:octo/app.git")
+				return []string{"routed", "--directory", env.workDir, "--override-git-credential-helper"}, filepath.Dir(env.workDir)
+			},
+			wantErrMsg:      "cannot bind directory",
+			wantErrContains: []string{"gist-child", "separate host not routed"},
+			wantNoWrites:    true,
+		},
 		{
 			name: "directory binding inspects child repos for gitdir includeIf helper and requires consent",
 			tty:  false,
@@ -2042,6 +2072,99 @@ func TestUseRun(t *testing.T) {
 				assert.Contains(t, stdout, "Identity: acme-bob")
 				assert.Contains(t, stdout, "Scope:    owner")
 				assert.Contains(t, stdout, "Owner:    acme")
+			},
+		},
+		{
+			name: "binds SSH-remote repository when identity configures --ssh-host and creates credentials/ssh/config.gitconfig",
+			accounts: []testAcct{
+				{host: "github.com", user: "bob", active: true},
+			},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				runGitCmd(t, env.gitPath, env.repoDir, "remote", "add", "origin", "git@github.com:octo/app.git")
+				_, err := env.store.CreateIdentity(t.Context(), idstore.Identity{
+					Name:    "work-ssh",
+					Host:    "github.com",
+					Account: "bob",
+					SSHHost: "github-work",
+				})
+				require.NoError(t, err)
+				return []string{"work-ssh"}, env.repoDir
+			},
+			wantStderr: []string{"Bound repository", "identity work-ssh (github.com account bob)"},
+			assertAfter: func(t *testing.T, env *useTestEnv, _, _ string) {
+				_, err := os.Stat(env.store.SSHConfigPath())
+				require.NoError(t, err)
+			},
+		},
+		{
+			name: "refuses gist.<host> SSH remote even when identity configures --ssh-host",
+			accounts: []testAcct{
+				{host: "github.com", user: "bob", active: true},
+			},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				runGitCmd(t, env.gitPath, env.repoDir, "remote", "add", "origin", "git@gist.github.com:123456.git")
+				_, err := env.store.CreateIdentity(t.Context(), idstore.Identity{
+					Name:    "work-ssh",
+					Host:    "github.com",
+					Account: "bob",
+					SSHHost: "github-work",
+				})
+				require.NoError(t, err)
+				return []string{"work-ssh"}, env.repoDir
+			},
+			wantErrMsg: "on a separate host not routed by `--ssh-host`",
+		},
+		{
+			name: "refuses binding SSH-enabled identity when local core.sshCommand overrides it",
+			accounts: []testAcct{
+				{host: "github.com", user: "bob", active: true},
+			},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				runGitCmd(t, env.gitPath, env.repoDir, "remote", "add", "origin", "git@github.com:octo/app.git")
+				runGitCmd(t, env.gitPath, env.repoDir, "config", "--local", "core.sshCommand", "ssh -i /secret/key")
+				_, err := env.store.CreateIdentity(t.Context(), idstore.Identity{
+					Name:    "work-ssh",
+					Host:    "github.com",
+					Account: "bob",
+					SSHHost: "github-work",
+				})
+				require.NoError(t, err)
+				return []string{"work-ssh"}, env.repoDir
+			},
+			wantErrIs:     cmdutil.SilentError,
+			wantStderr:    []string{"conflicting Git SSH settings take precedence", "core.sshCommand", "No configuration was modified."},
+			wantNotStderr: []string{"/secret/key"},
+		},
+		{
+			name: "explain shows SSH host, SSH cmd provenance, and routed SSH remote without refusal warning",
+			accounts: []testAcct{
+				{host: "github.com", user: "bob", active: true},
+			},
+			setup: func(t *testing.T, env *useTestEnv, _ gh.Config) ([]string, string) {
+				runGitCmd(t, env.gitPath, env.repoDir, "remote", "add", "origin", "git@github.com:octo/app.git")
+				_, err := env.store.CreateIdentity(t.Context(), idstore.Identity{
+					Name:    "work-ssh",
+					Host:    "github.com",
+					Account: "bob",
+					SSHHost: "github-work",
+				})
+				require.NoError(t, err)
+				repoScope, err := idstore.ResolveRepoScope(t.Context(), env.gc, env.repoDir)
+				require.NoError(t, err)
+				require.NoError(t, env.store.SetBinding(t.Context(), idstore.Binding{
+					Identity: "work-ssh",
+					Host:     "github.com",
+					Kind:     idstore.ScopeRepository,
+					Path:     repoScope.CommonDir,
+				}))
+				return []string{"--explain"}, env.repoDir
+			},
+			assertAfter: func(t *testing.T, _ *useTestEnv, stdout, _ string) {
+				assert.Contains(t, stdout, "SSH host: github-work")
+				assert.Contains(t, stdout, "SSH cmd:   gh auth git-ssh [global]")
+				assert.Contains(t, stdout, "SSH var:   ssh [global]")
+				assert.Contains(t, stdout, "origin (git@github.com:octo/app.git) (routed via github-work)")
+				assert.NotContains(t, stdout, "Warnings")
 			},
 		},
 	}

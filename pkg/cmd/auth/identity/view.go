@@ -100,6 +100,9 @@ func viewRun(opts *ViewOptions) error {
 	if export.GitEmail != "" {
 		fmt.Fprintf(opts.IO.Out, "Git email: %s\n", export.GitEmail)
 	}
+	if export.SSHHost != "" {
+		fmt.Fprintf(opts.IO.Out, "SSH host:  %s\n", export.SSHHost)
+	}
 	fmt.Fprintf(opts.IO.Out, "Config:   %s\n", export.ConfigPath)
 	if len(export.Bindings) == 0 {
 		fmt.Fprintln(opts.IO.Out, "Bindings: none")
