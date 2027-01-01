@@ -46,6 +46,12 @@ var _ gh.Config = &ConfigMock{}
 //			EditorFunc: func(hostname string) gh.ConfigEntry {
 //				panic("mock out the Editor method")
 //			},
+//			ExpiringCredentialsFunc: func(hostname string) gh.ConfigEntry {
+//				panic("mock out the ExpiringCredentials method")
+//			},
+//			GetForHostFunc: func(hostname string, key string) o.Option[string] {
+//				panic("mock out the GetForHost method")
+//			},
 //			GetOrDefaultFunc: func(hostname string, key string) o.Option[gh.ConfigEntry] {
 //				panic("mock out the GetOrDefault method")
 //			},
@@ -63,9 +69,6 @@ var _ gh.Config = &ConfigMock{}
 //			},
 //			PreferEditorPromptFunc: func(hostname string) gh.ConfigEntry {
 //				panic("mock out the PreferEditorPrompt method")
-//			},
-//			ExpiringCredentialsFunc: func(hostname string) gh.ConfigEntry {
-//				panic("mock out the ExpiringCredentials method")
 //			},
 //			PromptFunc: func(hostname string) gh.ConfigEntry {
 //				panic("mock out the Prompt method")
@@ -119,6 +122,12 @@ type ConfigMock struct {
 	// EditorFunc mocks the Editor method.
 	EditorFunc func(hostname string) gh.ConfigEntry
 
+	// ExpiringCredentialsFunc mocks the ExpiringCredentials method.
+	ExpiringCredentialsFunc func(hostname string) gh.ConfigEntry
+
+	// GetForHostFunc mocks the GetForHost method.
+	GetForHostFunc func(hostname string, key string) o.Option[string]
+
 	// GetOrDefaultFunc mocks the GetOrDefault method.
 	GetOrDefaultFunc func(hostname string, key string) o.Option[gh.ConfigEntry]
 
@@ -136,9 +145,6 @@ type ConfigMock struct {
 
 	// PreferEditorPromptFunc mocks the PreferEditorPrompt method.
 	PreferEditorPromptFunc func(hostname string) gh.ConfigEntry
-
-	// ExpiringCredentialsFunc mocks the ExpiringCredentials method.
-	ExpiringCredentialsFunc func(hostname string) gh.ConfigEntry
 
 	// PromptFunc mocks the Prompt method.
 	PromptFunc func(hostname string) gh.ConfigEntry
@@ -197,6 +203,18 @@ type ConfigMock struct {
 			// Hostname is the hostname argument value.
 			Hostname string
 		}
+		// ExpiringCredentials holds details about calls to the ExpiringCredentials method.
+		ExpiringCredentials []struct {
+			// Hostname is the hostname argument value.
+			Hostname string
+		}
+		// GetForHost holds details about calls to the GetForHost method.
+		GetForHost []struct {
+			// Hostname is the hostname argument value.
+			Hostname string
+			// Key is the key argument value.
+			Key string
+		}
 		// GetOrDefault holds details about calls to the GetOrDefault method.
 		GetOrDefault []struct {
 			// Hostname is the hostname argument value.
@@ -226,11 +244,6 @@ type ConfigMock struct {
 		}
 		// PreferEditorPrompt holds details about calls to the PreferEditorPrompt method.
 		PreferEditorPrompt []struct {
-			// Hostname is the hostname argument value.
-			Hostname string
-		}
-		// ExpiringCredentials holds details about calls to the ExpiringCredentials method.
-		ExpiringCredentials []struct {
 			// Hostname is the hostname argument value.
 			Hostname string
 		}
@@ -272,13 +285,14 @@ type ConfigMock struct {
 	lockClipboard           sync.RWMutex
 	lockColorLabels         sync.RWMutex
 	lockEditor              sync.RWMutex
+	lockExpiringCredentials sync.RWMutex
+	lockGetForHost          sync.RWMutex
 	lockGetOrDefault        sync.RWMutex
 	lockGitProtocol         sync.RWMutex
 	lockHTTPUnixSocket      sync.RWMutex
 	lockMigrate             sync.RWMutex
 	lockPager               sync.RWMutex
 	lockPreferEditorPrompt  sync.RWMutex
-	lockExpiringCredentials sync.RWMutex
 	lockPrompt              sync.RWMutex
 	lockSet                 sync.RWMutex
 	lockSpinner             sync.RWMutex
@@ -555,6 +569,74 @@ func (mock *ConfigMock) EditorCalls() []struct {
 	return calls
 }
 
+// ExpiringCredentials calls ExpiringCredentialsFunc.
+func (mock *ConfigMock) ExpiringCredentials(hostname string) gh.ConfigEntry {
+	if mock.ExpiringCredentialsFunc == nil {
+		panic("ConfigMock.ExpiringCredentialsFunc: method is nil but Config.ExpiringCredentials was just called")
+	}
+	callInfo := struct {
+		Hostname string
+	}{
+		Hostname: hostname,
+	}
+	mock.lockExpiringCredentials.Lock()
+	mock.calls.ExpiringCredentials = append(mock.calls.ExpiringCredentials, callInfo)
+	mock.lockExpiringCredentials.Unlock()
+	return mock.ExpiringCredentialsFunc(hostname)
+}
+
+// ExpiringCredentialsCalls gets all the calls that were made to ExpiringCredentials.
+// Check the length with:
+//
+//	len(mockedConfig.ExpiringCredentialsCalls())
+func (mock *ConfigMock) ExpiringCredentialsCalls() []struct {
+	Hostname string
+} {
+	var calls []struct {
+		Hostname string
+	}
+	mock.lockExpiringCredentials.RLock()
+	calls = mock.calls.ExpiringCredentials
+	mock.lockExpiringCredentials.RUnlock()
+	return calls
+}
+
+// GetForHost calls GetForHostFunc.
+func (mock *ConfigMock) GetForHost(hostname string, key string) o.Option[string] {
+	if mock.GetForHostFunc == nil {
+		panic("ConfigMock.GetForHostFunc: method is nil but Config.GetForHost was just called")
+	}
+	callInfo := struct {
+		Hostname string
+		Key      string
+	}{
+		Hostname: hostname,
+		Key:      key,
+	}
+	mock.lockGetForHost.Lock()
+	mock.calls.GetForHost = append(mock.calls.GetForHost, callInfo)
+	mock.lockGetForHost.Unlock()
+	return mock.GetForHostFunc(hostname, key)
+}
+
+// GetForHostCalls gets all the calls that were made to GetForHost.
+// Check the length with:
+//
+//	len(mockedConfig.GetForHostCalls())
+func (mock *ConfigMock) GetForHostCalls() []struct {
+	Hostname string
+	Key      string
+} {
+	var calls []struct {
+		Hostname string
+		Key      string
+	}
+	mock.lockGetForHost.RLock()
+	calls = mock.calls.GetForHost
+	mock.lockGetForHost.RUnlock()
+	return calls
+}
+
 // GetOrDefault calls GetOrDefaultFunc.
 func (mock *ConfigMock) GetOrDefault(hostname string, key string) o.Option[gh.ConfigEntry] {
 	if mock.GetOrDefaultFunc == nil {
@@ -749,38 +831,6 @@ func (mock *ConfigMock) PreferEditorPromptCalls() []struct {
 	calls = mock.calls.PreferEditorPrompt
 	mock.lockPreferEditorPrompt.RUnlock()
 	return calls
-}
-
-// ExpiringCredentialsCalls gets all the calls that were made to ExpiringCredentials.
-// Check the length with:
-//
-//	len(mockedConfig.ExpiringCredentialsCalls())
-func (mock *ConfigMock) ExpiringCredentialsCalls() []struct {
-	Hostname string
-} {
-	var calls []struct {
-		Hostname string
-	}
-	mock.lockExpiringCredentials.RLock()
-	calls = mock.calls.ExpiringCredentials
-	mock.lockExpiringCredentials.RUnlock()
-	return calls
-}
-
-// ExpiringCredentials calls ExpiringCredentialsFunc.
-func (mock *ConfigMock) ExpiringCredentials(hostname string) gh.ConfigEntry {
-	if mock.ExpiringCredentialsFunc == nil {
-		panic("ConfigMock.ExpiringCredentialsFunc: method is nil but Config.ExpiringCredentials was just called")
-	}
-	callInfo := struct {
-		Hostname string
-	}{
-		Hostname: hostname,
-	}
-	mock.lockExpiringCredentials.Lock()
-	mock.calls.ExpiringCredentials = append(mock.calls.ExpiringCredentials, callInfo)
-	mock.lockExpiringCredentials.Unlock()
-	return mock.ExpiringCredentialsFunc(hostname)
 }
 
 // Prompt calls PromptFunc.

@@ -131,6 +131,55 @@ func TestGetOrDefaultHostnameSpecificKeyFallsBackToTopLevel(t *testing.T) {
 	require.Equal(t, gh.ConfigUserProvided, entry.Source)
 }
 
+func TestGetForHost(t *testing.T) {
+	t.Run("returns value stored directly under hosts.<hostname>", func(t *testing.T) {
+		cfg := newTestConfig()
+		cfg.Set("github.com", "feature_x", "disabled")
+
+		val, ok := cfg.GetForHost("github.com", "feature_x").Value()
+		require.True(t, ok)
+		require.Equal(t, "disabled", val)
+	})
+
+	t.Run("does not fall back to top-level config or application defaults", func(t *testing.T) {
+		cfg := newTestConfig()
+		cfg.Set("", "feature_x", "enabled")
+		cfg.Set("", promptKey, "disabled")
+
+		require.True(t, cfg.GetForHost("github.com", "feature_x").IsNone())
+		require.True(t, cfg.GetForHost("github.com", promptKey).IsNone())
+		require.True(t, cfg.GetForHost("github.com", gitProtocolKey).IsNone())
+	})
+
+	t.Run("returns none for empty hostname, unset empty key, or unknown host", func(t *testing.T) {
+		cfg := newTestConfig()
+		cfg.Set("", "feature_x", "enabled")
+		cfg.Set("", "", "top-level-empty-key")
+		cfg.Set("github.com", "feature_x", "disabled")
+
+		require.True(t, cfg.GetForHost("", "feature_x").IsNone())
+		require.True(t, cfg.GetForHost("github.com", "").IsNone())
+		require.True(t, cfg.GetForHost("acme.ghe.com", "feature_x").IsNone())
+		require.True(t, cfg.GetForHost("github.com", "missing_key").IsNone())
+	})
+
+	t.Run("round-trips explicitly set empty key on host without top-level fallback", func(t *testing.T) {
+		cfg := newTestConfig()
+		cfg.Set("", "", "top-level-empty-key")
+		cfg.Set("github.com", "", "host-empty-key")
+
+		val, ok := cfg.GetForHost("github.com", "").Value()
+		require.True(t, ok)
+		require.Equal(t, "host-empty-key", val)
+		require.True(t, cfg.GetForHost("acme.ghe.com", "").IsNone())
+
+		entry, ok := cfg.GetOrDefault("github.com", "").Value()
+		require.True(t, ok)
+		require.Equal(t, "host-empty-key", entry.Value)
+		require.Equal(t, gh.ConfigUserProvided, entry.Source)
+	})
+}
+
 func TestFallbackConfig(t *testing.T) {
 	cfg := fallbackConfig()
 	requireKeyWithValue(t, cfg, []string{gitProtocolKey}, "https")
