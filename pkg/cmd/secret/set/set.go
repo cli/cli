@@ -429,7 +429,12 @@ func getBody(opts *SetOptions) ([]byte, error) {
 		return nil, fmt.Errorf("failed to read from standard input: %w", err)
 	}
 
-	return bytes.TrimRight(body, "\r\n"), nil
+	body = bytes.TrimRight(body, "\r\n")
+	if len(body) == 0 {
+		return nil, errors.New("no value given on standard input")
+	}
+
+	return body, nil
 }
 
 func mapRepoNamesToIDs(client *api.Client, host, defaultOwner string, repositoryNames []string) ([]int64, error) {
