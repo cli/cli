@@ -1,9 +1,12 @@
 package root
 
 import (
+	"bytes"
 	"testing"
 
+	"github.com/cli/cli/v2/internal/telemetry"
 	"github.com/cli/cli/v2/pkg/iostreams"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -84,4 +87,35 @@ func TestCmdHelpTopic(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMultiAccountHelpTopic(t *testing.T) {
+	t.Run("registered, disables --account override, and renders in root help and gh help multi-account", func(t *testing.T) {
+		ios, _, stdout, _ := iostreams.Test()
+		f := newTestRootFactory(t, nil)
+		f.IOStreams = ios
+		rootCmd, err := NewCmdRoot(f, &telemetry.NoOpService{}, "1.0.0", "")
+		require.NoError(t, err)
+
+		topicCmd := findCommand(rootCmd, "multi-account")
+		require.NotNil(t, topicCmd)
+		assert.Equal(t, "true", topicCmd.Annotations["markdown:generate"])
+		assert.Equal(t, "gh_help_multi-account", topicCmd.Annotations["markdown:basename"])
+		assert.Nil(t, topicCmd.Flag("account"))
+
+		var rootHelp bytes.Buffer
+		WriteHelp(&rootHelp, f.IOStreams.ColorScheme(), rootCmd)
+		assert.Contains(t, rootHelp.String(), "multi-account:")
+
+		rootCmd.SetArgs([]string{"help", "multi-account"})
+		require.NoError(t, rootCmd.Execute())
+
+		out := stdout.String()
+		assert.Contains(t, out, "PRECEDENCE")
+		assert.Contains(t, out, "GH_TOKEN")
+		assert.Contains(t, out, "GH_ACCOUNT")
+		assert.Contains(t, out, "gh auth identity")
+		assert.Contains(t, out, "gh auth use --explain")
+		assert.Contains(t, out, "Git 2.26")
+	})
 }
