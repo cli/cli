@@ -1,0 +1,56 @@
+package identity
+
+import (
+	idstore "github.com/cli/cli/v2/internal/identity"
+	"github.com/cli/cli/v2/pkg/cmdutil"
+)
+
+const (
+	statusLoggedIn  = "logged in"
+	statusLoggedOut = "logged out"
+)
+
+var identityJSONFields = []string{
+	"account",
+	"bindings",
+	"configPath",
+	"host",
+	"loggedIn",
+	"name",
+}
+
+type identityBindingExport struct {
+	Kind string `json:"kind"`
+	Path string `json:"path"`
+}
+
+type identityExport struct {
+	Name       string                  `json:"name"`
+	Host       string                  `json:"host"`
+	Account    string                  `json:"account"`
+	LoggedIn   bool                    `json:"loggedIn"`
+	ConfigPath string                  `json:"configPath"`
+	Bindings   []identityBindingExport `json:"bindings"`
+}
+
+func (e identityExport) ExportData(fields []string) map[string]any {
+	return cmdutil.StructExportData(e, fields)
+}
+
+func buildIdentityExport(store *idstore.Store, id idstore.Identity, bindings []idstore.Binding, loggedIn bool) identityExport {
+	exportedBindings := make([]identityBindingExport, 0, len(bindings))
+	for _, b := range bindings {
+		exportedBindings = append(exportedBindings, identityBindingExport{
+			Kind: string(b.Kind),
+			Path: b.Path,
+		})
+	}
+	return identityExport{
+		Name:       id.Name,
+		Host:       id.Host,
+		Account:    id.Account,
+		LoggedIn:   loggedIn,
+		ConfigPath: store.IdentityPath(id.Name),
+		Bindings:   exportedBindings,
+	}
+}
