@@ -420,6 +420,11 @@ func matchesAny(name string, excludePatterns []string) bool {
 		if matched, _ := path.Match(p, path.Base(name)); matched {
 			return true
 		}
+		for dir := path.Dir(name); dir != "." && dir != "/"; dir = path.Dir(dir) {
+			if matched, _ := path.Match(p, dir); matched {
+				return true
+			}
+		}
 	}
 	return false
 }
