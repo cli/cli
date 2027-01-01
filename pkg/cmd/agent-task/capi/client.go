@@ -2,10 +2,14 @@ package capi
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/cli/cli/v2/internal/gh"
+	"github.com/cli/cli/v2/pkg/auth"
 )
 
 //go:generate moq -rm -out client_mock.go . CapiClient
@@ -59,6 +63,9 @@ type capiTransport struct {
 }
 
 func newCAPITransport(authCfg authConfig, host string, capiBaseURL string, rp http.RoundTripper) *capiTransport {
+	if rp == nil {
+		rp = http.DefaultTransport
+	}
 	capiHost := ""
 	if u, err := url.Parse(capiBaseURL); err == nil {
 		capiHost = u.Host
@@ -72,20 +79,67 @@ func newCAPITransport(authCfg authConfig, host string, capiBaseURL string, rp ht
 }
 
 func (ct *capiTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	// Resolve the token per request so an expiring token is refreshed just before use. The base transport's own
-	// refresh is skipped once we set the Authorization header, so the CAPI transport must refresh here itself.
-	// Refresh is best effort: a failed refresh still yields the last stored token and the API decides its validity.
-	cred, _, _ := ct.authCfg.ActiveTokenWithRefresh(ct.host)
-	req.Header.Set("Authorization", "Bearer "+cred.Token)
+	// Shallow-copy the request and clone only Header so caller headers are not
+	// mutated and streaming req.Trailer maps remain intact.
+	cloned := *req
+	cloned.Header = req.Header.Clone()
+
+	// Do not overwrite an explicit Authorization header and never attach
+	// credentials after any cross-host redirect hop.
+	if cloned.Header.Get("Authorization") == "" && !isCrossHostRedirect(req) {
+		if ct.authCfg == nil {
+			if req.Body != nil {
+				_ = req.Body.Close()
+			}
+			return nil, errors.New("CAPI authentication source is not configured")
+		}
+		// Refresh is best effort: a failed refresh still yields the last stored token
+		// and the API decides its validity, unless the token source signals ErrMustAbort.
+		cred, _, err := ct.authCfg.ActiveTokenWithRefresh(ct.host)
+		if errors.Is(err, auth.ErrMustAbort) {
+			if req.Body != nil {
+				_ = req.Body.Close()
+			}
+			return nil, err
+		}
+		if cred.Token == "" {
+			if req.Body != nil {
+				_ = req.Body.Close()
+			}
+			return nil, fmt.Errorf("no authentication token found for %s", ct.host)
+		}
+		cloned.Header.Set("Authorization", "Bearer "+cred.Token)
+	}
 
 	// Since this RoundTrip is reused for both Copilot API and
 	// GitHub API requests, we conditionally add the integration
 	// ID only when performing requests to the Copilot API.
-	if req.URL.Host == ct.capiHost {
-		req.Header.Add("Copilot-Integration-Id", "copilot-4-cli")
+	if cloned.URL.Host == ct.capiHost {
+		cloned.Header.Add("Copilot-Integration-Id", "copilot-4-cli")
 
 		// Ensure we are not using GitHub API versions while targeting CAPI.
-		req.Header.Set("X-GitHub-Api-Version", "2026-01-09")
+		cloned.Header.Set("X-GitHub-Api-Version", "2026-01-09")
 	}
-	return ct.rp.RoundTrip(req)
+	return ct.rp.RoundTrip(&cloned)
+}
+
+func isCrossHostRedirect(req *http.Request) bool {
+	currentHost := requestHostname(req)
+	for prev := req.Response; prev != nil; prev = prev.Request.Response {
+		if prev.Request == nil {
+			return true
+		}
+		if !strings.EqualFold(currentHost, requestHostname(prev.Request)) {
+			return true
+		}
+	}
+	return false
+}
+
+func requestHostname(r *http.Request) string {
+	host := r.Host
+	if host == "" && r.URL != nil {
+		host = r.URL.Host
+	}
+	return (&url.URL{Host: host}).Hostname()
 }

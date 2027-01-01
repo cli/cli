@@ -35,6 +35,11 @@ const (
 	ttyIndent = "  "
 )
 
+type refreshingConfig interface {
+	ActiveTokenWithRefresh(string) (gh.Credential, gh.RefreshStatus, error)
+	HostForAPIHost(string) (string, bool)
+}
+
 type ApiOptions struct {
 	AppVersion        string
 	InvokingAgent     string
@@ -42,6 +47,7 @@ type ApiOptions struct {
 	BaseRepo          func() (ghrepo.Interface, error)
 	Branch            func() (string, error)
 	Config            func() (gh.Config, error)
+	RefreshingConfig  refreshingConfig
 	HttpClient        func(api.HTTPClientOptions) (*http.Client, error)
 	FactoryHttpClient func() (*http.Client, error)
 	IO                *iostreams.IOStreams
@@ -75,6 +81,7 @@ func NewCmdApi(f *cmdutil.Factory, runF func(*ApiOptions) error) *cobra.Command 
 		BaseRepo:          f.BaseRepo,
 		Branch:            f.Branch,
 		Config:            f.Config,
+		RefreshingConfig:  f.AccountResolver,
 		HttpClient:        api.NewHTTPClient,
 		FactoryHttpClient: f.HttpClient,
 		IO:                f.IOStreams,
@@ -406,17 +413,18 @@ func apiRun(opts *ApiOptions) error {
 	if opts.Verbose {
 		log = opts.IO.Out
 	}
-	httpClient, err := opts.HttpClient(api.HTTPClientOptions{
+	httpOpts := api.HTTPClientOptions{
 		AppVersion:        opts.AppVersion,
 		InvokingAgent:     opts.InvokingAgent,
 		CacheTTL:          opts.CacheTTL,
-		RefreshingConfig:  cfg.Authentication(),
 		EnableCache:       opts.CacheTTL > 0,
 		Log:               log,
 		LogColorize:       opts.IO.ColorEnabled(),
 		LogVerboseHTTP:    opts.Verbose,
 		TelemetryDisabler: opts.TelemetryDisabler,
-	})
+		RefreshingConfig:  opts.RefreshingConfig,
+	}
+	httpClient, err := opts.HttpClient(httpOpts)
 	if err != nil {
 		return err
 	}

@@ -4,9 +4,9 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/cli/cli/v2/internal/authresolve"
 	"github.com/cli/cli/v2/internal/config"
 	"github.com/cli/cli/v2/internal/gh"
-	ghmock "github.com/cli/cli/v2/internal/gh/mock"
 	"github.com/cli/cli/v2/pkg/cmdutil"
 	"github.com/cli/cli/v2/pkg/httpmock"
 	"github.com/stretchr/testify/assert"
@@ -70,17 +70,16 @@ func TestCapiClientFuncResolvesURL(t *testing.T) {
 		httpmock.StringResponse(`{"data":{"viewer":{"copilotEndpoints":{"api":"https://test-copilot-api.example.com"}}}}`),
 	)
 
+	cfg := config.NewMockConfig()
+	authCfg := cfg.Authentication().(*config.AuthConfig)
+	authCfg.SetDefaultHost("github.com", "hosts")
+	authCfg.SetActiveToken("gho_TOKEN", "oauth_token")
+	cfg.AuthenticationFunc = func() gh.AuthConfig { return authCfg }
+	cfgFunc := func() (gh.Config, error) { return cfg, nil }
+
 	f := &cmdutil.Factory{
-		Config: func() (gh.Config, error) {
-			return &ghmock.ConfigMock{
-				AuthenticationFunc: func() gh.AuthConfig {
-					c := &config.AuthConfig{}
-					c.SetDefaultHost("github.com", "hosts")
-					c.SetActiveToken("gho_TOKEN", "oauth_token")
-					return c
-				},
-			}, nil
-		},
+		Config:          cfgFunc,
+		AccountResolver: authresolve.New(cfgFunc),
 		HttpClient: func() (*http.Client, error) {
 			return &http.Client{Transport: reg}, nil
 		},
@@ -93,6 +92,45 @@ func TestCapiClientFuncResolvesURL(t *testing.T) {
 
 	// Verify the GraphQL resolution was called
 	require.Len(t, reg.Requests, 1)
+}
+
+func TestCapiClientFuncUsesAccountResolverWhenPresent(t *testing.T) {
+	cfg, _ := config.NewIsolatedTestConfig(t, "")
+	_, err := cfg.Authentication().Login("github.com", "alice", "gho_ALICE", "", false)
+	require.NoError(t, err)
+	_, err = cfg.Authentication().Login("github.com", "bob", "gho_BOB", "", false)
+	require.NoError(t, err)
+	require.NoError(t, cfg.Authentication().SwitchUser("github.com", "alice"))
+
+	reg := &httpmock.Registry{}
+	defer reg.Verify(t)
+	reg.Register(
+		httpmock.GraphQL(`query CopilotEndpoints\b`),
+		httpmock.StringResponse(`{"data":{"viewer":{"copilotEndpoints":{"api":"https://test-copilot-api.example.com"}}}}`),
+	)
+	reg.Register(
+		httpmock.REST("GET", "agents/sessions"),
+		httpmock.StringResponse(`{"sessions":[]}`),
+	)
+
+	cfgFunc := func() (gh.Config, error) { return cfg, nil }
+	resolver := authresolve.New(cfgFunc)
+	resolver.SetSelection(authresolve.Selection{Account: "bob", Source: authresolve.SourceFlag})
+
+	f := &cmdutil.Factory{
+		Config:          cfgFunc,
+		AccountResolver: resolver,
+		HttpClient: func() (*http.Client, error) {
+			return &http.Client{Transport: reg}, nil
+		},
+	}
+
+	client, err := CapiClientFunc(f)()
+	require.NoError(t, err)
+	_, err = client.ListLatestSessionsForViewer(t.Context(), 5)
+	require.NoError(t, err)
+	require.Len(t, reg.Requests, 2)
+	assert.Equal(t, "Bearer gho_BOB", reg.Requests[1].Header.Get("Authorization"))
 }
 
 func TestIsSession(t *testing.T) {

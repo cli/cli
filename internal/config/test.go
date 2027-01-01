@@ -154,6 +154,7 @@ func NewIsolatedTestConfig(t *testing.T, cfgString string) (*cfg, func(io.Writer
 		"GH_ENTERPRISE_TOKEN",
 		"GITHUB_ENTERPRISE_TOKEN",
 		"GH_HOST",
+		"GH_ACCOUNT",
 	} {
 		t.Setenv(key, "")
 	}

@@ -40,8 +40,8 @@ func CapiClientFunc(f *cmdutil.Factory) func() (capi.CapiClient, error) {
 		}
 
 		// The CAPI client authenticates by setting the token header itself, which bypasses the base HTTP client's
-		// auto-refresh. Pass authCfg so the CAPI transport can refresh an expiring token on each request.
-		return capi.NewCAPIClient(httpClient, authCfg, host, capiBaseURL), nil
+		// auto-refresh. Pass AccountResolver so invocation overrides, bindings, and auto-refresh apply to CAPI too.
+		return capi.NewCAPIClient(httpClient, f.AccountResolver, host, capiBaseURL), nil
 	}
 }
 

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -38,13 +39,13 @@ type HTTPClientOptions struct {
 	AppVersion    string
 	InvokingAgent string
 	CacheTTL      time.Duration
-	// Config is the primitive, backward-compatible token source for authenticating requests. Provide either Config or
-	// RefreshingConfig, never both; NewHTTPClient returns an error if both are set. A token from Config is used as-is,
+	// Config is the primitive, backward-compatible token source for authenticating requests. Provide at most one of
+	// Config or RefreshingConfig; NewHTTPClient returns an error if both are set. A token from Config is used as-is,
 	// with no refresh.
 	Config config
-	// RefreshingConfig is the refresh-aware token source gh supplies for its own clients. Provide either Config or
-	// RefreshingConfig, never both; NewHTTPClient returns an error if both are set. When set, a near-expiry
-	// token is refreshed on demand before each request.
+	// RefreshingConfig is the refresh-aware token source gh supplies for its own clients. Provide at most one of
+	// Config or RefreshingConfig; NewHTTPClient returns an error if both are set. When set, a near-expiry token is
+	// refreshed on demand before each request.
 	RefreshingConfig refreshingConfig
 	EnableCache      bool
 	Log              io.Writer
@@ -228,23 +229,32 @@ func AddCacheTTLHeader(rt http.RoundTripper, ttl time.Duration) http.RoundTrippe
 	}}
 }
 
+// CredentialHost returns the host whose credentials authenticate a request sent to
+// requestHost. If requestHost is another host's api_host and has no token of its own,
+// the owning host is returned; otherwise requestHost is returned unchanged.
+// hasToken is only called when such a mapping exists.
+func CredentialHost(requestHost string, hostForAPIHost func(string) (string, bool), hasToken func(string) bool) string {
+	owner, ok := hostForAPIHost(requestHost)
+	if !ok || hasToken(requestHost) {
+		return requestHost
+	}
+	return owner
+}
+
 // AddAuthTokenHeader adds an authentication token header for the host specified by the request, using the primitive
 // token source. It is the backward-compatible entry point retained for external callers of this package; gh's own code
 // authenticates through the refresh-aware AddAuthTokenHeaderWithRefresh.
 func AddAuthTokenHeader(rt http.RoundTripper, cfg config) http.RoundTripper {
-	return addAuthHeaderRoundTripper(rt, func(host string) string {
-		token, _ := cfg.ActiveToken(host)
-		if token == "" {
-			// The request may be aimed at a host's api_host, which gh is
-			// not logged in to and so has no token of its own. Fall back
-			// to the token of the host it stands in for. This only ever
-			// adds a token where there would have been none, so hosts we
-			// already authenticate keep resolving exactly as before.
-			if canonicalHost, ok := cfg.HostForAPIHost(host); ok {
-				token, _ = cfg.ActiveToken(canonicalHost)
-			}
+	return addAuthHeaderRoundTripper(rt, func(_ context.Context, host string) (string, error) {
+		var token string
+		credentialHost := CredentialHost(host, cfg.HostForAPIHost, func(h string) bool {
+			token, _ = cfg.ActiveToken(h)
+			return token != ""
+		})
+		if credentialHost != host || token == "" {
+			token, _ = cfg.ActiveToken(credentialHost)
 		}
-		return token
+		return token, nil
 	})
 }
 
@@ -252,55 +262,86 @@ func AddAuthTokenHeader(rt http.RoundTripper, cfg config) http.RoundTripper {
 // token before attaching it, and is the attach helper gh's own code uses so its requests go through the
 // refresh path rather than the backward-compatible primitive seam.
 func AddAuthTokenHeaderWithRefresh(rt http.RoundTripper, cfg refreshingConfig) http.RoundTripper {
-	return addAuthHeaderRoundTripper(rt, func(host string) string {
+	return addAuthHeaderRoundTripper(rt, func(_ context.Context, host string) (string, error) {
 		// Refreshing is best effort because it happens before actual expiry, and expiry checks can be unreliable due
-		// to clock skew. Continue with the returned token and let the API determine whether it is valid.
-		cred, _, _ := cfg.ActiveTokenWithRefresh(host)
-		token := cred.Token
-		if token == "" {
-			// The request may be aimed at a host's api_host, which gh is
-			// not logged in to and so has no token of its own. Fall back
-			// to the token of the host it stands in for. This only ever
-			// adds a token where there would have been none, so hosts we
-			// already authenticate keep resolving exactly as before.
-			if canonicalHost, ok := cfg.HostForAPIHost(host); ok {
-				cred, _, _ = cfg.ActiveTokenWithRefresh(canonicalHost)
-				token = cred.Token
+		// to clock skew. Continue with the returned token and let the API determine whether it is valid, unless the
+		// token source explicitly signals that the request must abort (ErrMustAbort).
+		var (
+			cred     auth.Credential
+			abortErr error
+		)
+		credentialHost := CredentialHost(host, cfg.HostForAPIHost, func(h string) bool {
+			var err error
+			cred, _, err = cfg.ActiveTokenWithRefresh(h)
+			if errors.Is(err, auth.ErrMustAbort) {
+				abortErr = err
+				return true
+			}
+			return cred.Token != ""
+		})
+		if abortErr != nil {
+			return "", abortErr
+		}
+		if credentialHost != host || cred.Token == "" {
+			var err error
+			cred, _, err = cfg.ActiveTokenWithRefresh(credentialHost)
+			if errors.Is(err, auth.ErrMustAbort) {
+				return "", err
 			}
 		}
-		return token
+		return cred.Token, nil
 	})
 }
 
 // addAuthHeaderRoundTripper wraps rt so each request receives the token returned by tokenForHost for its (normalized)
 // host, unless the Authorization header is already set or the request is a redirect to a different host. tokenForHost
-// encapsulates how the token is resolved, which is the only difference between the primitive and refresh-aware paths.
-func addAuthHeaderRoundTripper(rt http.RoundTripper, tokenForHost func(host string) string) http.RoundTripper {
+// encapsulates how the token is resolved across the primitive and refresh-aware paths.
+func addAuthHeaderRoundTripper(rt http.RoundTripper, tokenForHost func(ctx context.Context, host string) (string, error)) http.RoundTripper {
 	return &funcTripper{roundTrip: func(req *http.Request) (*http.Response, error) {
 		// If the header is already set in the request, don't overwrite it.
 		if req.Header.Get(authorization) != "" {
 			return rt.RoundTrip(req)
 		}
 
-		var redirectHostnameChange bool
-		if req.Response != nil && req.Response.Request != nil {
-			redirectHostnameChange = getHostname(req) != getHostname(req.Response.Request)
-		}
-
-		// Only set header if an initial request or redirect request to the same host as the initial request.
-		// If the host has changed during a redirect do not add the authentication token header.
-		if redirectHostnameChange {
+		// Only set header on an initial request or a redirect chain whose hosts all match.
+		// If any hop crossed to a different host, do not attach an authentication token header.
+		if isCrossHostRedirect(req) {
 			return rt.RoundTrip(req)
 		}
 
 		hostnameInRequest := ghauth.NormalizeHostname(getHostname(req))
-		token := tokenForHost(hostnameInRequest)
+		token, err := tokenForHost(req.Context(), hostnameInRequest)
+		if err != nil {
+			if req.Body != nil {
+				_ = req.Body.Close()
+			}
+			return nil, err
+		}
 		if token != "" {
-			req.Header.Set(authorization, fmt.Sprintf("token %s", token))
+			// Shallow-copy the request and clone only Header so streaming req.Trailer maps stay intact.
+			cloned := *req
+			cloned.Header = req.Header.Clone()
+			cloned.Header.Set(authorization, fmt.Sprintf("token %s", token))
+			return rt.RoundTrip(&cloned)
 		}
 
 		return rt.RoundTrip(req)
 	}}
+}
+
+// isCrossHostRedirect reports whether the redirect chain is incomplete or any
+// request in the chain had a different hostname from req (case-insensitively).
+func isCrossHostRedirect(req *http.Request) bool {
+	currentHost := getHostname(req)
+	for prev := req.Response; prev != nil; prev = prev.Request.Response {
+		if prev.Request == nil {
+			return true
+		}
+		if !strings.EqualFold(currentHost, getHostname(prev.Request)) {
+			return true
+		}
+	}
+	return false
 }
 
 // ExtractHeader extracts a named header from any response received by this client and,
