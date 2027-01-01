@@ -187,9 +187,9 @@ func (flow *GitCredentialFlow) ShouldSetup() bool {
 //   - For a non-expiring credential the existing helper is updated with the new credential.
 //   - For a credential that unexpectedly came back refreshable, the external helper cannot refresh it and would keep
 //     serving it after it expires, so Setup offers to configure gh as the helper instead. If the user accepts, gh is
-//     configured as the helper. If the user declines, the existing credential is rejected and nothing is stored, and a
-//     non-empty warning is returned so the caller can advise the user. The warning is undecorated so the caller
-//     controls presentation.
+//     configured as the helper. If the user declines, that account's existing credential is rejected and nothing is
+//     stored, and a non-empty warning is returned so the caller can advise the user. The warning is undecorated so the
+//     caller controls presentation.
 //
 // This is the earliest point where both facts are known: whether the token is refreshable is decided by the server
 // during the auth flow, so the requested token type alone cannot determine it beforehand. Setup is only reached
@@ -226,9 +226,8 @@ func (flow *GitCredentialFlow) Setup(hostname, username, authToken string, refre
 			return "", flow.HelperConfig.ConfigureOurs(hostname)
 		}
 
-		// The user declined, so we clear any existing credential and store nothing, surfacing the problem immediately
-		// rather than silently after expiry, and return a warning for the caller to show.
-		if err := flow.Updater.RejectExisting(hostname); err != nil {
+		// The user declined, so remove only this account's existing credential and store nothing.
+		if err := flow.Updater.RejectExisting(hostname, username); err != nil {
 			return "", err
 		}
 		return fmt.Sprintf(

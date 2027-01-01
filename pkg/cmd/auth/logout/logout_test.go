@@ -183,6 +183,7 @@ func Test_logoutRun_tty(t *testing.T) {
 		retain        bool
 		setupConfig   func(*testing.T, gh.Config)
 		gitHostname   string
+		gitUsername   string
 		gitExitStatus int
 	}{
 		{
@@ -275,6 +276,7 @@ func Test_logoutRun_tty(t *testing.T) {
 			assertToken: hasNoToken("ghe.io"),
 			wantErrOut:  regexp.MustCompile(`Logged out of ghe.io account monalisa-ghe`),
 			gitHostname: "ghe.io",
+			gitUsername: "monalisa-ghe",
 		},
 		{
 			name:          "logs out specified user that is using secure storage",
@@ -353,6 +355,7 @@ func Test_logoutRun_tty(t *testing.T) {
 			wantHosts:   "github.com:\n    users:\n        monalisa:\n            oauth_token: monalisa-token\n    git_protocol: ssh\n    user: monalisa\n    oauth_token: monalisa-token\n",
 			assertToken: hasActiveToken("github.com", "monalisa-token"),
 			wantErrOut:  regexp.MustCompile("✓ Switched active account for github.com to monalisa"),
+			gitUsername: "monalisa2",
 		},
 		{
 			name: "revokes the prompted inactive account",
@@ -469,13 +472,18 @@ func Test_logoutRun_tty(t *testing.T) {
 				return &http.Client{Transport: reg}, nil
 			}
 			gitHostname := ""
+			gitUsername := ""
 			if tt.wantErr == "" {
 				gitHostname = tt.gitHostname
 				if gitHostname == "" {
 					gitHostname = "github.com"
 				}
+				gitUsername = tt.gitUsername
+				if gitUsername == "" {
+					gitUsername = "monalisa"
+				}
 			}
-			tt.opts.GitClient = stubCredentialReject(t, gitHostname, tt.gitExitStatus, func() {
+			tt.opts.GitClient = stubCredentialReject(t, gitHostname, gitUsername, tt.gitExitStatus, func() {
 				var hosts bytes.Buffer
 				readConfigs(io.Discard, &hosts)
 				require.Equal(t, tt.wantHosts, hosts.String(), "local logout must precede Git credential rejection")
@@ -552,6 +560,7 @@ func Test_logoutRun_nontty(t *testing.T) {
 		refreshErr    error
 		saveFails     bool
 		gitHostname   string
+		gitUsername   string
 		gitExitStatus int
 	}{
 		{
@@ -680,6 +689,7 @@ func Test_logoutRun_nontty(t *testing.T) {
 			wantHosts:   "github.com:\n    users:\n        monalisa:\n            oauth_token: monalisa-token\n    git_protocol: ssh\n    user: monalisa\n    oauth_token: monalisa-token\n",
 			assertToken: hasActiveToken("github.com", "monalisa-token"),
 			wantErrOut:  regexp.MustCompile("✓ Switched active account for github.com to monalisa"),
+			gitUsername: "monalisa2",
 		},
 		{
 			name:          "revokes a saved OAuth token",
@@ -1217,13 +1227,18 @@ func Test_logoutRun_nontty(t *testing.T) {
 				return &http.Client{Transport: reg}, nil
 			}
 			gitHostname := ""
+			gitUsername := ""
 			if tt.wantErr == "" && tt.wantErrMatch == nil {
 				gitHostname = tt.gitHostname
 				if gitHostname == "" {
 					gitHostname = "github.com"
 				}
+				gitUsername = tt.gitUsername
+				if gitUsername == "" {
+					gitUsername = "monalisa"
+				}
 			}
-			tt.opts.GitClient = stubCredentialReject(t, gitHostname, tt.gitExitStatus, func() {
+			tt.opts.GitClient = stubCredentialReject(t, gitHostname, gitUsername, tt.gitExitStatus, func() {
 				var hosts bytes.Buffer
 				readConfigs(io.Discard, &hosts)
 				require.Equal(t, tt.wantHosts, hosts.String(), "local logout must precede Git credential rejection")
@@ -1291,7 +1306,7 @@ func Test_logoutRun_nontty(t *testing.T) {
 	}
 }
 
-func stubCredentialReject(t *testing.T, hostname string, exitStatus int, verifyLogout func()) *git.Client {
+func stubCredentialReject(t *testing.T, hostname, username string, exitStatus int, verifyLogout func()) *git.Client {
 	t.Helper()
 	cs, restoreRun := run.Stub()
 	t.Cleanup(func() { restoreRun(t) })
@@ -1304,7 +1319,8 @@ func stubCredentialReject(t *testing.T, hostname string, exitStatus int, verifyL
 		require.NotNil(t, cmd.Stdin)
 		input, err := io.ReadAll(cmd.Stdin)
 		require.NoError(t, err)
-		require.Equal(t, "protocol=https\nhost="+hostname+"\n", string(input))
+		wantInput := "protocol=https\nhost=" + hostname + "\nusername=" + username + "\n"
+		require.Equal(t, wantInput, string(input))
 		return prepareCmd(cmd)
 	}
 	return &git.Client{GitPath: "some/path/git"}

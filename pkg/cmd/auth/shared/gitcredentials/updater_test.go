@@ -3,29 +3,36 @@ package gitcredentials_test
 import (
 	"bytes"
 	"context"
-	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/MakeNowJust/heredoc"
 	"github.com/cli/cli/v2/git"
-	"github.com/cli/cli/v2/internal/run"
 	"github.com/cli/cli/v2/pkg/cmd/auth/shared/gitcredentials"
 	"github.com/stretchr/testify/require"
 )
 
-func configureStoreCredentialHelper(t *testing.T) {
+func configureStoreCredentialHelper(t *testing.T) string {
 	t.Helper()
-	tmpCredentialsFile := filepath.Join(t.TempDir(), "credentials")
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("GIT_CEILING_DIRECTORIES", filepath.Dir(dir))
+	t.Setenv("GIT_TERMINAL_PROMPT", "0")
+	t.Setenv("GIT_ASKPASS", "")
+	t.Setenv("SSH_ASKPASS", "")
+	tmpCredentialsFile := filepath.Join(dir, "credentials")
 
 	gc := &git.Client{}
-	// Use `--file` to store credentials in a temporary file that gets cleaned up when the test has finished running
-	cmd, err := gc.Command(context.Background(), "config", "--global", "--add", "credential.helper", fmt.Sprintf("store --file %s", tmpCredentialsFile))
+	cmd, err := gc.Command(context.Background(), "config", "--global", "--add", "credential.helper", "store --file=credentials")
 	require.NoError(t, err)
 	require.NoError(t, cmd.Run())
+	return tmpCredentialsFile
 }
 
-func fillCredentials(t *testing.T) string {
+func fillCredentials(t *testing.T, username string) string {
+	t.Helper()
 	gc := &git.Client{}
 	fillCmd, err := gc.Command(context.Background(), "credential", "fill")
 	require.NoError(t, err)
@@ -33,7 +40,8 @@ func fillCredentials(t *testing.T) string {
 	fillCmd.Stdin = bytes.NewBufferString(heredoc.Docf(`
 		protocol=https
 		host=%s
-	`, "github.com"))
+		username=%s
+	`, "github.com", username))
 
 	b, err := fillCmd.Output()
 	require.NoError(t, err)
@@ -59,7 +67,7 @@ protocol=https
 host=github.com
 username=monalisa
 password=password
-`), fillCredentials(t))
+`), fillCredentials(t, "monalisa"))
 }
 
 func TestUpdateReplacesOldCredentials(t *testing.T) {
@@ -67,7 +75,8 @@ func TestUpdateReplacesOldCredentials(t *testing.T) {
 	// https://git-scm.com/docs/git-credential-store
 	// and we have existing credentials
 	git.IsolateConfig(t)
-	configureStoreCredentialHelper(t)
+	credentialsFile := configureStoreCredentialHelper(t)
+	require.NoError(t, os.WriteFile(credentialsFile, []byte("https://hubot:hubot-password@github.com\n"), 0600))
 
 	// When we replace old credentials
 	u := &gitcredentials.Updater{
@@ -82,17 +91,56 @@ protocol=https
 host=github.com
 username=monalisa
 password=new-password
-`), fillCredentials(t))
+`), fillCredentials(t, "monalisa"))
+	require.Contains(t, fillCredentials(t, "hubot"), "password=hubot-password\n")
 }
 
 func TestRejectExisting(t *testing.T) {
-	cs, restoreRun := run.Stub()
-	defer restoreRun(t)
-	// Only reject is registered: approve must not be called, otherwise the stub panics.
-	cs.Register(`git credential reject`, 0, "")
-
-	u := &gitcredentials.Updater{
-		GitClient: &git.Client{GitPath: "some/path/git"},
+	const credentials = "https://alice:alice-password@github.com\n" +
+		"https://bob:bob-password@github.com\n" +
+		"https://bob:enterprise-password@enterprise.example.com\n"
+	tests := []struct {
+		name        string
+		username    string
+		wantErr     string
+		wantEntries []string
+	}{
+		{
+			name:     "removes only the selected account on the selected host",
+			username: "bob",
+			wantEntries: []string{
+				"https://alice:alice-password@github.com",
+				"https://bob:enterprise-password@enterprise.example.com",
+			},
+		},
+		{
+			name:        "missing account preserves all credentials",
+			username:    "hubot",
+			wantEntries: strings.Fields(credentials),
+		},
+		{
+			name:        "empty username does not erase credentials",
+			wantErr:     "username cannot be blank",
+			wantEntries: strings.Fields(credentials),
+		},
 	}
-	require.NoError(t, u.RejectExisting("github.com"))
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			git.IsolateConfig(t)
+			credentialsFile := configureStoreCredentialHelper(t)
+			require.NoError(t, os.WriteFile(credentialsFile, []byte(credentials), 0600))
+
+			u := &gitcredentials.Updater{GitClient: &git.Client{}}
+			err := u.RejectExisting("github.com", tt.username)
+			if tt.wantErr != "" {
+				require.EqualError(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+
+			got, err := os.ReadFile(credentialsFile)
+			require.NoError(t, err)
+			require.ElementsMatch(t, tt.wantEntries, strings.Fields(string(got)))
+		})
+	}
 }
