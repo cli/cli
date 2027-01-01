@@ -567,11 +567,15 @@ func TestAccountFlagWiring(t *testing.T) {
 			assert.Contains(t, compOut.String(), "--account")
 		})
 
-		t.Run("list, view, and delete hide and reject --account", func(t *testing.T) {
+		t.Run("edit, list, view, delete, reset, and use hide and reject --account", func(t *testing.T) {
 			for _, tc := range []struct {
 				path []string
 				args []string
 			}{
+				{
+					path: []string{"auth", "identity", "edit"},
+					args: []string{"auth", "identity", "edit", "work", "--account", "bob"},
+				},
 				{
 					path: []string{"auth", "identity", "list"},
 					args: []string{"auth", "identity", "list", "--account", "bob"},
@@ -583,6 +587,10 @@ func TestAccountFlagWiring(t *testing.T) {
 				{
 					path: []string{"auth", "identity", "delete"},
 					args: []string{"auth", "identity", "delete", "work", "--account", "bob"},
+				},
+				{
+					path: []string{"auth", "identity", "reset"},
+					args: []string{"auth", "identity", "reset", "--account", "bob"},
 				},
 				{
 					path: []string{"auth", "use"},
@@ -604,15 +612,17 @@ func TestAccountFlagWiring(t *testing.T) {
 				require.ErrorContains(t, err, "unknown flag: --account")
 			}
 
-			f := newTestRootFactory(t, nil)
-			rootCmd, err := NewCmdRoot(f, &telemetry.NoOpService{}, "1.0.0", "")
-			require.NoError(t, err)
-			var compOut, compErr bytes.Buffer
-			rootCmd.SetOut(&compOut)
-			rootCmd.SetErr(&compErr)
-			rootCmd.SetArgs([]string{cobra.ShellCompRequestCmd, "auth", "identity", "list", "--"})
-			require.NoError(t, rootCmd.Execute())
-			assert.NotContains(t, compOut.String(), "--account")
+			for _, sub := range []string{"edit", "list", "reset"} {
+				f := newTestRootFactory(t, nil)
+				rootCmd, err := NewCmdRoot(f, &telemetry.NoOpService{}, "1.0.0", "")
+				require.NoError(t, err)
+				var compOut, compErr bytes.Buffer
+				rootCmd.SetOut(&compOut)
+				rootCmd.SetErr(&compErr)
+				rootCmd.SetArgs([]string{cobra.ShellCompRequestCmd, "auth", "identity", sub, "--"})
+				require.NoError(t, rootCmd.Execute())
+				assert.NotContains(t, compOut.String(), "--account")
+			}
 		})
 	})
 }

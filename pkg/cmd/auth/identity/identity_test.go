@@ -66,8 +66,7 @@ func TestNewCmdIdentity(t *testing.T) {
 	for _, sub := range cmd.Commands() {
 		names = append(names, sub.Name())
 	}
-	assert.ElementsMatch(t, []string{"create", "list", "view", "delete"}, names)
-	assert.NotContains(t, names, "edit")
+	assert.ElementsMatch(t, []string{"create", "edit", "list", "view", "delete", "reset"}, names)
 }
 
 func TestLoggedInUsersForHostMergesCaseEquivalentKeys(t *testing.T) {

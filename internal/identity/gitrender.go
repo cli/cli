@@ -66,16 +66,32 @@ func decodeManagedConfig(data []byte) (*gitconfig.Config, error) {
 }
 
 // renderIdentityConfig renders identities/<name>.gitconfig for id.
+// Optional [user] attribution lines are emitted only when GitName or GitEmail
+// is non-empty so unbound or non-attributed identities leave Git user.name and
+// user.email untouched.
 func renderIdentityConfig(id Identity) ([]byte, error) {
 	cfg := gitconfig.New()
-	cfg.Sections = append(cfg.Sections, configSubsection("gh-identity", id.Host, gitconfig.Options{
+	options := gitconfig.Options{
 		{Key: "name", Value: id.Name},
 		{Key: "account", Value: id.Account},
-	}))
+	}
+	var attribution gitconfig.Options
+	if id.GitName != "" {
+		options = append(options, &gitconfig.Option{Key: "gitName", Value: id.GitName})
+		attribution = append(attribution, &gitconfig.Option{Key: "name", Value: id.GitName})
+	}
+	if id.GitEmail != "" {
+		options = append(options, &gitconfig.Option{Key: "gitEmail", Value: id.GitEmail})
+		attribution = append(attribution, &gitconfig.Option{Key: "email", Value: id.GitEmail})
+	}
+	cfg.Sections = append(cfg.Sections, configSubsection("gh-identity", id.Host, options))
 	for _, host := range identityCredentialHosts(id.Host) {
 		cfg.Sections = append(cfg.Sections, configSubsection("credential", "https://"+host, gitconfig.Options{
 			{Key: "username", Value: id.Account},
 		}))
+	}
+	if len(attribution) > 0 {
+		cfg.Sections = append(cfg.Sections, &gitconfig.Section{Name: "user", Options: attribution})
 	}
 	return encodeManagedConfig(cfg)
 }
@@ -171,6 +187,7 @@ func parseIdentityConfig(data []byte) (Identity, error) {
 		for _, subsection := range section.Subsections {
 			return normalizeAndValidateIdentity(Identity{
 				Name: subsection.Option("name"), Host: subsection.Name, Account: subsection.Option("account"),
+				GitName: subsection.Option("gitName"), GitEmail: subsection.Option("gitEmail"),
 			})
 		}
 	}

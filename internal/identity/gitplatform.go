@@ -29,6 +29,46 @@ func setGitEnglishLocale(cmd *git.Command) {
 	cmd.Env = append(out, "LC_MESSAGES=C", "LANGUAGE=C")
 }
 
+// isolateGitFileConfigCmd isolates a `git config --file <path>` subprocess
+// from ambient system, global, and environment Git configuration so reading or
+// editing a specific Git config file still succeeds even if auth.gitconfig or
+// another included file is corrupted.
+func isolateGitFileConfigCmd(cmd *git.Command, emptyDir string) {
+	setGitEnglishLocale(cmd)
+	base := cmd.Env
+	out := make([]string, 0, len(base)+5)
+	for _, entry := range base {
+		k, _, ok := strings.Cut(entry, "=")
+		if ok && isIsolatedGitEnvKey(k) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	out = append(out,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL="+os.DevNull,
+		"HOME="+emptyDir,
+		"XDG_CONFIG_HOME="+emptyDir,
+	)
+	if runtime.GOOS == "windows" {
+		out = append(out, "USERPROFILE="+emptyDir)
+	}
+	cmd.Env = out
+}
+
+func isIsolatedGitEnvKey(key string) bool {
+	upper := strings.ToUpper(key)
+	switch upper {
+	case "GIT_CONFIG", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL",
+		"GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+		"HOME", "XDG_CONFIG_HOME":
+		return true
+	case "USERPROFILE", "HOMEDRIVE", "HOMEPATH":
+		return runtime.GOOS == "windows"
+	}
+	return strings.HasPrefix(upper, "GIT_CONFIG_KEY_") || strings.HasPrefix(upper, "GIT_CONFIG_VALUE_")
+}
+
 func formatIncludeIfDirective(pattern string) string {
 	return gitDirCondition + pattern
 }
