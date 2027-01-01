@@ -125,18 +125,48 @@ func Test_viewRun(t *testing.T) {
 	require.NoError(t, err)
 
 	tests := []struct {
-		name        string
-		isTTY       bool
-		releaseBody string
-		releasedAt  time.Time
-		opts        ViewOptions
-		wantErr     string
-		wantStdout  string
-		wantStderr  string
+		name         string
+		isTTY        bool
+		isDraft      bool
+		isPrerelease bool
+		isImmutable  bool
+		releaseBody  string
+		releasedAt   time.Time
+		opts         ViewOptions
+		wantErr      string
+		wantStdout   string
+		wantStderr   string
 	}{
 		{
 			name:        "view specific release",
 			isTTY:       true,
+			isImmutable: true,
+			releaseBody: `* Fixed bugs\n`,
+			releasedAt:  oneHourAgo,
+			opts: ViewOptions{
+				TagName: "v1.2.3",
+			},
+			wantStdout: heredoc.Doc(`
+				v1.2.3
+				Immutable • MonaLisa released this about 1 day ago
+				
+				                                                                              
+				  • Fixed bugs                                                                
+				
+				
+				Assets
+				NAME         DIGEST           SIZE
+				windows.zip  sha256:deadc0de  12 B
+				linux.tgz                     34 B
+				
+				View on GitHub: https://github.com/OWNER/REPO/releases/tags/v1.2.3
+			`),
+			wantStderr: ``,
+		},
+		{
+			name:        "view mutable release",
+			isTTY:       true,
+			isImmutable: false,
 			releaseBody: `* Fixed bugs\n`,
 			releasedAt:  oneHourAgo,
 			opts: ViewOptions{
@@ -160,8 +190,90 @@ func Test_viewRun(t *testing.T) {
 			wantStderr: ``,
 		},
 		{
+			name:         "view immutable pre-release",
+			isTTY:        true,
+			isPrerelease: true,
+			isImmutable:  true,
+			releaseBody:  `* Fixed bugs\n`,
+			releasedAt:   oneHourAgo,
+			opts: ViewOptions{
+				TagName: "v1.2.3",
+			},
+			wantStdout: heredoc.Doc(`
+				v1.2.3
+				Pre-release • Immutable • MonaLisa released this about 1 day ago
+				
+				                                                                              
+				  • Fixed bugs                                                                
+				
+				
+				Assets
+				NAME         DIGEST           SIZE
+				windows.zip  sha256:deadc0de  12 B
+				linux.tgz                     34 B
+				
+				View on GitHub: https://github.com/OWNER/REPO/releases/tags/v1.2.3
+			`),
+			wantStderr: ``,
+		},
+		{
+			name:         "view mutable pre-release",
+			isTTY:        true,
+			isPrerelease: true,
+			isImmutable:  false,
+			releaseBody:  `* Fixed bugs\n`,
+			releasedAt:   oneHourAgo,
+			opts: ViewOptions{
+				TagName: "v1.2.3",
+			},
+			wantStdout: heredoc.Doc(`
+				v1.2.3
+				Pre-release • MonaLisa released this about 1 day ago
+				
+				                                                                              
+				  • Fixed bugs                                                                
+				
+				
+				Assets
+				NAME         DIGEST           SIZE
+				windows.zip  sha256:deadc0de  12 B
+				linux.tgz                     34 B
+				
+				View on GitHub: https://github.com/OWNER/REPO/releases/tags/v1.2.3
+			`),
+			wantStderr: ``,
+		},
+		{
+			name:        "view draft release",
+			isTTY:       true,
+			isDraft:     true,
+			isImmutable: false,
+			releaseBody: `* Fixed bugs\n`,
+			releasedAt:  oneHourAgo,
+			opts: ViewOptions{
+				TagName: "v1.2.3",
+			},
+			wantStdout: heredoc.Doc(`
+				v1.2.3
+				Draft • MonaLisa created this about 1 day ago
+				
+				                                                                              
+				  • Fixed bugs                                                                
+				
+				
+				Assets
+				NAME         DIGEST           SIZE
+				windows.zip  sha256:deadc0de  12 B
+				linux.tgz                     34 B
+				
+				View on GitHub: https://github.com/OWNER/REPO/releases/tags/v1.2.3
+			`),
+			wantStderr: ``,
+		},
+		{
 			name:        "view latest release",
 			isTTY:       true,
+			isImmutable: true,
 			releaseBody: `* Fixed bugs\n`,
 			releasedAt:  oneHourAgo,
 			opts: ViewOptions{
@@ -169,7 +281,7 @@ func Test_viewRun(t *testing.T) {
 			},
 			wantStdout: heredoc.Doc(`
 				v1.2.3
-				MonaLisa released this about 1 day ago
+				Immutable • MonaLisa released this about 1 day ago
 
 				                                                                              
 				  • Fixed bugs                                                                
@@ -187,6 +299,7 @@ func Test_viewRun(t *testing.T) {
 		{
 			name:        "view machine-readable",
 			isTTY:       false,
+			isImmutable: true,
 			releaseBody: `* Fixed bugs\n`,
 			releasedAt:  frozenTime,
 			opts: ViewOptions{
@@ -210,8 +323,35 @@ func Test_viewRun(t *testing.T) {
 			wantStderr: ``,
 		},
 		{
+			name:        "view machine-readable mutable release",
+			isTTY:       false,
+			isImmutable: false,
+			releaseBody: `* Fixed bugs\n`,
+			releasedAt:  frozenTime,
+			opts: ViewOptions{
+				TagName: "v1.2.3",
+			},
+			wantStdout: heredoc.Doc(`
+				title:	
+				tag:	v1.2.3
+				draft:	false
+				prerelease:	false
+				immutable:	false
+				author:	MonaLisa
+				created:	2020-08-31T15:44:24+02:00
+				published:	2020-08-31T15:44:24+02:00
+				url:	https://github.com/OWNER/REPO/releases/tags/v1.2.3
+				asset:	windows.zip
+				asset:	linux.tgz
+				--
+				* Fixed bugs
+			`),
+			wantStderr: ``,
+		},
+		{
 			name:        "view machine-readable but body has no ending newline",
 			isTTY:       false,
+			isImmutable: true,
 			releaseBody: `* Fixed bugs`,
 			releasedAt:  frozenTime,
 			opts: ViewOptions{
@@ -244,20 +384,25 @@ func Test_viewRun(t *testing.T) {
 
 			fakeHTTP := &httpmock.Registry{}
 			defer fakeHTTP.Verify(t)
+			publishedAtJSON := fmt.Sprintf(`"%s"`, tt.releasedAt.Format(time.RFC3339))
+			if tt.isDraft {
+				publishedAtJSON = "null"
+			}
 			shared.StubFetchRelease(t, fakeHTTP, "OWNER", "REPO", tt.opts.TagName, fmt.Sprintf(`{
 				"tag_name": "v1.2.3",
-				"draft": false,
-				"immutable": true,
+				"draft": %[3]t,
+				"prerelease": %[4]t,
+				"immutable": %[5]t,
 				"author": { "login": "MonaLisa" },
 				"body": "%[2]s",
 				"created_at": "%[1]s",
-				"published_at": "%[1]s",
+				"published_at": %[6]s,
 				"html_url": "https://github.com/OWNER/REPO/releases/tags/v1.2.3",
 				"assets": [
 					{ "name": "windows.zip", "size": 12, "digest": "sha256:deadc0de" },
 					{ "name": "linux.tgz", "size": 34, "digest": null }
 				]
-			}`, tt.releasedAt.Format(time.RFC3339), tt.releaseBody))
+			}`, tt.releasedAt.Format(time.RFC3339), tt.releaseBody, tt.isDraft, tt.isPrerelease, tt.isImmutable, publishedAtJSON))
 
 			tt.opts.IO = ios
 			tt.opts.HttpClient = func() (*http.Client, error) {
@@ -279,6 +424,51 @@ func Test_viewRun(t *testing.T) {
 			assert.Equal(t, tt.wantStderr, stderr.String())
 		})
 	}
+}
+
+func Test_viewRun_color(t *testing.T) {
+	oneDayAgo := time.Now().Add(-24 * time.Hour)
+	ios, _, stdout, stderr := iostreams.Test()
+	ios.SetStdoutTTY(true)
+	ios.SetColorEnabled(true)
+	cs := ios.ColorScheme()
+
+	fakeHTTP := &httpmock.Registry{}
+	defer fakeHTTP.Verify(t)
+	shared.StubFetchRelease(t, fakeHTTP, "OWNER", "REPO", "v1.2.3", fmt.Sprintf(`{
+		"tag_name": "v1.2.3",
+		"draft": false,
+		"prerelease": true,
+		"immutable": true,
+		"author": { "login": "MonaLisa" },
+		"body": "",
+		"created_at": "%[1]s",
+		"published_at": "%[1]s",
+		"html_url": "https://github.com/OWNER/REPO/releases/tags/v1.2.3",
+		"assets": []
+	}`, oneDayAgo.Format(time.RFC3339)))
+
+	opts := &ViewOptions{
+		IO:      ios,
+		TagName: "v1.2.3",
+		HttpClient: func() (*http.Client, error) {
+			return &http.Client{Transport: fakeHTTP}, nil
+		},
+		BaseRepo: func() (ghrepo.Interface, error) {
+			return ghrepo.FromFullName("OWNER/REPO")
+		},
+	}
+
+	require.NoError(t, viewRun(opts))
+	wantStdout := fmt.Sprintf("%s\n%s • %s • %s\n\n\n\n%s\n",
+		cs.Bold("v1.2.3"),
+		cs.Yellow("Pre-release"),
+		cs.Cyan("Immutable"),
+		cs.Muted("MonaLisa released this about 1 day ago"),
+		cs.Muted("View on GitHub: https://github.com/OWNER/REPO/releases/tags/v1.2.3"),
+	)
+	assert.Equal(t, wantStdout, stdout.String())
+	assert.Equal(t, "", stderr.String())
 }
 
 func Test_humanFileSize(t *testing.T) {

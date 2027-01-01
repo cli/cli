@@ -3,6 +3,7 @@ package list
 import (
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	fd "github.com/cli/cli/v2/internal/featuredetection"
@@ -105,6 +106,7 @@ func listRun(opts *ListOptions) error {
 		return opts.Exporter.Write(opts.IO, releases)
 	}
 
+	isTTY := opts.IO.IsStdoutTTY()
 	table := tableprinter.New(opts.IO, tableprinter.WithHeader("Title", "Type", "Tag name", "Published"))
 	cs := opts.IO.ColorScheme()
 	for _, rel := range releases {
@@ -114,19 +116,7 @@ func listRun(opts *ListOptions) error {
 		}
 		table.AddField(title)
 
-		badge := ""
-		var badgeColor func(string) string
-		if rel.IsLatest {
-			badge = "Latest"
-			badgeColor = cs.Green
-		} else if rel.IsDraft {
-			badge = "Draft"
-			badgeColor = cs.Red
-		} else if rel.IsPrerelease {
-			badge = "Pre-release"
-			badgeColor = cs.Yellow
-		}
-		table.AddField(badge, tableprinter.WithColor(badgeColor))
+		table.AddField(releaseTypeBadges(rel, cs, isTTY))
 
 		table.AddField(rel.TagName, tableprinter.WithTruncate(nil))
 
@@ -143,4 +133,31 @@ func listRun(opts *ListOptions) error {
 	}
 
 	return nil
+}
+
+// releaseTypeBadges formats the Type column for a release.
+// Non-TTY output omits "Immutable" to preserve the existing TSV column contract
+// for scripts (which should use `--json isImmutable`), and gates coloring on
+// isTTY because pre-colored cells bypass tableprinter.WithColor's non-TTY
+// stripping when color is forced (e.g. CLICOLOR_FORCE).
+func releaseTypeBadges(rel Release, cs *iostreams.ColorScheme, isTTY bool) string {
+	color := func(fn func(string) string, s string) string {
+		if isTTY {
+			return fn(s)
+		}
+		return s
+	}
+
+	var badges []string
+	if rel.IsLatest {
+		badges = append(badges, color(cs.Green, "Latest"))
+	} else if rel.IsDraft {
+		badges = append(badges, color(cs.Red, "Draft"))
+	} else if rel.IsPrerelease {
+		badges = append(badges, color(cs.Yellow, "Pre-release"))
+	}
+	if isTTY && rel.IsImmutable {
+		badges = append(badges, cs.Cyan("Immutable"))
+	}
+	return strings.Join(badges, ", ")
 }
