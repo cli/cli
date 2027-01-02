@@ -349,6 +349,46 @@ ID  KEY  SIZE      CREATED            ACCESSED
 	}
 }
 
+func TestListRun_PagerStartError(t *testing.T) {
+	reg := &httpmock.Registry{}
+	reg.Register(
+		httpmock.REST("GET", "repos/OWNER/REPO/actions/caches"),
+		httpmock.JSONResponse(shared.CachePayload{
+			ActionsCaches: []shared.Cache{
+				{
+					Id:             1,
+					Key:            "foo",
+					CreatedAt:      time.Date(2021, 1, 1, 1, 1, 1, 1, time.UTC),
+					LastAccessedAt: time.Date(2022, 1, 1, 1, 1, 1, 1, time.UTC),
+					SizeInBytes:    100,
+				},
+			},
+			TotalCount: 1,
+		}),
+	)
+	defer reg.Verify(t)
+
+	ios, _, stdout, stderr := iostreams.Test()
+	ios.SetStdoutTTY(true)
+	ios.SetPager("__gh_nonexistent_pager__")
+
+	opts := &ListOptions{
+		HttpClient: func() (*http.Client, error) {
+			return &http.Client{Transport: reg}, nil
+		},
+		IO:       ios,
+		Exporter: &verboseExporter{},
+		BaseRepo: func() (ghrepo.Interface, error) {
+			return ghrepo.New("OWNER", "REPO"), nil
+		},
+	}
+
+	err := listRun(opts)
+	assert.NoError(t, err)
+	assert.Equal(t, "[{CreatedAt:2021-01-01 01:01:01.000000001 +0000 UTC Id:1 Key:foo LastAccessedAt:2022-01-01 01:01:01.000000001 +0000 UTC Ref: SizeInBytes:100 Version:}]", stdout.String())
+	assert.Contains(t, stderr.String(), "Failed to start pager:")
+}
+
 // The verboseExporter just writes data formatted as %+v to stdout.
 // This allows for easy assertion on the data provided to the exporter.
 type verboseExporter struct{}
