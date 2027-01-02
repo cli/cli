@@ -1170,3 +1170,88 @@ func TestAPIHostForHost(t *testing.T) {
 		})
 	}
 }
+
+func TestLoginPreservesUnmigratedLegacyInsecureAccount(t *testing.T) {
+	for _, secureNewLogin := range []bool{false, true} {
+		name := "insecure_new_login"
+		if secureNewLogin {
+			name = "keyring_new_login"
+		}
+		t.Run(name, func(t *testing.T) {
+			authCfg := newTestAuthConfig(t)
+			authCfg.cfg.Set([]string{hostsKey, "github.com", userKey}, "olduser")
+			authCfg.cfg.Set([]string{hostsKey, "github.com", oauthTokenKey}, "old-token")
+			authCfg.cfg.Set([]string{hostsKey, "github.com", gitProtocolKey}, "ssh")
+
+			_, err := authCfg.Login("github.com", "newuser", "new-token", "ssh", secureNewLogin)
+			require.NoError(t, err)
+
+			activeUser, err := authCfg.ActiveUser("github.com")
+			require.NoError(t, err)
+			require.Equal(t, "newuser", activeUser)
+			require.Equal(t, "new-token", authCfg.ActiveToken("github.com").Token)
+
+			users := authCfg.UsersForHost("github.com")
+			require.ElementsMatch(t, []string{"olduser", "newuser"}, users)
+
+			oldCred, err := authCfg.TokenForUser("github.com", "olduser")
+			require.NoError(t, err)
+			require.Equal(t, "old-token", oldCred.Token)
+			require.Equal(t, gh.TokenSourceOAuthToken, oldCred.Source)
+
+			require.NoError(t, authCfg.SwitchUser("github.com", "olduser"))
+			switchedUser, err := authCfg.ActiveUser("github.com")
+			require.NoError(t, err)
+			require.Equal(t, "olduser", switchedUser)
+			require.Equal(t, "old-token", authCfg.ActiveToken("github.com").Token)
+		})
+	}
+}
+
+func TestLoginPreservesUnmigratedLegacyKeyringAccount(t *testing.T) {
+	for _, secureNewLogin := range []bool{true, false} {
+		name := "keyring_new_login"
+		if !secureNewLogin {
+			name = "insecure_new_login"
+		}
+		t.Run(name, func(t *testing.T) {
+			authCfg := newTestAuthConfig(t)
+			authCfg.cfg.Set([]string{hostsKey, "github.com", userKey}, "olduser")
+			authCfg.cfg.Set([]string{hostsKey, "github.com", gitProtocolKey}, "https")
+			require.NoError(t, keyring.Set(keyringServiceName("github.com"), "", "old-keyring-token"))
+
+			_, err := authCfg.Login("github.com", "newuser", "new-token", "https", secureNewLogin)
+			require.NoError(t, err)
+
+			activeUser, err := authCfg.ActiveUser("github.com")
+			require.NoError(t, err)
+			require.Equal(t, "newuser", activeUser)
+			require.Equal(t, "new-token", authCfg.ActiveToken("github.com").Token)
+
+			users := authCfg.UsersForHost("github.com")
+			require.ElementsMatch(t, []string{"olduser", "newuser"}, users)
+
+			oldCred, err := authCfg.TokenForUser("github.com", "olduser")
+			require.NoError(t, err)
+			require.Equal(t, "old-keyring-token", oldCred.Token)
+			require.Equal(t, gh.TokenSourceKeyring, oldCred.Source)
+
+			require.NoError(t, authCfg.SwitchUser("github.com", "olduser"))
+			require.Equal(t, "old-keyring-token", authCfg.ActiveToken("github.com").Token)
+		})
+	}
+}
+
+func TestLoginReauthenticatingLegacySameUserReplacesToken(t *testing.T) {
+	authCfg := newTestAuthConfig(t)
+	authCfg.cfg.Set([]string{hostsKey, "github.com", userKey}, "olduser")
+	authCfg.cfg.Set([]string{hostsKey, "github.com", oauthTokenKey}, "old-token")
+
+	_, err := authCfg.Login("github.com", "olduser", "fresh-token", "https", false)
+	require.NoError(t, err)
+
+	require.Equal(t, []string{"olduser"}, authCfg.UsersForHost("github.com"))
+	cred, err := authCfg.TokenForUser("github.com", "olduser")
+	require.NoError(t, err)
+	require.Equal(t, "fresh-token", cred.Token)
+}

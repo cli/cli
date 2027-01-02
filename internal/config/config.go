@@ -585,6 +585,10 @@ func (c *AuthConfig) login(hostname, username, token, gitProtocol string, secure
 // completeLogin sets the host git protocol, ensures the user entry is persisted, and activates the user. It is shared
 // by Login and LoginRefreshable once the credential has been stored.
 func (c *AuthConfig) completeLogin(hostname, username, gitProtocol string) error {
+	if err := c.preserveLegacyAccount(hostname, username); err != nil {
+		return err
+	}
+
 	if gitProtocol != "" {
 		// Set the host level git protocol
 		// Although it might be expected that this is handled by switch, git protocol
@@ -601,6 +605,32 @@ func (c *AuthConfig) completeLogin(hostname, username, gitProtocol string) error
 
 	// Then we activate the new user
 	return c.activateUser(hostname, username)
+}
+
+// preserveLegacyAccount copies an un-migrated pre-multi-account entry for hostname into the per-user schema before
+// activateUser overwrites the host-level active user and credential slots.
+func (c *AuthConfig) preserveLegacyAccount(hostname, newUsername string) error {
+	existingUser, err := c.ActiveUser(hostname)
+	if err != nil || existingUser == "" || existingUser == newUsername {
+		return nil
+	}
+	if slices.Contains(c.UsersForHost(hostname), existingUser) {
+		return nil
+	}
+
+	if legacyToken, err := c.cfg.Get([]string{hostsKey, hostname, oauthTokenKey}); err == nil && legacyToken != "" {
+		c.cfg.Set([]string{hostsKey, hostname, usersKey, existingUser, oauthTokenKey}, legacyToken)
+		return nil
+	}
+
+	if legacyToken, err := keyring.Get(keyringServiceName(hostname), ""); err == nil && legacyToken != "" {
+		if err := keyring.Set(keyringServiceName(hostname), existingUser, legacyToken); err != nil {
+			return fmt.Errorf("failed to preserve existing keyring token for %s: %w", existingUser, err)
+		}
+		c.cfg.Set([]string{hostsKey, hostname, usersKey, existingUser}, "")
+	}
+
+	return nil
 }
 
 func (c *AuthConfig) SwitchUser(hostname, user string) error {
