@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -132,6 +133,29 @@ func TestApp_Create(t *testing.T) {
 			wantStderr: "  ✓ Codespaces usage for this repository is paid for by monalisa\n",
 		},
 		{
+			name: "create with multibyte display name of 48 characters",
+			fields: fields{
+				apiClient: apiCreateDefaults(&apiClientMock{
+					CreateCodespaceFunc: func(ctx context.Context, params *api.CreateCodespaceParams) (*api.Codespace, error) {
+						if params.DisplayName != strings.Repeat("あ", 48) {
+							return nil, fmt.Errorf("expected display name %q, got %q", strings.Repeat("あ", 48), params.DisplayName)
+						}
+						return &api.Codespace{
+							Name: "monalisa-dotfiles-abcd1234",
+						}, nil
+					},
+				}),
+			},
+			opts: createOptions{
+				repo:        "monalisa/dotfiles",
+				branch:      "main",
+				machine:     "GIGA",
+				displayName: strings.Repeat("あ", 48),
+			},
+			wantStdout: "monalisa-dotfiles-abcd1234\n",
+			wantStderr: "  ✓ Codespaces usage for this repository is paid for by monalisa\n",
+		},
+		{
 			name: "create codespace with default branch shows idle timeout notice if present",
 			fields: fields{
 				apiClient: apiCreateDefaults(&apiClientMock{
@@ -205,6 +229,25 @@ func TestApp_Create(t *testing.T) {
 				repo:        "monalisa/dotfiles",
 				machine:     "GIGA",
 				displayName: "this-is-very-long-display-name-with-49-characters",
+			},
+			wantStderr: "  ✓ Codespaces usage for this repository is paid for by monalisa\n",
+			wantErr:    fmt.Errorf("error creating codespace: display name should contain a maximum of %d characters", displayNameMaxLength),
+		},
+		{
+			name: "create codespace with multibyte display name of more than 48 characters results in error",
+			fields: fields{
+				apiClient: apiCreateDefaults(&apiClientMock{
+					CreateCodespaceFunc: func(ctx context.Context, params *api.CreateCodespaceParams) (*api.Codespace, error) {
+						return &api.Codespace{
+							Name: "monalisa-dotfiles-abcd1234",
+						}, nil
+					},
+				}),
+			},
+			opts: createOptions{
+				repo:        "monalisa/dotfiles",
+				machine:     "GIGA",
+				displayName: strings.Repeat("あ", 49),
 			},
 			wantStderr: "  ✓ Codespaces usage for this repository is paid for by monalisa\n",
 			wantErr:    fmt.Errorf("error creating codespace: display name should contain a maximum of %d characters", displayNameMaxLength),
