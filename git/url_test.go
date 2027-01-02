@@ -49,6 +49,11 @@ func TestIsURL(t *testing.T) {
 			want: true,
 		},
 		{
+			name: "uppercase https",
+			url:  "HTTPS://example.com/owner/repo.git",
+			want: true,
+		},
+		{
 			name: "no protocol",
 			url:  "example.com/owner/repo",
 			want: false,
@@ -83,6 +88,16 @@ func TestParseURL(t *testing.T) {
 		{
 			name: "HTTPS",
 			url:  "https://example.com/owner/repo.git",
+			want: url{
+				Scheme: "https",
+				User:   "",
+				Host:   "example.com",
+				Path:   "/owner/repo.git",
+			},
+		},
+		{
+			name: "uppercase HTTPS",
+			url:  "HTTPS://example.com/owner/repo.git",
 			want: url{
 				Scheme: "https",
 				User:   "",
