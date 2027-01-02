@@ -7,6 +7,7 @@ import (
 	"os"
 	"slices"
 	"time"
+	"unicode/utf8"
 
 	"github.com/AlecAivazis/survey/v2"
 	"github.com/cli/cli/v2/internal/codespaces"
@@ -293,7 +294,7 @@ func (a *App) Create(ctx context.Context, opts createOptions) error {
 		}
 	}
 
-	if len(opts.displayName) > displayNameMaxLength {
+	if utf8.RuneCountInString(opts.displayName) > displayNameMaxLength {
 		return fmt.Errorf("error creating codespace: display name should contain a maximum of %d characters", displayNameMaxLength)
 	}
 
