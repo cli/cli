@@ -10,19 +10,21 @@ func IsURL(u string) bool {
 }
 
 func isSupportedProtocol(u string) bool {
-	return strings.HasPrefix(u, "ssh:") ||
-		strings.HasPrefix(u, "git+ssh:") ||
-		strings.HasPrefix(u, "git:") ||
-		strings.HasPrefix(u, "http:") ||
-		strings.HasPrefix(u, "git+https:") ||
-		strings.HasPrefix(u, "https:")
+	lower := strings.ToLower(u)
+	return strings.HasPrefix(lower, "ssh:") ||
+		strings.HasPrefix(lower, "git+ssh:") ||
+		strings.HasPrefix(lower, "git:") ||
+		strings.HasPrefix(lower, "http:") ||
+		strings.HasPrefix(lower, "git+https:") ||
+		strings.HasPrefix(lower, "https:")
 }
 
 func isPossibleProtocol(u string) bool {
+	lower := strings.ToLower(u)
 	return isSupportedProtocol(u) ||
-		strings.HasPrefix(u, "ftp:") ||
-		strings.HasPrefix(u, "ftps:") ||
-		strings.HasPrefix(u, "file:")
+		strings.HasPrefix(lower, "ftp:") ||
+		strings.HasPrefix(lower, "ftps:") ||
+		strings.HasPrefix(lower, "file:")
 }
 
 // ParseURL normalizes git remote urls
