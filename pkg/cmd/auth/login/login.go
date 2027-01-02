@@ -163,6 +163,9 @@ func NewCmdLogin(f *cmdutil.Factory, telemetry ghtelemetry.InvocationRecorder, r
 				}
 			}
 			if tokenStdin {
+				if opts.IO.IsStdinTTY() {
+					return cmdutil.FlagErrorf("`--with-token` requires standard input to be piped or redirected; it cannot be used interactively")
+				}
 				defer opts.IO.In.Close()
 				token, err := io.ReadAll(opts.IO.In)
 				if err != nil {
