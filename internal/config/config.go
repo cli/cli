@@ -623,7 +623,14 @@ func (c *AuthConfig) preserveLegacyAccount(hostname, newUsername string) error {
 		return nil
 	}
 
-	if legacyToken, err := keyring.Get(keyringServiceName(hostname), ""); err == nil && legacyToken != "" {
+	legacyToken, err := keyring.Get(keyringServiceName(hostname), "")
+	if err != nil {
+		if errors.Is(err, keyring.ErrNotFound) {
+			return nil
+		}
+		return fmt.Errorf("failed to read existing keyring token for %s: %w", existingUser, err)
+	}
+	if legacyToken != "" {
 		if err := keyring.Set(keyringServiceName(hostname), existingUser, legacyToken); err != nil {
 			return fmt.Errorf("failed to preserve existing keyring token for %s: %w", existingUser, err)
 		}

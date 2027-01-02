@@ -1255,3 +1255,16 @@ func TestLoginReauthenticatingLegacySameUserReplacesToken(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "fresh-token", cred.Token)
 }
+
+func TestLoginStopsActivationWhenLegacyKeyringReadFails(t *testing.T) {
+	authCfg := newTestAuthConfig(t)
+	authCfg.cfg.Set([]string{hostsKey, "github.com", userKey}, "olduser")
+	keyring.MockInitWithError(errors.New("keyring unavailable"))
+
+	_, err := authCfg.Login("github.com", "newuser", "new-token", "https", false)
+	require.ErrorContains(t, err, "failed to read existing keyring token for olduser")
+
+	activeUser, err := authCfg.ActiveUser("github.com")
+	require.NoError(t, err)
+	require.Equal(t, "olduser", activeUser)
+}
